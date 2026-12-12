@@ -123,37 +123,70 @@ impl<'c> State<'c> {
         self.persist_cfg.clone()
     }
 
-    /// Open the storage page: on the local host, with the settings in the
-    /// config file now, and figures measured here if the daemon sends none.
+    /// Open the storage page. A daemon that serves `v` on a local socket
+    /// sends what the planner needs and takes changes itself (`u`); a
+    /// local daemon without it, or no daemon at all, has the files measured
+    /// and the config file written here; over TCP the page is read-only.
     pub(super) fn open_storage(&mut self) {
         self.show_help = false;
         self.show_storage = true;
-        let mut v = storageview::View { sel: self.storage.sel, ..storageview::View::default() };
+        let mut v = storageview::View { row: self.storage.row, col: self.storage.col, ..storageview::View::default() };
         v.memory = self.live_only_storage();
-        if self.is_local_host() && v.memory.is_none() {
-            let st = match self.storage_cfg_path() {
-                Some(p) if p.exists() => match crate::config::load_storage(&p) {
-                    Ok(st) => Some(st),
-                    Err(e) => {
-                        v.msg = format!("cannot edit: {e}");
-                        None
-                    }
-                },
-                Some(_) => Some(crate::config::Storage::of(&Config::default())),
-                None => {
-                    v.msg = "no config file to edit (read-only)".into();
-                    None
-                }
-            };
-            v.base = st;
-            v.edit = st;
-            if cfg!(feature = "storage") && storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
-                let c = self.cfg;
-                v.local_use = Some(crate::budget::usage(&c.data_dir, &c.tiers, c.jobs_retention, &c.budgets, sys::now()));
+        if v.memory.is_none() && cfg!(feature = "storage") {
+            self.storage_source(&mut v);
+            if let Some(i) = &v.input {
+                let c = crate::storageplan::Choice::current(i);
+                v.base = Some(c);
+                v.choice = Some(c);
             }
         }
         self.storage = v;
         self.info_refresh_soon();
+    }
+
+    /// Where the page's figures come from and where a change goes.
+    fn storage_source(&self, v: &mut storageview::View) {
+        use crate::storageplan::Input;
+        use storageview::Src;
+        let sock = match self.hosts.get(self.host_i) {
+            _ if self.local.is_some() => None,
+            Some(h) if sys::is_socket_path(&h.addr) => Some(h.addr.clone()),
+            _ => None,
+        };
+        if let Some(addr) = sock
+            && self.info.get("storage_cfg") == Some("1")
+        {
+            let mut b = Vec::new();
+            proto::simple(&mut b, proto::req::STORAGE);
+            let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
+            match r {
+                Ok(t) => {
+                    v.input = Some(Input::from_facts(&proto::storage::parse(&t)));
+                    v.src = Src::Daemon(addr);
+                }
+                Err(e) => v.msg = format!("cannot read the daemon's storage figures: {}", proto::conn_why(&e)),
+            }
+            return;
+        }
+        if !self.is_local_host() {
+            return;
+        }
+        // this machine, measured here
+        let path = self.storage_cfg_path();
+        let file = path.clone().unwrap_or_else(|| self.cfg.config_path.clone());
+        let st = match path.as_ref().filter(|p| p.exists()) {
+            Some(p) => match crate::config::load_storage(p) {
+                Ok(st) => st,
+                Err(e) => {
+                    v.msg = format!("cannot edit: {e}");
+                    return;
+                }
+            },
+            None if path.is_some() => crate::config::Storage::of(&Config::default()),
+            None => crate::config::Storage::of(self.cfg),
+        };
+        v.input = Some(Input::gather(&self.cfg.data_dir, &file, &st, sys::now()));
+        v.src = Src::File(path);
     }
 
     /// The history a live-only daemon keeps (seconds), from its info
@@ -172,8 +205,10 @@ impl<'c> State<'c> {
     }
 
     pub(super) fn storage_step(&mut self, dir: i32) {
-        if !self.is_local_host() {
-            self.storage.msg = "read-only: remote hosts are set in their own config".into();
+        if !self.storage.editable() {
+            if self.storage.memory.is_none() && !self.storage.confirm {
+                self.storage.msg = "read-only: set it on that host".into();
+            }
             return;
         }
         if self.storage.step(dir) {
@@ -181,30 +216,68 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Write the changed settings into the config file and ask the local
-    /// daemon to reload them (local socket or pipe only).
-    pub(super) fn storage_save(&mut self) {
-        let (Some(base), Some(edit), Some(path)) = (self.storage.base, self.storage.edit, self.storage_cfg_path()) else { return };
-        if !self.is_local_host() || base == edit {
+    /// Enter: show what would change, if anything does.
+    pub(super) fn storage_review(&mut self) {
+        if !self.storage.editable() {
             return;
         }
-        if let Err(e) = crate::config::save_storage(&path, &base, &edit) {
-            self.storage.msg = format!("save failed: {e}");
+        if !self.storage.dirty() {
+            self.storage.msg = "nothing changed: ←→ move the total, ↓ a row".into();
             return;
         }
-        self.storage.base = Some(edit);
-        let addr = match self.hosts.get(self.host_i) {
-            Some(h) if sys::is_socket_path(&h.addr) => h.addr.clone(),
-            _ => self.cfg.socket.clone(),
+        self.storage.msg.clear();
+        self.storage.confirm = true;
+    }
+
+    /// `y` on the summary: write the settings and have the daemon reload
+    /// them, then read the figures again.
+    pub(super) fn storage_apply(&mut self) {
+        use storageview::Src;
+        if !self.storage.confirm || !self.storage.editable() {
+            return;
+        }
+        self.storage.confirm = false;
+        let (Some(input), Some(choice)) = (self.storage.input.as_ref(), self.storage.choice) else { return };
+        let (st, auto) = crate::storageplan::plan(input, &choice).storage(&choice);
+        let msg = match self.storage.src.clone() {
+            Src::Daemon(addr) => {
+                let mut b = Vec::new();
+                proto::storage::encode_set(&mut b, &crate::storageplan::settings(&st, auto));
+                match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
+                    Ok(_) => "applied: the daemon wrote its config file and reloaded".to_string(),
+                    Err(e) => {
+                        self.storage.msg = format!("not applied: {}", proto::conn_why(&e));
+                        return;
+                    }
+                }
+            }
+            Src::File(Some(path)) => {
+                let old = match path.exists() {
+                    true => crate::config::load_storage(&path),
+                    false => Ok(crate::config::Storage::of(&Config::default())),
+                };
+                if let Err(e) = old.and_then(|old| crate::config::save_storage_marked(&path, &old, &st, Some(auto))) {
+                    self.storage.msg = format!("save failed: {e}");
+                    return;
+                }
+                let addr = match self.hosts.get(self.host_i) {
+                    Some(h) if sys::is_socket_path(&h.addr) => h.addr.clone(),
+                    _ => self.cfg.socket.clone(),
+                };
+                let mut b = Vec::new();
+                proto::simple(&mut b, proto::req::RELOAD);
+                match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
+                    Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
+                    Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
+                }
+            }
+            _ => {
+                self.storage.msg = "nothing written (--dump)".into();
+                return;
+            }
         };
-        let mut b = Vec::new();
-        proto::simple(&mut b, proto::req::RELOAD);
-        let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000)));
-        self.storage.msg = match r {
-            Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
-            Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),
-        };
-        // the daemon's info has the new figures within a minute; ask now
-        self.info_refresh_soon();
+        // the new settings, as written, are the page's starting point
+        self.open_storage();
+        self.storage.msg = msg;
     }
 }

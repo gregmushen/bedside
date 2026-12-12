@@ -1,4 +1,5 @@
 use super::*;
+use crate::storageplan::NO_LIMIT;
 use crate::textfmt::human;
 
 #[cfg(target_os = "macos")]
@@ -53,12 +54,48 @@ fn keys_zoom_direction() {
     assert!(st.want_connect);
 }
 
+/// A config whose data directory is a scratch one (the storage page
+/// measures the local host's files), with a few days of files: raw hours,
+/// 1m days, 15m weeks and jobs days.
+fn storage_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
+    let dir = crate::store::TmpDir::new(tag);
+    let data = dir.0.join("data");
+    let now = sys::now();
+    let put = |sub: &str, name: String, size: usize| {
+        let d = data.join(sub);
+        sys::mkdirp(&d).unwrap();
+        std::fs::write(d.join(name), vec![0u8; size]).unwrap();
+    };
+    let hour = now - now.rem_euclid(3600);
+    for h in 1..=72 {
+        put("raw", crate::store::chunk_name(hour - h * 3600), 128 << 10);
+    }
+    let day = now - now.rem_euclid(86400);
+    for d in 1..=20 {
+        put("1m", crate::store::chunk_name(day - d * 86400), 300 << 10);
+    }
+    let week = crate::store::Tiers::default().m15.chunk_secs as i64;
+    for w in 1..=4 {
+        put("15m", crate::store::chunk_name(now - now.rem_euclid(week) - w * week), 150 << 10);
+    }
+    for d in 1..=5 {
+        put("jobs", format!("{}.vjs", day - d * 86400), 40 << 10);
+    }
+    let cfg = Config { data_dir: data, config_path: dir.0.join("config.toml"), ..Config::default() };
+    (dir, cfg)
+}
+
+/// Every visible character inside the page differs from its background.
+#[cfg(feature = "storage")]
+fn readable(s: &Screen) -> bool {
+    s.back.iter().all(|c| c.ch == ' ' || c.st.fg.is_default() || c.st.fg != c.st.bg)
+}
+
 /// `S` in the `?` overlay opens the storage page: it draws inside the
-/// screen at every size; on the local host a change is written into the
-/// config file (nothing else in it changes); remote hosts are read-only.
+/// screen at every size, and says so when the screen is too small.
 #[test]
 fn storage_page_too_small_says_so_and_still_closes() {
-    let cfg = Config::default();
+    let (_dir, cfg) = storage_cfg("tui-storage-small");
     let mut st = fake_state(&cfg, false);
     let mut s = Screen::default();
     for (w, h) in [(23, 30), (80, 7), (20, 6), (12, 1)] {
@@ -73,71 +110,106 @@ fn storage_page_too_small_says_so_and_still_closes() {
     }
 }
 
+/// The local host (its daemon has no `storage_cfg`): the files are
+/// measured here, the slider and the rows edit, Enter shows the summary,
+/// Esc leaves it, `y` writes the config file (only those keys); remote
+/// hosts are read-only.
+#[cfg(feature = "storage")]
 #[test]
 fn storage_page_edits_the_local_config_and_stays_inside() {
-    let cfg = Config::default();
+    let (dir, cfg) = storage_cfg("tui-storage");
     let mut st = fake_state(&cfg, false);
-    let mut info = st.info.as_str().to_string();
-    info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.jobs=223129,42803,15552000,,5\nstore.total=12416613,2563787,,,144\n");
-    st.info.set(info.as_bytes());
-    let dir = crate::store::TmpDir::new("tui-storage");
     let file = dir.0.join("config.toml");
     std::fs::write(&file, "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n").unwrap();
     st.persist_cfg = Some(file.clone());
     assert!(st.on_keys(b"?S"));
-    assert!(st.show_storage && !st.show_help);
+    assert!(st.show_storage && !st.show_help && st.storage.editable());
     let mut s = Screen::default();
-    let sizes = [(24, 8), (30, 10), (38, 12), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
-    // the page adds no write outside the screen to what the view below makes
+    let sizes = [(24, 8), (30, 10), (36, 30), (38, 12), (40, 24), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
+    // the page adds no write outside the screen to what the view below
+    // makes, in a dark and a light theme, and every character shows
     let inside = |st: &mut State, s: &mut Screen, what: &str| {
-        for (w, h) in sizes {
-            s.resize(w, h);
-            st.show_storage = false;
-            s.clear();
-            s.clipped = 0;
-            st.draw(s);
-            let below = s.clipped;
-            st.show_storage = true;
-            s.clear();
-            s.clipped = 0;
-            st.draw(s);
-            assert_eq!(s.clipped, below, "{what} {w}x{h}");
+        for light in [false, true] {
+            st.look.set_light(light);
+            for (w, h) in sizes {
+                s.resize(w, h);
+                st.show_storage = false;
+                s.clear();
+                s.clipped = 0;
+                st.draw(s);
+                let below = s.clipped;
+                st.show_storage = true;
+                s.clear();
+                s.clipped = 0;
+                st.draw(s);
+                assert_eq!(s.clipped, below, "{what} {w}x{h} light={light}");
+                assert!(readable(s), "{what} {w}x{h} light={light}");
+            }
         }
+        st.look.set_light(false);
     };
     inside(&mut st, &mut s, "local");
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "storage") && screen_has(&s, "9.2 MiB") && screen_has(&s, "‹30 d›"), "local, raw retention selected");
-    assert!(st.hits.has(Act::StorageRow(1)));
-    // raw retention 30 -> 60 d, raw budget off -> 10 MiB -> 25 MiB
-    assert!(st.on_keys(b"+j++"));
-    assert!(st.storage.dirty());
+    assert!(screen_has(&s, "total storage ‹no limit›") && screen_has(&s, "★ data on "), "the total selected, the recommendation's reason");
+    assert!(screen_has(&s, "9.0 MiB") && screen_has(&s, "3.0 MiB") && screen_has(&s, "30 d"), "raw: 72 × 128 KiB, 3 MiB a day");
+    assert!(st.hits.has(Act::StorageNotch(0)) && st.hits.has(Act::StorageNotch(NO_LIMIT)) && st.hits.has(Act::StorageRow(1)));
+    // ← from no limit is the last notch; a tap on a notch picks it
+    assert!(st.on_keys(b"\x1b[D"));
+    assert_eq!(st.storage.choice.unwrap().total, Some(50 << 30));
+    assert!(st.act(Act::StorageNotch(1)));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "60 d*") && screen_has(&s, "unsaved"));
-    assert!(st.on_keys(b"\r"));
-    assert!(!st.storage.dirty() && st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 60   # a month\n\n[budget]\nraw = \"25M\"\n");
-    // tap: select the total budget, tap again to step it
-    assert!(st.act(Act::StorageRow(8)));
-    assert_eq!(st.storage.sel, 8);
-    assert!(st.act(Act::StorageRow(8)));
-    assert_eq!(st.storage.edit.unwrap().budgets.total, Some(10 << 20));
+    assert!(screen_has(&s, "‹100M*›"), "the total changed");
+    assert!(screen_has(&s, "auto 21M") && screen_has(&s, "≈ 7 d"), "100M of ~380M: raw first, down to its week");
+    // a drag along the slider from the first notch to the 1G one
+    let at = |st: &State, a: Act| st.hits.items.iter().find(|h| h.act == a).map(|h| (h.x + h.w / 2 + 1, h.y + 1)).unwrap();
+    let (x0, y0) = at(&st, Act::StorageNotch(0));
+    let (x4, _) = at(&st, Act::StorageNotch(4));
+    st.on_keys(format!("\x1b[<0;{x0};{y0}M\x1b[<32;{x4};{y0}M\x1b[<0;{x4};{y0}m").as_bytes());
+    assert_eq!(st.storage.choice.unwrap().total, Some(1 << 30));
+    // 250M; then raw's budget by hand, and 1m kept a year
+    assert!(st.act(Act::StorageNotch(2)));
+    assert!(st.on_keys(b"j+j\t-"));
+    let ch = st.storage.choice.unwrap();
+    assert_eq!((ch.pinned[0].is_some(), ch.retention[1]), (true, 365 * 86400));
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "‹1 y*›") && screen_has(&s, "unsaved"));
+    // Enter: the summary; Esc goes back to editing, q would discard it all
+    assert!(st.on_keys(b"\r") && st.storage.confirm);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "apply to gpu-box:") && screen_has(&s, "total: no limit → 250M") && screen_has(&s, "1m: "), "summary");
+    assert!(st.hits.has(Act::Key(b'y')));
+    assert!(st.on_esc() && !st.storage.confirm && st.show_storage);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
+    assert!(st.on_keys(b"\ry"));
+    assert!(st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
+    let out = std::fs::read_to_string(&file).unwrap();
+    assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n1m = 365\n\n[budget]\nraw = \""), "{out}");
+    assert!(out.contains("\ntotal = \"250M\"\n") && !out.contains("raw = \"25M\"   # auto"), "raw was set by hand: {out}");
+    // reopened from the file: raw set by hand, the planner's rows auto
+    assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Some(250 << 20));
+    assert!(st.storage.choice.unwrap().pinned[0].is_some());
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
     st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new(), ..Default::default() });
     st.host_i = 1;
+    let mut info = st.info.as_str().to_string();
+    info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.jobs=223129,42803,15552000,,5\nstore.total=12416613,2563787,,,144\n");
+    st.info.set(info.as_bytes());
     let before = std::fs::read_to_string(&file).unwrap();
     assert!(st.on_keys(b"?S"));
-    assert!(st.storage.edit.is_none());
-    assert!(st.on_keys(b"+\r"));
+    assert!(!st.storage.editable());
+    assert!(st.on_keys(b"+\ry"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
     inside(&mut st, &mut s, "remote");
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "read-only") && !screen_has(&s, "‹"));
+    assert!(screen_has(&s, "read-only") && screen_has(&s, "bedside storage --target ") && !screen_has(&s, "‹"));
     // a host whose daemon sends no storage figures says so
     st.info.set(b"host=nas\n");
     s.clear();
@@ -145,15 +217,36 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(screen_has(&s, "does not report storage"));
 }
 
+/// At phone width the page keeps the slider, the rows and their cells.
+#[cfg(feature = "storage")]
+#[test]
+fn storage_page_on_a_phone() {
+    let (_dir, cfg) = storage_cfg("tui-storage-phone");
+    let mut st = fake_state(&cfg, false);
+    assert!(st.on_keys(b"?S"));
+    let mut s = Screen::default();
+    s.resize(40, 30);
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    assert!(screen_has(&s, "total ‹no limit›") && screen_has(&s, "50M") && screen_has(&s, "●"));
+    for name in ["raw ", "1m ", "15m ", "jobs "] {
+        assert!(screen_has(&s, name), "{name}");
+    }
+    assert!(st.on_keys(b"\x1b[Bh"), "into raw, its budget down");
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "‹50G*›"), "off by hand, down one: 50G");
+}
+
 /// A live-only daemon (built without storage) has no storage settings: the
 /// page says it keeps its history in memory, on the local host and on a
 /// remote one, and nothing can be changed or saved, even when its info
 /// arrives after the page opened.
+#[cfg(feature = "storage")]
 #[test]
 fn storage_page_of_a_live_only_daemon_is_read_only() {
-    let cfg = Config::default();
+    let (dir, cfg) = storage_cfg("tui-storage-live");
     let mut st = fake_state(&cfg, false);
-    let dir = crate::store::TmpDir::new("tui-storage-live");
     let file = dir.0.join("config.toml");
     std::fs::write(&file, "[retention]\nraw = 30\n").unwrap();
     st.persist_cfg = Some(file.clone());
@@ -172,8 +265,8 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
             s.clear();
             st.draw(&mut s);
             assert!(screen_has(&s, "memory only: this daemon keeps the last 60 min"), "remote={remote} late={late}");
-            assert!(st.storage.edit.is_none() && !screen_has(&s, "‹"));
-            assert!(st.on_keys(b"+j+\r"));
+            assert!(st.storage.choice.is_none() && !screen_has(&s, "‹"));
+            assert!(st.on_keys(b"+j+\ry"));
             assert_eq!(std::fs::read_to_string(&file).unwrap(), "[retention]\nraw = 30\n");
             assert!(st.hits.has(Act::Key(b'q')));
             assert!(st.on_keys(b"q") && !st.show_storage);

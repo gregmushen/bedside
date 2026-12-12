@@ -93,6 +93,12 @@ total = "2G"                  # raw + 1m + 15m + jobs together
 `bedside reload` (or SIGHUP) makes a running daemon take new `[retention]`,
 `[budget]` and `[alerts]` settings; every other setting needs a restart.
 
+The TUI's storage page and `bedside storage --target` write these keys
+for you from one total (docs/STORAGE.md, "One total per machine"),
+changing nothing else in the file. A budget they chose carries the comment
+`# auto` and moves when the total does; remove the comment (or set the
+row on the page) to keep a budget of your own.
+
 ## `[api]`
 
 The daemon's local socket and its TCP API (docs/SECURITY.md).

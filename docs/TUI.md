@@ -133,6 +133,43 @@ they show:
 - 5 rows or fewer, or under 16 columns: no boxes, unboxed lines for CPU,
   RAM, GPUs and network/power (under 8 columns or 2 rows: "too small").
 
+## The storage page
+
+`S` in the `?` overlay opens the storage page for the host shown: one
+total size for its history on a slider, and the rows it is split into
+(docs/STORAGE.md, "One total per machine").
+
+- The top row is the total: `←`/`→` (or a click, a tap, or a drag along
+  the slider) move it between 50M, 100M, 250M, 500M, 1G, 2G, 5G, 10G, 20G,
+  50G and no limit. Above the slider, `▼` marks the use now, `◆` the size
+  the settings shown settle at and `★` the recommended notch; the line
+  below gives the reason ("data on / (1.8 TiB, 354.6 GiB free) → 500M; at
+  default retention it needs ~387.3 MiB").
+- Below it one row each for raw, 1m, 15m and jobs: use and growth per day
+  (wide windows), the budget it gets ("auto 21M": the planner's), its
+  retention, and the history that leaves ("≈ 7 d of 30 d"). `↓` moves into
+  the rows, `tab` switches between a row's budget and its retention, and
+  `←`/`→` move it along its own notches: the row is then set by hand and the
+  others rebalance under the total. `a` gives a row back to the planner (on
+  the total: the recommended notch). Tapping a value selects it, tapping it
+  again steps it up, and the `‹` `›` around the selected value step it
+  down and up.
+- `Enter` shows what changes and what would be deleted at once ("raw:
+  budget auto → 25M; deletes 35.0 MiB older than 8 d"); `y` applies it,
+  `n` or `Esc` goes back. `Esc` or `q` on the page closes it without
+  writing anything.
+
+Applying writes `[retention]` and `[budget]` into the host's config file,
+nothing else in it, and the daemon reloads them. A daemon that says
+`storage_cfg=1` in its info writes its own file when asked over its local
+socket (docs/PROTOCOL.md, "Storage settings"), so this works for a host
+reached through its socket, including a forwarded one; with an older
+local daemon, or none, the TUI measures the files and writes the file
+itself. Over TCP the page is read-only and names the command to run on
+that host (`bedside storage --target 500M`). A daemon built without
+storage keeps its history in memory and has nothing to set; a bedside
+built without the `storage` feature has no storage page.
+
 ## Colours
 
 Colours and btop-view options live in bedside's own `~/.config/bedside/config.toml`

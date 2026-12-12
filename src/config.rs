@@ -902,7 +902,78 @@ impl Storage {
 /// Write the settings of `st` that differ from `old` into the config file
 /// at `path` (created when missing), changing only those `[retention]` and
 /// `[budget]` keys. A budget set to unlimited loses its line.
+#[cfg(test)]
 pub fn save_storage(path: &std::path::Path, old: &Storage, st: &Storage) -> io::Result<()> {
+    save_storage_marked(path, old, st, None)
+}
+
+/// The comment that marks a `[budget]` line a planner chose (the storage
+/// page, `bedside storage`): the planner may change it when the total
+/// moves; a budget without it was set by hand and stays.
+pub const AUTO_MARK: &str = "# auto";
+
+/// Which of the raw, 1m, 15m and jobs `[budget]` lines in `text` carry
+/// [`AUTO_MARK`] as their comment.
+pub fn budget_auto_marks(text: &str) -> [bool; 4] {
+    let mut out = [false; 4];
+    each_budget_line(text, |c, _code, comment| out[c] = comment.trim() == AUTO_MARK);
+    out
+}
+
+/// Calls `f(category, code, comment)` for each raw, 1m, 15m or jobs line
+/// under `[budget]` (any of its sections).
+fn each_budget_line(text: &str, mut f: impl FnMut(usize, &str, &str)) {
+    let mut cur = String::new();
+    for line in text.split('\n') {
+        let code = strip_comment(line);
+        let t = code.trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if t.starts_with('[') {
+            cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+            continue;
+        }
+        if cur != "budget" {
+            continue;
+        }
+        if let Some(eq) = t.find('=')
+            && let Some(c) = crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim()))
+        {
+            f(c, code, &line[code.len()..]);
+        }
+    }
+}
+
+/// `text` with [`AUTO_MARK`] on the `[budget]` lines of the categories in
+/// `auto` and taken off the others; other comments stay.
+fn mark_auto(text: &str, auto: [bool; 4]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for line in text.split('\n') {
+        let code = strip_comment(line);
+        let t = code.trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if t.starts_with('[') {
+            cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+        }
+        let cat = t.find('=').filter(|_| cur == "budget").and_then(|eq| crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim())));
+        let Some(c) = cat else {
+            lines.push(line.to_string());
+            continue;
+        };
+        let comment = line[code.len()..].trim_end_matches('\r');
+        let marked = comment.trim() == AUTO_MARK;
+        lines.push(if auto[c] && comment.is_empty() {
+            format!("{}   {AUTO_MARK}", code.trim_end())
+        } else if !auto[c] && marked {
+            code.trim_end().to_string()
+        } else {
+            line.to_string()
+        });
+    }
+    lines.join("\n")
+}
+
+/// [`save_storage`], and with `auto` the budget lines marked as a
+/// planner's ([`AUTO_MARK`]) or not.
+pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, auto: Option<[bool; 4]>) -> io::Result<()> {
     let text = match sys::read_file(path, 1 << 20) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
@@ -917,11 +988,16 @@ pub fn save_storage(path: &std::path::Path, old: &Storage, st: &Storage) -> io::
     if st.budgets.total != old.budgets.total {
         bud.push(("total", size(st.budgets.total)));
     }
-    if ret.is_empty() && bud.is_empty() && path.exists() {
-        return Ok(());
-    }
+    let before = text.clone();
     let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
     let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
+    let text = match auto {
+        Some(a) => mark_auto(&text, a),
+        None => text,
+    };
+    if text == before && path.exists() {
+        return Ok(());
+    }
     // a mistake here must not leave a config the daemon refuses
     let mut check = Config::default();
     apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -1153,6 +1229,30 @@ url = "http://192.0.2.10"
             set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("jobs", Some("4".into()))]),
             "[budget]\nraw = 1\njobs = 4\n[x]\n[budget]\ntotal = 3\n"
         );
+    }
+
+    /// The planner's budgets carry `# auto`; a budget set by hand loses
+    /// it, other comments stay, and the marks read back.
+    #[test]
+    fn planner_budgets_are_marked_auto() {
+        let dir = crate::store::TmpDir::new("cfg-auto");
+        let p = dir.0.join("config.toml");
+        std::fs::write(&p, "[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\njobs = \"1M\"\n[x]\nraw = 1\n").unwrap();
+        assert_eq!(budget_auto_marks(&std::fs::read_to_string(&p).unwrap()), [true, false, false, false]);
+        let old = load_storage(&p).unwrap();
+        let mut st = old;
+        st.budgets.cat[1] = Some(3 << 20);
+        st.budgets.total = Some(1 << 30);
+        save_storage_marked(&p, &old, &st, Some([false, true, true, true])).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out, "[budget]\nraw = \"5M\"\n15m = \"9M\"  # mine\njobs = \"1M\"   # auto\n1m = \"3M\"   # auto\ntotal = \"1G\"\n[x]\nraw = 1\n");
+        assert_eq!(budget_auto_marks(&out), [false, true, false, true]);
+        // only the marks change: still written; nothing changes: untouched
+        save_storage_marked(&p, &st, &st, Some([true, true, false, true])).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().starts_with("[budget]\nraw = \"5M\"   # auto\n"));
+        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
+        save_storage_marked(&p, &st, &st, Some([true, true, false, true])).unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
     }
 
     #[test]

@@ -487,6 +487,50 @@ pub fn file_size(path: impl AsRef<Path>) -> Option<u64> {
     fs::metadata(path).ok().map(|m| m.len())
 }
 
+/// The filesystem holding `path` (which must exist): its mount point, its
+/// size and the bytes free to this user. The mount point is the last
+/// parent on the same device (Unix) or the drive (Windows).
+#[cfg(unix)]
+pub fn fs_space(path: &Path) -> Option<(String, u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let p = fs::canonicalize(path).ok()?;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs is plain old data the call fills; c is NUL-terminated.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    // field widths differ between Linux and macOS
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    let (frsize, blocks, avail) = (st.f_frsize as u64, st.f_blocks as u64, st.f_bavail as u64);
+    let dev = fs::metadata(&p).ok()?.dev();
+    let mut mount = p.as_path();
+    while let Some(up) = mount.parent() {
+        if fs::metadata(up).map(|m| m.dev()).ok() != Some(dev) {
+            break;
+        }
+        mount = up;
+    }
+    Some((mount.to_string_lossy().into_owned(), frsize.saturating_mul(blocks), frsize.saturating_mul(avail)))
+}
+
+/// The filesystem holding `path` (Windows): its drive, size and the bytes
+/// free to this user.
+#[cfg(windows)]
+pub fn fs_space(path: &Path) -> Option<(String, u64, u64)> {
+    let w = crate::win::wide(path.as_os_str());
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: w is NUL-terminated; three out-pointers to u64s.
+    if unsafe { crate::win::ffi::GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } == 0 {
+        return None;
+    }
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let drive = if s.len() >= 2 && s.as_bytes()[1] == b':' { format!("{}\\", &s[..2]) } else { s.to_string() };
+    Some((drive, total, avail))
+}
+
 /// Directory entry names (skips unreadable entries); empty when missing.
 pub fn list_dir(path: impl AsRef<Path>) -> Vec<String> {
     match fs::read_dir(path) {

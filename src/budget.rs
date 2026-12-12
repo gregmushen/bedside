@@ -342,7 +342,11 @@ fn per_day(cat: &Cat, now: i64) -> Option<f64> {
 
 /// Use of the four categories, then the total (its `retention` is unused).
 pub fn usage(root: &Path, tiers: &Tiers, jobs_retention: i64, b: &Budgets, now: i64) -> [Usage; 5] {
-    let cats = scan(root, tiers, jobs_retention, now);
+    usage_of(&scan(root, tiers, jobs_retention, now), b, now)
+}
+
+/// [`usage`] of categories already scanned.
+pub fn usage_of(cats: &[Cat; 4], b: &Budgets, now: i64) -> [Usage; 5] {
     let mut u: [Usage; 5] = Default::default();
     for (i, c) in cats.iter().enumerate() {
         u[i] = Usage {

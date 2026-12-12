@@ -13,6 +13,8 @@ bedside daemon [--interval SECONDS] [--log FILE]  collector + read-only API; --l
                                                   FILE (kept under 1 MiB), not stderr
 bedside status                                    daemon, storage use per tier, projection
 bedside reload                                    daemon re-reads [retention], [budget], [alerts] (or SIGHUP)
+bedside storage [--target SIZE|auto|off] [--dry-run]
+                                                  one total size for this machine's history (below)
 bedside show [-n 30]                              the latest samples, one line each
 bedside tail [-n 10]                              the same, then follow new samples
 bedside summary --since 7d [--json]               avg/p5/p50/p95/max, time above thresholds,
@@ -77,6 +79,39 @@ is the plug, the whole Mac, or the CPU package; the GPU is the first one.
 
 `export --wall` adds a `wall_w` column, the estimated power at the wall.
 `--step` averages the samples into buckets of that size.
+
+## storage
+
+`bedside storage` shows how this machine's history is kept: where the
+data directory is and how big its filesystem is, the recommended total and
+why, and per store (raw, 1m, 15m, jobs) its use, growth per day, budget,
+retention and the history that leaves. `--target SIZE` (500M, 2G; `auto`:
+the recommended one; `off`: no limit) plans that total the way the TUI's
+storage page does (docs/STORAGE.md, "One total per machine"): every row's
+budget becomes the planner's and the retentions stay. It prints what
+changes and what would be deleted at once, then has the local daemon
+write its config file and reload; `--dry-run` stops before that.
+
+```
+$ bedside storage --target 100M --dry-run
+data         /home/me/.local/state/bedside (on /: 1.8 TiB, 354.7 GiB free)
+config       /home/me/.config/bedside/config.toml
+recommended  data on / (1.8 TiB, 354.7 GiB free) → 500M; at default retention it needs ~387.3 MiB
+total        no limit → 100M, settles at ~99.2 MiB
+store         used      per day             budget    keep      history  now
+raw       60.0 MiB      3.0 MiB    auto → auto 21M    30 d        ≈ 7 d  deletes 39.0 MiB older than 7 d
+1m        17.6 MiB    300.0 KiB    auto → auto 26M     2 y       ≈ 88 d
+15m        1.5 MiB     21.4 KiB    auto → auto 51M    10 y      ≈ 6.7 y
+jobs       1.6 MiB     40.0 KiB  auto → auto 1200k   180 d       ≈ 30 d  deletes 400.0 KiB older than 30 d
+agents/, jobs/live.state and the open hour (the WAL) are outside the budgets
+
+dry run: nothing written
+```
+
+It works on the machine it runs on: over ssh, `ssh HOST bedside storage
+--target 1G`. With no daemon running it writes the config file for the
+daemon's next start; with a daemon older than this command, it writes the
+file and runs `bedside reload`.
 
 ## For agents
 

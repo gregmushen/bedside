@@ -56,6 +56,7 @@ mod series;
 mod service;
 mod show;
 mod status;
+mod storageplan;
 mod store;
 mod sys;
 mod textfmt;
@@ -89,6 +90,10 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside status                                     daemon and storage status
        bedside reload                                     the daemon re-reads [retention], [budget]
                                                        and [alerts] (or SIGHUP)
+       bedside storage [--target SIZE|auto|off] [--dry-run]
+                                                       one total size for this machine's history:
+                                                       the plan per store and the recommended
+                                                       total; --target sets it ([budget])
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
        bedside summary --since 7d [--json]                metric statistics, power and cost
@@ -181,6 +186,7 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("token", &["net"]),
     ("discover", &["net"]),
     ("fsck", &["storage"]),
+    ("storage", &["storage"]),
     ("chunk-stats", &["storage"]),
     ("recode", &["storage"]),
     ("fuzz-chunks", &["storage"]),
@@ -240,6 +246,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--defaults", Val::Flag),
     ("--stdio", Val::Flag),
     ("--dry-run", Val::Flag),
+    ("--target", Val::Text("SIZE|auto|off")),
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
     ("--out", Val::Text("DIR")),
@@ -281,6 +288,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("daemon", false, &["--interval", "--log"], 0),
     cmd("status", false, &[], 0),
     cmd("reload", false, &[], 0),
+    cmd("storage", false, &["--target", "--dry-run"], 0),
     cmd("show", true, &["--interval", "-n"], 0),
     cmd("tail", true, &["--interval", "-n"], 0),
     cmd("summary", true, &["--interval", "--since", "--json"], 0),
@@ -591,6 +599,8 @@ fn main() {
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
+        #[cfg(feature = "storage")]
+        "storage" => status::storage_cmd(&cfg, args.opt("--target"), args.flag("--dry-run")),
         "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
         "connect" => {
             eprintln!("bedside: connect needs --stdio (the only transport so far)");
