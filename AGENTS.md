@@ -14,9 +14,13 @@ shootout pages in `site/`.
 - Work on the ports, the harness or the measurement scripts goes to
   bedside-testlangs, not here. A new measurement round lands its data and
   site changes here.
-- **Don't take shootout issues or tasks unless the person asking names them
-  explicitly** (for example "update the shootout data"). A general request
-  ("work the issue queue", "clean up the repo", "update the docs") does not
-  include them: skip them and say you skipped them.
+- Shootout results here (the write-ups, `docs/shootout/`, the site's
+  shootout pages) are ordinary docs: keep them accurate when bedside
+  changes, like any other. Change bedside-testlangs only when the task
+  is about the ports, the harness or the scripts, or the owner asks.
+- bedside no longer keeps its file formats, wire protocol or output
+  compatible with the ports; nothing here has to match them.
 - Paths like `testlangs/<lang>/...` and `tools/shootout/...` in the results
-  documents refer to bedside-testlangs.
+  documents refer to bedside-testlangs. The Rust port's development notes
+  (build, size, footprint and storage measured against Zig) are in
+  bedside-testlangs at `testlangs/rust/docs/DEV-NOTES.md`.

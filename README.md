@@ -172,7 +172,7 @@ host's CPU, memory and power once a second.
 ## Footprint
 
 Measured on the machines it was developed on (details in
-[docs/DEV-NOTES.md](docs/DEV-NOTES.md#footprint-measured);
+[the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#footprint-measured);
 [docs/FEATURES.md](docs/FEATURES.md) has the binary sizes and memory of
 each feature set):
 
@@ -210,7 +210,7 @@ each feature set):
 - [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
   the on-disk format and the daemon's wire protocol.
 - [docs/FUZZING.md](docs/FUZZING.md): the fuzz targets.
-- [docs/DEV-NOTES.md](docs/DEV-NOTES.md): build times, code size, tests,
+- [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md): build times, code size, tests,
   footprint, storage size, dependencies and bugs.
 - [docs/SHOOTOUT.md](docs/SHOOTOUT.md),
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
