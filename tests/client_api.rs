@@ -329,6 +329,19 @@ fn storage_settings_over_the_socket_not_tcp() {
     let o = run(&["--target", "250M"]);
     assert!(o.contains("\nset 250M: reloaded "), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"250M\""));
+    let o = run(&["--target", "250M"]);
+    assert!(o.ends_with("\nnothing to change\n"), "{o}");
+    // a --dump of the page through this daemon writes nothing, even asked to
+    if cfg!(feature = "tui") {
+        let applied = std::fs::read_to_string(&file).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.args(["--dump", "100x24", "--keys", "?Sh\ry"]);
+        scratch_args(&mut cmd, &s.0);
+        let o = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("nothing written (--dump)"), "{out}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), applied);
+    }
     // over TCP: refused, whatever the request
     if !cfg!(feature = "net") {
         return;

@@ -93,8 +93,10 @@ what is left among the others:
   loses, while the 15-minute rollups are the cheapest and the only record
   of the oldest times. Below the floors' sum every floor shrinks alike.
 - A planner's budget is written with the comment `# auto` in `[budget]`
-  (rounded down to whole MiB, or KiB under 10 MiB); a budget without it was
-  set by hand and the planner leaves it alone. `total` is written as
+  (after a comment already there; rounded down to whole MiB, or KiB under
+  10 MiB), and a category with no line is the planner's too. A budget
+  without the mark was set by hand and the planner leaves it alone; a row
+  set by hand to no budget of its own is written `"off"`. `total` is written as
   `[budget] total`, so the daemon's own rule above still applies when growth
   changes.
 

@@ -4,8 +4,8 @@
 //! - `v` (no payload) reads what a planner of `[retention]` and `[budget]`
 //!   needs: the data directory, the filesystem it is on, each category's
 //!   use, growth, retention and budget, and every file a budget could
-//!   delete. The answer `V` is text: `key=value` lines ([`write`],
-//!   [`parse`]).
+//!   delete. The answer `V` is text: `key=value` lines ([`write()`],
+//!   [`parse()`]).
 //! - `u` sets `[retention]` and `[budget]` keys ([`Settings`]): the daemon
 //!   writes them into its own config file (nothing else in it changes) and
 //!   reloads, as `l` does; the answer is `O`.
@@ -256,7 +256,7 @@ pub fn encode_set(b: &mut Vec<u8>, s: &Settings) {
 }
 
 /// A `u` payload. Err for anything that is not a known key with a valid
-/// value (a retention must be positive; a size at most 2^60 bytes), or a
+/// value (a retention must not be negative; a size at most 2^60 bytes), or a
 /// payload over [`MAX_SET`].
 pub fn decode_set(payload: &[u8]) -> Result<Settings, Corrupt> {
     if payload.len() > MAX_SET {
@@ -284,7 +284,7 @@ pub fn decode_set(payload: &[u8]) -> Result<Settings, Corrupt> {
             s.budget[cat_index(c).ok_or(Corrupt)?] = Some(size(v)?);
         } else if let Some(c) = k.strip_prefix("retention.") {
             let r: i64 = v.parse().map_err(|_| Corrupt)?;
-            if r <= 0 || !crate::sane_time(r) {
+            if r < 0 || !crate::sane_time(r) {
                 return Err(Corrupt);
             }
             s.retention[cat_index(c).ok_or(Corrupt)?] = Some(r);
@@ -340,17 +340,11 @@ mod tests {
         assert_eq!(text, "retention.raw=86400\nretention.jobs=604800\nbudget.raw=5242880\nbudget.1m=off\nbudget.total=off\nauto=raw\n");
         assert_eq!(decode_set(&b[5..]).unwrap(), s);
         assert_eq!(decode_set(b"").unwrap(), Settings::default());
-        for bad in [
-            &b"retention.raw=0"[..],
-            b"retention.raw=-5",
-            b"retention.agents=5",
-            b"budget.raw=lots",
-            b"budget.raw=2000000000000000000",
-            b"what=1",
-            b"x",
-            b"auto=wal",
-            b"\xff",
-        ] {
+        // 0 is a retention the config file takes
+        assert_eq!(decode_set(b"retention.raw=0").unwrap().retention[0], Some(0));
+        for bad in
+            [&b"retention.raw=-5"[..], b"retention.agents=5", b"budget.raw=lots", b"budget.raw=2000000000000000000", b"what=1", b"x", b"auto=wal", b"\xff"]
+        {
             assert!(decode_set(bad).is_err(), "{}", String::from_utf8_lossy(bad));
         }
         assert!(decode_set(&vec![b'\n'; MAX_SET + 1]).is_err());

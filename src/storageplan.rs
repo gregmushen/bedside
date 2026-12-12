@@ -126,7 +126,8 @@ impl Input {
     /// From what a daemon's info says (`store.*`): no files, no
     /// filesystem (a TCP client gets no more).
     pub fn from_usage(usage: [Usage; 5], now: i64) -> Input {
-        Input { now, data_dir: String::new(), config: String::new(), fs: None, usage, cats: None, auto: [false; 4] }
+        // the marks are not known: a budget is the planner's (as a missing line is)
+        Input { now, data_dir: String::new(), config: String::new(), fs: None, usage, cats: None, auto: [true; 4] }
     }
 
     /// The `V` answer for this input.
@@ -342,17 +343,11 @@ pub struct Choice {
 
 impl Choice {
     /// The settings in use: budgets the config marks `# auto`, and rows
-    /// without a budget, are the planner's; others were set by hand.
+    /// without a budget line, are the planner's; others (`"off"` too)
+    /// were set by hand.
     pub fn current(input: &Input) -> Choice {
         let st = input.current();
-        Choice {
-            total: st.budgets.total,
-            retention: st.retention,
-            pinned: std::array::from_fn(|c| match st.budgets.cat[c] {
-                Some(b) if !input.auto[c] => Some(Some(b)),
-                _ => None,
-            }),
-        }
+        Choice { total: st.budgets.total, retention: st.retention, pinned: std::array::from_fn(|c| (!input.auto[c]).then_some(st.budgets.cat[c])) }
     }
 
     /// The settings in use exactly, every row's budget as it is (what a
@@ -394,11 +389,29 @@ pub struct Plan {
     pub over: bool,
 }
 
+/// The settings in use as a plan, unchanged: every row's budget as it is
+/// now (not replanned for today's growth), marked the planner's or not
+/// as the config file says. What a change is compared against.
+pub fn plan_now(input: &Input) -> Plan {
+    let mut p = plan(input, &Choice::literal(input));
+    for (r, a) in p.rows.iter_mut().zip(input.auto) {
+        r.auto = a;
+    }
+    p
+}
+
+/// Whether `choice` writes anything: its settings or ownership differ from
+/// those in use.
+pub fn changes(input: &Input, choice: &Choice) -> bool {
+    let (st, auto) = plan(input, choice).storage(choice);
+    st != input.current() || auto != input.auto
+}
+
 impl Plan {
     /// The settings to write, and which budgets are the planner's.
     pub fn storage(&self, choice: &Choice) -> (Storage, [bool; 4]) {
         let st = Storage { retention: choice.retention, budgets: Budgets { cat: std::array::from_fn(|c| self.rows[c].budget), total: self.total } };
-        (st, std::array::from_fn(|c| self.rows[c].auto && self.rows[c].budget.is_some()))
+        (st, std::array::from_fn(|c| self.rows[c].auto))
     }
 }
 
@@ -495,22 +508,22 @@ pub struct Deleted {
 /// (crate::budget::plan). None without the files.
 pub fn deletions(input: &Input, st: &Storage) -> Option<[Deleted; 4]> {
     let now_del = run_deletions(input, &input.current())?;
-    let new_del = run_deletions(input, st)?;
-    Some(std::array::from_fn(|c| {
-        let (a, b) = (new_del[c], now_del[c]);
-        if a.files <= b.files { Deleted::default() } else { Deleted { files: a.files - b.files, bytes: a.bytes.saturating_sub(b.bytes), before: a.before } }
-    }))
-}
-
-fn run_deletions(input: &Input, st: &Storage) -> Option<[Deleted; 4]> {
-    let cats = input.cats.as_ref()?;
-    let now = input.now;
     let mut out = [Deleted::default(); 4];
-    let gone = |out: &mut [Deleted; 4], c: usize, f: &DataFile| {
+    // by file, not by count: a different file can go instead of one
+    for (c, f) in run_deletions(input, st)?.into_iter().filter(|g| !now_del.contains(g)) {
         out[c].files += 1;
         out[c].bytes += f.size;
         out[c].before = out[c].before.max(f.end);
-    };
+    }
+    Some(out)
+}
+
+/// The files `st` deletes: (category, file).
+fn run_deletions(input: &Input, st: &Storage) -> Option<Vec<(usize, DataFile)>> {
+    let cats = input.cats.as_ref()?;
+    let now = input.now;
+    let mut out = Vec::new();
+    let gone = |out: &mut Vec<(usize, DataFile)>, c: usize, f: &DataFile| out.push((c, f.clone()));
     let mut left: [Cat; 4] = cats.clone();
     for (c, cat) in left.iter_mut().enumerate() {
         cat.retention = st.retention[c];
@@ -736,7 +749,7 @@ mod tests {
         j.usage[0].budget = Some(64 * MB);
         j.usage[1].budget = Some(32 * MB);
         j.usage[4].budget = Some(GB);
-        j.auto[1] = true;
+        j.auto[0] = false;
         let c = Choice::current(&j);
         assert_eq!((c.total, c.pinned), (Some(GB), [Some(Some(64 * MB)), None, None, None]));
     }
@@ -776,6 +789,23 @@ mod tests {
         st.retention[3] = 30 * DAY;
         assert_eq!(deletions(&i, &st).unwrap()[3].files, 1);
         assert_eq!(deleted_line(&Deleted::default(), NOW), "");
+        // a different file going counts even when as many go: jobs' month
+        // file (oldest start) by a budget instead of a day file by retention
+        let mut month = file(NOW - 60 * DAY, NOW - 30 * DAY, 10);
+        month.name = "month".into();
+        let mut day = file(NOW - 50 * DAY, NOW - 49 * DAY, 10);
+        day.name = "day".into();
+        let mut newest = file(NOW - DAY, NOW, 1);
+        newest.keep = true;
+        let mut cats = i.cats.clone().unwrap();
+        cats[3] = cat("jobs", DAY, 45 * DAY, vec![month, day, newest]);
+        i.cats = Some(cats);
+        i.usage[3].retention = 45 * DAY;
+        let mut st = i.current();
+        st.retention[3] = 365 * DAY;
+        st.budgets.cat[3] = Some(15);
+        let d = deletions(&i, &st).unwrap();
+        assert_eq!((d[3].files, d[3].bytes, d[3].before), (1, 10, NOW - 30 * DAY));
     }
 
     #[test]
@@ -793,7 +823,8 @@ mod tests {
         st.budgets.cat[0] = Some(5 * MB);
         st.budgets.total = Some(GB);
         let i = Input::gather(&dir.0, &cfg, &st, NOW);
-        assert_eq!(i.auto, [true, false, false, false]);
+        // raw is marked, the others have no line: all the planner's
+        assert_eq!(i.auto, [true; 4]);
         assert_eq!((i.usage[0].files, i.usage[0].bytes, i.usage[0].per_day), (30, 30_000, Some(24_000.0)));
         assert!(i.fs.as_ref().is_some_and(|f| f.size > 0 && !f.mount.is_empty()), "{:?}", i.fs);
         let mut text = String::new();

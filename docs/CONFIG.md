@@ -96,8 +96,9 @@ total = "2G"                  # raw + 1m + 15m + jobs together
 The TUI's storage page and `bedside storage --target` write these keys
 for you from one total (docs/STORAGE.md, "One total per machine"),
 changing nothing else in the file. A budget they chose carries the comment
-`# auto` and moves when the total does; remove the comment (or set the
-row on the page) to keep a budget of your own.
+`# auto` (as does a category with no budget line) and moves when the total
+does; remove the mark (or set the row on the page) to keep a budget of your
+own, and write `"off"` for none that the planner leaves alone.
 
 ## `[api]`
 

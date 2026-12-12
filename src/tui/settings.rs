@@ -162,7 +162,8 @@ impl<'c> State<'c> {
             match r {
                 Ok(t) => {
                     v.input = Some(Input::from_facts(&proto::storage::parse(&t)));
-                    v.src = Src::Daemon(addr);
+                    // --dump writes nothing, not even through the daemon
+                    v.src = if self.persist_cfg.is_some() { Src::Daemon(addr) } else { Src::File(None) };
                 }
                 Err(e) => v.msg = format!("cannot read the daemon's storage figures: {}", proto::conn_why(&e)),
             }
@@ -221,12 +222,18 @@ impl<'c> State<'c> {
         if !self.storage.editable() {
             return;
         }
-        if !self.storage.dirty() {
+        let writes = match (&self.storage.input, &self.storage.choice) {
+            (Some(i), Some(c)) => crate::storageplan::changes(i, c),
+            _ => false,
+        };
+        if !writes {
             self.storage.msg = "nothing changed: ←→ move the total, ↓ a row".into();
             return;
         }
         self.storage.msg.clear();
         self.storage.confirm = true;
+        // `y` waits until a frame has shown the whole review
+        self.storage.review_fits.set(false);
     }
 
     /// `y` on the summary: write the settings and have the daemon reload
@@ -234,6 +241,10 @@ impl<'c> State<'c> {
     pub(super) fn storage_apply(&mut self) {
         use storageview::Src;
         if !self.storage.confirm || !self.storage.editable() {
+            return;
+        }
+        if !self.storage.review_fits.get() {
+            // never apply what the window could not show
             return;
         }
         self.storage.confirm = false;

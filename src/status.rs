@@ -176,8 +176,8 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         Some(t) => Some(budget::parse_size(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("--target: {e}")))?),
     };
     let base = Choice::current(&input);
-    let choice = total.map_or(base, |t| Choice::auto(&input, t));
-    let mut o = storage_report(&input, &base, &choice);
+    let choice = total.map(|t| Choice::auto(&input, t));
+    let mut o = storage_report(&input, &base, choice.as_ref());
     let Some(t) = total else {
         let _ = writeln!(
             o,
@@ -187,8 +187,10 @@ bedside storage --target {} sets the recommended total (--dry-run first shows wh
         );
         return print(&o);
     };
-    if dry_run || choice == base {
-        o.push_str(if choice == base {
+    let choice = choice.unwrap_or(base);
+    let changes = sp::changes(&input, &choice);
+    if dry_run || !changes {
+        o.push_str(if !changes {
             "
 nothing to change
 "
@@ -252,7 +254,7 @@ wrote {}",
 /// The plan as text: where the data is, the recommendation, the total and
 /// each row (budget, retention, the history it leaves, what goes at once).
 #[cfg(feature = "storage")]
-fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: &crate::storageplan::Choice) -> String {
+fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: Option<&crate::storageplan::Choice>) -> String {
     use crate::storageplan as sp;
     let mut o = String::new();
     let h = sys::human_bytes;
@@ -267,8 +269,10 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let _ = writeln!(o, "config       {}", input.config);
     let rec = sp::recommend(input);
     let _ = writeln!(o, "recommended  {}", sp::rec_line(input, &rec));
-    let p = sp::plan(input, ch);
-    let old = sp::plan(input, base);
+    // the settings as they are (not replanned), and with a target the plan
+    let old = sp::plan_now(input);
+    let p = ch.map_or(old, |c| sp::plan(input, c));
+    let ch = ch.unwrap_or(base);
     if ch.total == base.total {
         let _ = writeln!(o, "total        {}, settles at ~{}", sp::size_label(ch.total), h(p.steady));
     } else {

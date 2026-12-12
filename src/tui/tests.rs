@@ -185,7 +185,19 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.hits.has(Act::Key(b'y')));
     assert!(st.on_esc() && !st.storage.confirm && st.show_storage);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
-    assert!(st.on_keys(b"\ry"));
+    // y before a frame showed the review applies nothing
+    assert!(st.on_keys(b"\ry") && st.storage.confirm);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n");
+    // too short a window for every line of it: no y
+    s.resize(60, 11);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "do not fit") && !st.hits.has(Act::Key(b'y')), "short window");
+    assert!(st.on_keys(b"y") && st.storage.confirm);
+    s.resize(100, 30);
+    s.clear();
+    st.draw(&mut s);
+    assert!(st.on_keys(b"y"));
     assert!(st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
     let out = std::fs::read_to_string(&file).unwrap();
     assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n1m = 365\n\n[budget]\nraw = \""), "{out}");

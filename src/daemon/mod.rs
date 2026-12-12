@@ -1150,7 +1150,8 @@ mod tests {
         c.write_all(&get).unwrap();
         d.read_client(0);
         let (_, body) = read_answer(&mut d, &mut c);
-        assert_eq!(storage::parse(&body).auto, [true, false, false, false]);
+        // jobs by hand; raw marked, 1m and 15m without a line: the planner's
+        assert_eq!(storage::parse(&body).auto, [true, true, true, false]);
         // a payload that does not decode changes nothing
         let mut bad = Vec::new();
         let at = proto::begin(&mut bad, req::SET_STORAGE);

@@ -55,6 +55,8 @@ pub struct View {
     /// the daemon keeps its history in memory for this many seconds
     /// (`storage=memory`, built without storage): nothing to show or set
     pub memory: Option<i64>,
+    /// the last frame showed every line of the review: `y` may apply it
+    pub review_fits: std::cell::Cell<bool>,
 }
 
 impl View {
@@ -177,9 +179,33 @@ fn budget_text(p: &Plan, c: usize) -> String {
     }
 }
 
+/// `l` in lines of at most `w` columns, broken at spaces; the lines after
+/// the first are indented.
+fn wrap(l: &str, w: usize) -> Vec<String> {
+    let w = w.max(8);
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for word in l.split(' ') {
+        let n = cur.chars().count();
+        let pre = if out.is_empty() { 0 } else { 4 };
+        if n > pre && n + 1 + word.chars().count() > w {
+            out.push(std::mem::take(&mut cur));
+        }
+        if cur.is_empty() {
+            cur = if out.is_empty() { String::new() } else { "    ".into() };
+        } else {
+            cur.push(' ');
+        }
+        cur.push_str(word);
+    }
+    out.push(cur);
+    out.into_iter().map(|l| super::cut(&l, w).to_string()).collect()
+}
+
 /// The lines Enter shows: each change, and what goes at once.
 pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
-    let (old_p, new_p) = (sp::plan(input, base), sp::plan(input, ch));
+    // against the settings as they are, not replanned for today's growth
+    let (old_p, new_p) = (sp::plan_now(input), sp::plan(input, ch));
     let (st, _) = new_p.storage(ch);
     let del = sp::deletions(input, &st);
     let mut out = Vec::new();
@@ -228,7 +254,15 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     }
     let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(100);
-    let mh = s.h.saturating_sub(2).min(15);
+    // the review takes the height it needs: every line of it, or no `y`
+    let review = match (&v.input, v.choice) {
+        (Some(i), Some(ch)) if v.confirm && v.editable() => {
+            let lw = mw.saturating_sub(4);
+            summary(i, &v.base.unwrap_or(ch), &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
+        }
+        _ => 0,
+    };
+    let mh = s.h.saturating_sub(2).min(review.max(15));
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = cx.bg_ink();
     let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
@@ -325,6 +359,47 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         in_.text(s, x, y, super::cut(&sum, w - x), cx.gtext());
     }
     y += 1;
+    if v.confirm && edit {
+        // what Enter would apply, in place of the slider and the rows;
+        // every line of it, or no `y`
+        let foot = h - 2;
+        let mut lines = Vec::new();
+        for l in summary(input, &base, &ch) {
+            lines.extend(wrap(&l, w - 2));
+        }
+        let fits = y + 1 + lines.len() <= foot;
+        v.review_fits.set(fits);
+        if fits {
+            in_.text(s, 0, y, super::cut(&format!("apply to {host}:"), w), cx.title_st());
+            y += 1;
+            for l in &lines {
+                in_.text(s, if l.starts_with(' ') { 0 } else { 2 }, y, l, fill);
+                y += 1;
+            }
+        } else {
+            let msg = "the changes do not fit this window: make it larger to review them, or run bedside storage --dry-run on the host";
+            for l in wrap(msg, w).into_iter().take(foot.saturating_sub(y)) {
+                in_.text(s, 0, y, &l, fill);
+                y += 1;
+            }
+        }
+        let what = match &v.src {
+            Src::Daemon(_) => "the daemon writes its config file and reloads",
+            Src::File(Some(_)) => "writes config.toml and reloads the daemon",
+            _ => "--dump: nothing is written",
+        };
+        let keys: &[(&str, &str, Act)] =
+            if fits { &[("y", " apply  ", Act::Key(b'y')), ("n", " back", Act::Key(b'n'))] } else { &[("n", " back", Act::Key(b'n'))] };
+        let mut x = 0;
+        for &(k, l, a) in keys {
+            let x0 = x;
+            x += in_.text(s, x, foot, k, cx.hi_st());
+            x += in_.text(s, x, foot, l, fill);
+            hits.add(in_.r.x + x0, in_.r.y + foot, x - x0, 1, a);
+        }
+        in_.text(s, 0, foot + 1, super::cut(what, w), cx.gtext());
+        return;
+    }
     // the slider: notch i at column xs(i), the marks above, labels below
     let bw = w - 2;
     let xs = |pos: f64| 1 + ((pos / NO_LIMIT as f64) * (bw - 1) as f64).round() as usize;
@@ -397,34 +472,6 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         y += 1;
     }
     let foot = h - 2;
-    if v.confirm && edit {
-        // what Enter would apply, in place of the rows
-        let lines = summary(input, &base, &ch);
-        in_.text(s, 0, y, super::cut(&format!("apply to {host}:"), w), cx.title_st());
-        y += 1;
-        for l in lines {
-            if y >= foot {
-                break;
-            }
-            in_.text(s, 2, y, super::cut(&l, w - 2), fill);
-            y += 1;
-        }
-        let what = match &v.src {
-            Src::Daemon(_) => "the daemon writes its config file and reloads",
-            Src::File(Some(_)) => "writes config.toml and reloads the daemon",
-            _ => "--dump: nothing is written",
-        };
-        let keys: [(&str, &str, Act); 2] = [("y", " apply  ", Act::Key(b'y')), ("n", " back", Act::Key(b'n'))];
-        let mut x = 0;
-        for (k, l, a) in keys {
-            let x0 = x;
-            x += in_.text(s, x, foot, k, cx.hi_st());
-            x += in_.text(s, x, foot, l, fill);
-            hits.add(in_.r.x + x0, in_.r.y + foot, x - x0, 1, a);
-        }
-        in_.text(s, 0, foot + 1, super::cut(what, w), cx.gtext());
-        return;
-    }
     // the rows: name, used and growth (wide), budget, keep, history
     let (xb, xk, xh) = if wide { (27, 42, 52) } else { (5, 18, 26) };
     if header {

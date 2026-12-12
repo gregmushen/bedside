@@ -379,21 +379,21 @@ ignored and later versions may append fields:
 | `fs.mount` | `/` | mount point of the filesystem holding the data directory (absent when unknown) |
 | `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
 | `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
-| `auto` | `auto=raw,1m` | the `[budget]` lines that carry the comment `# auto` (a planner's, not set by hand) |
+| `auto` | `auto=raw,1m` | the budgets a planner owns: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand |
 | `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
 
 `u` carries text lines, each optional:
 
 | line | meaning |
 |------|---------|
-| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (more than 0) |
+| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (0 or more, as the config file takes) |
 | `budget.<c>=<bytes>` or `budget.<c>=off` | that `[budget]` key, or none |
 | `budget.total=<bytes>` or `budget.total=off` | `[budget] total` |
-| `auto=<c>,<c>` | mark these budgets set in this request `# auto`; the other budgets set in it lose the mark |
+| `auto=<c>,<c>` | these budgets set in this request are a planner's: marked `# auto` (after any comment there), or with no line when `off`; the other budgets set in it lose the mark, and one set `off` is written `"off"` |
 
 The daemon writes the keys that differ from its config file into it,
 changing nothing else there (comments, other sections and key spellings
-stay; a budget set to `off` loses its line), then reloads as for `l` and
+stay), then reloads as for `l` and
 answers `O`. A payload with an unknown key, a bad value or over 4096 bytes
 is `E` `Corrupt`; a file it cannot read or write, or one that would not
 load afterwards, `E` `SaveFailed`, and nothing changed.

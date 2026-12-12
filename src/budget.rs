@@ -92,7 +92,7 @@ pub fn fmt_size(b: u64) -> String {
 
 // ---------------------------------------------------------------- files
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFile {
     pub name: String,
     /// span covered, Unix seconds [start, end)
