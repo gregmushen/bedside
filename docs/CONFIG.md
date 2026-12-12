@@ -91,17 +91,18 @@ category over its budget loses its oldest whole files until it fits
 
 `total` is `"auto"` unless set: the limit the planner recommends for this
 machine from the disk the data is on and how fast the history grows,
-re-evaluated by the daemon at start, on reload and daily (it logs a
-change). Write a size to fix it, or `"off"` for no limit. It is a limit,
+capped at 256M (a lower recommendation stays lower), re-evaluated by the
+daemon at start, on reload and daily (it logs a change). Sizes are binary:
+`M` is MiB, `G` GiB. Write a size to fix it, or `"off"` for no limit. It is a limit,
 not a reservation: nothing is preallocated. A category budget unset means
 none of its own (the planner may set one when the total is too small for
 the default retention).
 
 ```toml
 [budget]
-raw = "500M"                  # 500M, 2G, 800k (binary units); a bare number is MB
+raw = "512M"                  # 512M, 2G, 800k (binary: MiB, GiB, KiB); a bare number is MiB
 1m = "1G"
-15m = "250M"
+15m = "256M"
 jobs = "100M"
 total = "2G"                  # raw + 1m + 15m + jobs together; "auto" (the default) or "off"
 ```

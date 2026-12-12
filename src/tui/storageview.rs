@@ -582,7 +582,13 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         } else if v.dirty() {
             "unsaved: Enter shows what changes before anything is written".to_string()
         } else if v.row == 0 {
-            format!("★ auto: the recommended {}; ↓ sets a row by hand, the others rebalance", budget::fmt_size(rec.bytes()))
+            let r = budget::fmt_size(rec.bytes());
+            let head = if rec.auto_capped() {
+                format!("★ {r} recommended · auto caps at {}", budget::fmt_size(sp::AUTO_CAP))
+            } else {
+                format!("★ auto: the recommended {r}")
+            };
+            format!("{head}; ↓ sets a row by hand, the others rebalance")
         } else {
             "a row set by hand keeps its value; a gives it back to the total".to_string()
         };
@@ -635,14 +641,15 @@ mod tests {
     fn keys_move_the_total_and_set_rows_by_hand() {
         let mut v = view();
         assert!(v.editable() && !v.dirty());
-        // the page opens on auto: the recommended 500M, keeps extended
+        // the page opens on auto: the recommended 512M capped at 256M,
+        // under the default need: keeps as they are
         assert_eq!(v.choice.unwrap().total, Total::Auto);
-        assert_eq!(v.plan().unwrap().rows[0].retention, 35 * DAY);
-        assert!(v.step(1) && v.choice.unwrap().total == Total::Size(1 << 30));
+        assert_eq!(v.plan().unwrap().rows[0].retention, 30 * DAY);
+        assert!(v.step(1) && v.choice.unwrap().total == Total::Size(512 * MB));
         assert!(v.step(-1) && v.choice.unwrap().total == Total::Auto && !v.dirty(), "back onto auto");
-        assert!(v.set_notch(1));
-        assert_eq!(v.choice.unwrap().total, Total::Size(100 * MB));
-        assert!(!v.set_notch(1));
+        assert!(v.set_notch(4));
+        assert_eq!(v.choice.unwrap().total, Total::Size(128 * MB));
+        assert!(!v.set_notch(4));
         assert!(v.dirty());
         // into raw: auto is a stop where the planner's 20M falls
         v.select(1);
@@ -652,7 +659,7 @@ mod tests {
         assert!(up > auto_raw, "{up} {auto_raw}");
         assert!(v.step(-1) && v.choice.unwrap().pinned[0].is_none(), "down again: auto");
         assert!(v.step(-1) && v.choice.unwrap().pinned[0].unwrap().unwrap() < auto_raw);
-        // up it goes no further than the 100M total, then off
+        // up it goes no further than the 128M total, then off
         let mut most = 0;
         for _ in 0..30 {
             v.step(1);
@@ -660,8 +667,8 @@ mod tests {
                 most = most.max(b);
             }
         }
-        assert_eq!((most, v.choice.unwrap().pinned[0]), (100 * MB, Some(None)));
-        // 1m set to 50M by hand leaves raw 50M
+        assert_eq!((most, v.choice.unwrap().pinned[0]), (128 * MB, Some(None)));
+        // 1m set to 64M by hand leaves raw 64M
         v.select(1);
         for _ in 0..6 {
             v.step(-1);
@@ -670,7 +677,7 @@ mod tests {
         assert!(v.auto());
         v.select(1);
         let mut c = v.choice.unwrap();
-        c.pinned[1] = Some(Some(50 * MB));
+        c.pinned[1] = Some(Some(64 * MB));
         v.choice = Some(c);
         v.select(-1);
         for _ in 0..30 {
@@ -683,7 +690,7 @@ mod tests {
                 most = most.max(b);
             }
         }
-        assert_eq!(most, 50 * MB, "the total less 1m's 50M");
+        assert_eq!(most, 64 * MB, "the total less 1m's 64M");
         // its retention: auto in place of the 30 d notch (the planner's)
         v.toggle_col();
         assert_eq!(v.cell(), 2);
@@ -714,10 +721,10 @@ mod tests {
         let base = v.base.unwrap();
         assert_eq!(summary(i, &base, &base), ["nothing changes"]);
         let mut ch = base;
-        ch.total = Total::Size(250 * MB);
+        ch.total = Total::Size(128 * MB);
         ch.retention[3] = Some(30 * DAY);
         let l = summary(i, &base, &ch);
-        assert_eq!(l[0], "total: auto 500M → 250M (a limit, not reserved)");
+        assert_eq!(l[0], "total: auto 256M → 128M (a limit, not reserved)");
         assert!(l[1].starts_with("raw: budget auto → auto 21M; history 30 d → 7 d"), "{l:?}");
         assert!(l[2].starts_with("1m: budget auto → auto "), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("jobs: keeps auto 180 d → 30 d")), "{l:?}");
@@ -731,6 +738,6 @@ mod tests {
         ch = base;
         ch.pinned[0] = Some(Some(20 << 30));
         let l = summary(i, &base, &ch);
-        assert!(l.iter().any(|x| x.starts_with("raw: budget 20G is more than the total leaves: cut to 500M")), "{l:?}");
+        assert!(l.iter().any(|x| x.starts_with("raw: budget 20G is more than the total leaves: cut to 256M")), "{l:?}");
     }
 }

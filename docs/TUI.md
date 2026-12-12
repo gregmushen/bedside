@@ -146,16 +146,19 @@ they show:
 total size for its history on a slider, and the rows it is split into
 (docs/STORAGE.md, "One total per machine").
 
-- The top row is the total, opened on the one in use: `auto 500M` (the
-  default: the recommended notch, `★`) unless one was set. `←`/`→` (or a
-  click, a tap, or a drag along the slider) move it between 50M, 100M,
-  250M, 500M, 1G, 2G, 5G, 10G, 20G, 50G and no limit, the `★` notch being
-  "auto" (followed as the disk and growth change; `bedside storage
-  --target 500M` fixes that size instead). Above the slider, `▼` marks the
-  use now, `◆` the size the settings shown settle at and `★` the
-  recommended notch; the line below gives the reason ("data on / (1.8 TiB,
-  354.6 GiB free) → 500M; at default retention it needs ~387.3 MiB"). The
-  total is a limit, not reserved space.
+- The top row is the total, opened on the one in use: `auto 256M` (the
+  default: the recommended notch, `★`, or 256M when that is lower) unless
+  one was set. `←`/`→` (or a click, a tap, or a drag along the slider)
+  move it between 8M, 16M, 32M, 64M, 128M, 256M, 512M, 1G, 2G, 4G, 8G
+  (MiB and GiB) and no limit, the auto notch being "auto" (followed as
+  the disk and growth change; `bedside storage --target 256M` fixes that
+  size instead). Above the slider, `▼` marks the use now, `◆` the size
+  the settings shown settle at and `★` the recommended notch; the line
+  below gives the reason ("data on / (1.8 TiB, 354.6 GiB free) → 512M; at
+  default retention it needs ~387.3 MiB; auto caps at 256M"), and with
+  the total selected the footer says "★ 512M recommended · auto caps at
+  256M" when auto is below the ★. The total is a limit, not reserved
+  space.
 - Below it one row each for raw, 1m, 15m and jobs: use and growth per day
   (wide windows), the budget it gets ("auto 21M": the planner's), its
   retention ("auto 1.1 y": the planner's, longer than the default when the

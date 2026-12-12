@@ -137,8 +137,8 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
 /// `bedside storage [--target SIZE|auto|off] [--dry-run]`: the storage
 /// planner of the TUI's storage page for this machine (crate::storageplan).
 /// Without `--target` it shows the settings in use and the recommended
-/// total; with it, the total becomes that ("auto": the recommendation,
-/// re-evaluated by the daemon), and the planner's rows are planned for it
+/// total; with it, the total becomes that ("auto": the recommendation
+/// capped at 256M, re-evaluated by the daemon), and the planner's rows are planned for it
 /// (rows set by hand stay as they are). The local daemon applies them (`u`, or the file
 /// written here and `l` for a daemon without `storage_cfg=1`); with no
 /// daemon running the config file is written for its next start.
@@ -187,8 +187,9 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         let _ = writeln!(
             o,
             "
-bedside storage --target auto|SIZE|off sets the total; auto is the recommendation ({}), followed as the disk and growth change (--dry-run first shows what it does)",
-            budget::fmt_size(rec.bytes())
+bedside storage --target auto|SIZE|off sets the total; auto is the recommendation capped at {} (here {}), followed as the disk and growth change (--dry-run first shows what it does)",
+            budget::fmt_size(sp::AUTO_CAP),
+            budget::fmt_size(rec.auto_bytes())
         );
         return print(&o);
     };
@@ -338,7 +339,9 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
         auto.total = l == "auto";
     }
     let limit = match st.budgets.total {
-        Some(t) if auto.total => format!("{} for all history (auto: what this machine's disk and growth suggest; a limit, not reserved)", budget::fmt_size(t)),
+        Some(t) if auto.total => {
+            format!("{} for all history (auto: what this machine's disk and growth suggest, at most 256M; a limit, not reserved)", budget::fmt_size(t))
+        }
         Some(t) => format!("{} for all history ([budget] total; a limit, not reserved)", budget::fmt_size(t)),
         None => "none ([budget] total = \"off\")".to_string(),
     };

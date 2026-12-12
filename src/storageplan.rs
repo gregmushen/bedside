@@ -5,17 +5,24 @@
 //! host's files and filesystem look like) and a [`Choice`] (the total and
 //! any row the user set by hand).
 //!
-//! - **Notches.** The total moves along [`NOTCHES`] (50M to 50G, then no
-//!   limit), with the recommended notch as "auto"; a row's own budget
-//!   along [`ROW_BUDGETS`], its retention along [`ret_notches`], each with
+//! - **Notches.** The total moves along [`NOTCHES`] (powers of two, 8M
+//!   to 8G, then no limit), with the auto notch ([`Rec::auto_notch`])
+//!   as "auto"; a row's own budget along [`ROW_BUDGETS`], its retention along [`ret_notches`], each with
 //!   "auto" (the planner's) where the planner's value falls.
 //! - **Recommendation** ([`recommend`]): the size the history needs at
 //!   the default retention (`need`, from each category's growth per day),
 //!   and what the data directory's filesystem can spare (`cap`: 2% of its
 //!   size or 10% of its free space, whichever is less). The recommended
 //!   notch is the smallest that holds `need` plus 10%, or the largest at
-//!   most `cap` when that is smaller; never below the first notch. It is
-//!   the total when `[budget] total` is "auto" or absent (the default).
+//!   most `cap` when that is smaller; never below the first notch (8M).
+//!   A need past the last notch recommends 8G: still a limit (at 8G the
+//!   history already reaches far past the defaults), "no limit" stays a
+//!   choice by hand.
+//! - **Auto** ([`Rec::auto_bytes`]): the total when `[budget] total` is
+//!   "auto" or absent (the default) is the recommendation capped at
+//!   [`AUTO_CAP`] (256 MiB): a machine whose recommendation is lower keeps
+//!   it, a larger notch is there to pick by hand. Sizes are binary
+//!   throughout (M = MiB, G = GiB).
 //! - **Retention** ([`plan`]): with a total above what the default
 //!   retention needs, every retention the planner owns grows by one factor
 //!   (the same multiple of its default for each tier, up to
@@ -55,12 +62,21 @@ pub const DAY: i64 = 86400;
 const MB: u64 = 1 << 20;
 const GB: u64 = 1 << 30;
 
-/// The total's notches; index `NOTCHES.len()` is "no limit".
-pub const NOTCHES: [u64; 10] = [50 * MB, 100 * MB, 250 * MB, 500 * MB, GB, 2 * GB, 5 * GB, 10 * GB, 20 * GB, 50 * GB];
+/// The total's notches, powers of two (M = MiB, G = GiB); index
+/// `NOTCHES.len()` is "no limit".
+pub const NOTCHES: [u64; 11] = [8 * MB, 16 * MB, 32 * MB, 64 * MB, 128 * MB, AUTO_CAP, 512 * MB, GB, 2 * GB, 4 * GB, 8 * GB];
+/// The most "auto" stands for (256 MiB, a notch): a recommendation above
+/// it is shown (★) but auto stays here until a larger notch is picked.
+pub const AUTO_CAP: u64 = 256 * MB;
+/// The notch of [`AUTO_CAP`].
+pub const AUTO_CAP_NOTCH: usize = 5;
+const _: () = assert!(NOTCHES[AUTO_CAP_NOTCH] == AUTO_CAP);
 /// The slider position of "no limit".
 pub const NO_LIMIT: usize = NOTCHES.len();
-/// A row's own budget; past the last is "off" (no budget of its own).
-pub const ROW_BUDGETS: [u64; 15] = [MB, 2 * MB, 5 * MB, 10 * MB, 25 * MB, 50 * MB, 100 * MB, 250 * MB, 500 * MB, GB, 2 * GB, 5 * GB, 10 * GB, 20 * GB, 50 * GB];
+/// A row's own budget, powers of two as the total's (with 1M to 4M below
+/// them: a small row's history); past the last is "off" (no budget of
+/// its own).
+pub const ROW_BUDGETS: [u64; 14] = [MB, 2 * MB, 4 * MB, 8 * MB, 16 * MB, 32 * MB, 64 * MB, 128 * MB, 256 * MB, 512 * MB, GB, 2 * GB, 4 * GB, 8 * GB];
 /// Days of history each row keeps before the next row in [`KEEP_ORDER`]
 /// gets more (raw, 1m, 15m, jobs).
 pub const FLOOR_DAYS: [i64; 4] = [7, 90, 365, 30];
@@ -305,19 +321,20 @@ pub fn time_retention(retention: &[i64; 4], auto: &[bool; 4], total: Option<u64>
 // ---------------------------------------------------------------- notches
 
 /// The bytes "auto" stands for: the total the daemon applies when its
-/// total is auto (it re-evaluates daily), else the recommendation now.
+/// total is auto (it re-evaluates daily), else the recommendation now,
+/// capped at [`AUTO_CAP`].
 pub fn auto_total(input: &Input) -> u64 {
     match input.usage[4].budget {
         Some(b) if input.marks.total => b,
-        _ => recommend(input).bytes(),
+        _ => recommend(input).auto_bytes(),
     }
 }
 
-/// The notch "auto" sits on: [`auto_total`]'s, or the recommended one
-/// when that is off the notches.
+/// The notch "auto" sits on: [`auto_total`]'s, or the recommendation's
+/// capped one when that is off the notches.
 pub fn auto_notch(input: &Input) -> usize {
     let t = auto_total(input);
-    NOTCHES.iter().position(|&n| n == t).unwrap_or_else(|| recommend(input).notch)
+    NOTCHES.iter().position(|&n| n == t).unwrap_or_else(|| recommend(input).auto_notch())
 }
 
 /// The total: the planner's recommendation, no limit, or a size.
@@ -469,6 +486,21 @@ impl Rec {
     pub fn bytes(&self) -> u64 {
         NOTCHES[self.notch]
     }
+
+    /// The notch "auto" takes: the recommended one, at most [`AUTO_CAP`]'s.
+    pub fn auto_notch(&self) -> usize {
+        self.notch.min(AUTO_CAP_NOTCH)
+    }
+
+    /// The total "auto" stands for: the recommendation, at most [`AUTO_CAP`].
+    pub fn auto_bytes(&self) -> u64 {
+        NOTCHES[self.auto_notch()]
+    }
+
+    /// The recommendation is above what auto takes.
+    pub fn auto_capped(&self) -> bool {
+        self.notch > AUTO_CAP_NOTCH
+    }
 }
 
 /// The recommendation (module comment).
@@ -484,12 +516,12 @@ pub fn recommend(input: &Input) -> Rec {
 }
 
 /// "data on / (1.8 TiB, 1.2 TiB free) → 500M; at default retention it
-/// needs ~400.0 MiB".
+/// needs ~400.0 MiB", with "; auto caps at 256M" when it is above that.
 pub fn rec_line(input: &Input, r: &Rec) -> String {
     let h = sys::human_bytes;
     let to = budget::fmt_size(r.bytes());
     let need = format!("~{}{}", h(r.need), if r.estimated { ", estimated until growth is measured" } else { "" });
-    match &input.fs {
+    let line = match &input.fs {
         Some(fs) if r.capped => {
             format!(
                 "data on {} ({}, {} free) → {to}, what it can spare (2% of it, 10% of free); default retention needs {need}",
@@ -500,7 +532,8 @@ pub fn rec_line(input: &Input, r: &Rec) -> String {
         }
         Some(fs) => format!("data on {} ({}, {} free) → {to}; at default retention it needs {need}", fs.mount, h(fs.size as f64), h(fs.free as f64)),
         None => format!("{to}: at default retention it needs {need} (the disk is read on that host itself)"),
-    }
+    };
+    if r.auto_capped() { format!("{line}; auto caps at {}", budget::fmt_size(AUTO_CAP)) } else { line }
 }
 
 // ---------------------------------------------------------------- plan
@@ -915,35 +948,36 @@ mod tests {
     #[test]
     fn notches_step_and_stop() {
         use Total::{Auto, Off, Size};
-        // the recommended notch (500M) is auto
-        assert_eq!(step_total(Size(GB), 3, 1), Size(2 * GB));
-        assert_eq!(step_total(Size(GB), 3, -1), Auto);
-        assert_eq!(step_total(Auto, 3, -1), Size(250 * MB));
-        assert_eq!(step_total(Auto, 3, 1), Size(GB));
-        assert_eq!(step_total(Size(500 * MB), 3, 1), Size(GB), "500M set by hand sits where auto does");
-        assert_eq!(step_total(Size(50 * MB), 3, -1), Size(50 * MB), "the first notch is the least");
-        assert_eq!(step_total(Size(50 * GB), 3, 1), Off, "then no limit");
-        assert_eq!(step_total(Off, 3, 1), Off);
-        assert_eq!(step_total(Off, 3, -1), Size(50 * GB));
-        assert_eq!(step_total(Size(3 * GB), 3, 1), Size(5 * GB), "off a notch: the next one");
-        assert_eq!(step_total(Size(3 * GB), 3, -1), Size(2 * GB));
-        assert_eq!(step_total(Size(80 * GB), 3, -1), Size(50 * GB));
-        assert_eq!((total_at(3, 3), total_at(4, 3), total_at(NO_LIMIT, 3)), (Auto, Size(GB), Off));
+        assert_eq!(NOTCHES.map(budget::fmt_size).join(" "), "8M 16M 32M 64M 128M 256M 512M 1G 2G 4G 8G", "powers of two, in MiB and GiB");
+        // auto on the 256M notch (the cap)
+        assert_eq!(step_total(Size(GB), 5, 1), Size(2 * GB));
+        assert_eq!(step_total(Size(512 * MB), 5, -1), Auto);
+        assert_eq!(step_total(Auto, 5, -1), Size(128 * MB));
+        assert_eq!(step_total(Auto, 5, 1), Size(512 * MB));
+        assert_eq!(step_total(Size(256 * MB), 5, 1), Size(512 * MB), "256M set by hand sits where auto does");
+        assert_eq!(step_total(Size(8 * MB), 5, -1), Size(8 * MB), "the first notch is the least");
+        assert_eq!(step_total(Size(8 * GB), 5, 1), Off, "then no limit");
+        assert_eq!(step_total(Off, 5, 1), Off);
+        assert_eq!(step_total(Off, 5, -1), Size(8 * GB));
+        assert_eq!(step_total(Size(3 * GB), 5, 1), Size(4 * GB), "off a notch: the next one");
+        assert_eq!(step_total(Size(3 * GB), 5, -1), Size(2 * GB));
+        assert_eq!(step_total(Size(80 * GB), 5, -1), Size(8 * GB));
+        assert_eq!((total_at(5, 5), total_at(6, 5), total_at(NO_LIMIT, 5)), (Auto, Size(512 * MB), Off));
         // a row's budget: auto where the planner's 21M falls, off past the
         // last size, and no size past what the total leaves (100M)
         let b = |cur, dir| step_row_budget(cur, Some(21 * MB), Some(100 * MB), dir);
-        assert_eq!(b(None, 1), Some(Some(25 * MB)));
-        assert_eq!(b(None, -1), Some(Some(10 * MB)));
-        assert_eq!(b(Some(Some(25 * MB)), -1), None, "back down to auto");
-        assert_eq!(b(Some(Some(100 * MB)), 1), Some(None), "100M is the most that fits: then off");
-        assert_eq!(b(Some(None), -1), Some(Some(100 * MB)));
+        assert_eq!(b(None, 1), Some(Some(32 * MB)));
+        assert_eq!(b(None, -1), Some(Some(16 * MB)));
+        assert_eq!(b(Some(Some(32 * MB)), -1), None, "back down to auto");
+        assert_eq!(b(Some(Some(64 * MB)), 1), Some(None), "64M is the most that fits: then off");
+        assert_eq!(b(Some(None), -1), Some(Some(64 * MB)));
         assert_eq!(b(Some(None), 1), Some(None));
         assert_eq!(b(Some(Some(MB)), -1), Some(Some(MB)));
-        assert_eq!(b(Some(Some(20 * GB)), -1), Some(Some(100 * MB)), "a size past the fit steps down into it");
+        assert_eq!(b(Some(Some(20 * GB)), -1), Some(Some(64 * MB)), "a size past the fit steps down into it");
         // the planner gives it none: auto after the sizes, before off
         assert_eq!(step_row_budget(None, None, None, 1), Some(None));
-        assert_eq!(step_row_budget(None, None, None, -1), Some(Some(50 * GB)));
-        assert_eq!(step_row_budget(Some(Some(50 * GB)), None, None, 1), None);
+        assert_eq!(step_row_budget(None, None, None, -1), Some(Some(8 * GB)));
+        assert_eq!(step_row_budget(Some(Some(8 * GB)), None, None, 1), None);
         // retention: auto where the planner's 73 d falls
         let r = |cur, dir| step_retention(0, cur, 73 * DAY, dir);
         assert_eq!(r(None, 1), Some(90 * DAY));
@@ -953,15 +987,15 @@ mod tests {
         assert_eq!(r(Some(365 * DAY), 1), Some(365 * DAY));
         assert_eq!(step_retention(2, Some(3650 * DAY), 3650 * DAY, 1), None, "auto sits after an equal notch");
         assert_eq!(step_retention(2, None, 3650 * DAY, 1), Some(18250 * DAY));
-        assert_eq!(slider_pos(Some(50.0 * MB as f64)), 0.0);
-        assert_eq!(slider_pos(Some(GB as f64)), 4.0);
-        assert!((slider_pos(Some(700.0 * MB as f64)) - 3.47).abs() < 0.01);
+        assert_eq!(slider_pos(Some(8.0 * MB as f64)), 0.0);
+        assert_eq!(slider_pos(Some(GB as f64)), 7.0);
+        assert!((slider_pos(Some(700.0 * MB as f64)) - 6.45).abs() < 0.01);
         assert_eq!(slider_pos(Some(1.0)), 0.0);
-        assert_eq!(slider_pos(None), 10.0);
-        assert!(slider_pos(Some(1e15)) < 10.0);
-        assert_eq!((notch_of(Size(GB), 3), notch_of(Off, 3), notch_of(Size(3 * GB), 3), notch_of(Auto, 3)), (Some(4), Some(10), None, Some(3)));
-        assert_eq!((size_label(Some(250 * MB)), size_label(None)), ("250M".to_string(), "no limit".to_string()));
-        assert_eq!((total_label(Auto, 500 * MB), total_label(Off, 0), total_label(Size(GB), 0)), ("auto 500M".into(), "no limit".into(), "1G".into()));
+        assert_eq!(slider_pos(None), 11.0);
+        assert!(slider_pos(Some(1e15)) < 11.0);
+        assert_eq!((notch_of(Size(GB), 5), notch_of(Off, 5), notch_of(Size(3 * GB), 5), notch_of(Auto, 5)), (Some(7), Some(11), None, Some(5)));
+        assert_eq!((size_label(Some(256 * MB)), size_label(None)), ("256M".to_string(), "no limit".to_string()));
+        assert_eq!((total_label(Auto, 256 * MB), total_label(Off, 0), total_label(Size(GB), 0)), ("auto 256M".into(), "no limit".into(), "1G".into()));
         assert_eq!(
             (fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)),
             ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
@@ -970,35 +1004,64 @@ mod tests {
     }
 
     /// need at default retention: 90 + 214 + 71 + 7 ≈ 382 MiB; 10% over it
-    /// is 420 MiB, so 500M, unless the disk is small or full.
+    /// is 420 MiB, so 512M, unless the disk is small or full. Auto stands
+    /// for at most 256M of it.
     #[test]
     fn the_recommendation_follows_need_and_disk() {
         let r = recommend(&host(Some((2 << 40, 1 << 40))));
         assert!((r.need / MB as f64 - 382.3).abs() < 0.5, "{}", r.need / MB as f64);
-        assert_eq!((r.bytes(), r.capped, r.estimated), (500 * MB, false, false));
-        assert_eq!(rec_line(&host(Some((2 << 40, 1 << 40))), &r), "data on / (2.0 TiB, 1.0 TiB free) → 500M; at default retention it needs ~382.2 MiB");
+        assert_eq!((r.bytes(), r.capped, r.estimated), (512 * MB, false, false));
+        assert_eq!((r.auto_bytes(), r.auto_notch(), r.auto_capped()), (256 * MB, AUTO_CAP_NOTCH, true));
+        assert_eq!(
+            rec_line(&host(Some((2 << 40, 1 << 40))), &r),
+            "data on / (2.0 TiB, 1.0 TiB free) → 512M; at default retention it needs ~382.2 MiB; auto caps at 256M"
+        );
         // a 16 GiB card: 2% is 327 MiB
         let small = host(Some((16 * GB, 12 * GB)));
         let r = recommend(&small);
-        assert_eq!((r.bytes(), r.capped), (250 * MB, true));
-        assert!(rec_line(&small, &r).contains("→ 250M, what it can spare"), "{}", rec_line(&small, &r));
-        // nearly full: 10% of 1 GiB free
-        assert_eq!(recommend(&host(Some((2 << 40, GB)))).bytes(), 100 * MB);
+        assert_eq!((r.bytes(), r.capped, r.auto_bytes(), r.auto_capped()), (256 * MB, true, 256 * MB, false));
+        assert!(rec_line(&small, &r).contains("→ 256M, what it can spare") && !rec_line(&small, &r).contains("caps"), "{}", rec_line(&small, &r));
+        // nearly full: 10% of 1 GiB free; auto keeps the lower value
+        let r = recommend(&host(Some((2 << 40, GB))));
+        assert_eq!((r.bytes(), r.auto_bytes()), (64 * MB, 64 * MB));
         // hopeless: never below the first notch
-        assert_eq!(recommend(&host(Some((GB, 0)))).bytes(), 50 * MB);
+        assert_eq!(recommend(&host(Some((GB, 0)))).bytes(), 8 * MB);
         // no filesystem known (TCP): the need alone
         let r = recommend(&host(None));
-        assert_eq!((r.bytes(), r.cap), (500 * MB, None));
-        assert!(rec_line(&host(None), &r).starts_with("500M: at default retention it needs ~382.2 MiB"));
+        assert_eq!((r.bytes(), r.cap), (512 * MB, None));
+        assert!(rec_line(&host(None), &r).starts_with("512M: at default retention it needs ~382.2 MiB"));
+        // a need past the last notch: 8G, still a limit
+        let mut big = host(None);
+        big.usage[0].per_day = Some(400.0 * MB as f64);
+        assert_eq!(recommend(&big).bytes(), 8 * GB);
         // a new install: nothing measured, typical growth
         let fresh = Input::from_usage(usage([None; 4], [30, 730, 3650, 180]), true, NOW);
         let r = recommend(&fresh);
-        assert!(r.estimated && r.bytes() == 500 * MB, "{r:?}");
+        assert!(r.estimated && r.bytes() == 512 * MB && auto_total(&fresh) == 256 * MB, "{r:?}");
         assert!(rec_line(&fresh, &r).contains("estimated until growth is measured"));
         // only raw measured: the others scale from it
         let half = Input::from_usage(usage([Some(MB as f64), None, None, None], [30, 730, 3650, 180]), true, NOW);
         assert_eq!(half.rates()[1], (0.1 * MB as f64, true));
         assert_eq!(half.rates()[3], (0.0, false));
+    }
+
+    /// A Mac's growth (raw 2.8 MiB, 1m 256 KiB, 15m 6.8 KiB, jobs 52 KiB a
+    /// day) needs ~300 MiB at the default retention: 512M recommended,
+    /// auto 256M. Raw gives up the difference: about two weeks of it, the
+    /// rest at their defaults.
+    #[test]
+    fn a_mac_at_the_auto_cap() {
+        let mut i =
+            Input::from_usage(usage([Some(2.8 * MB as f64), Some(256.0 * 1024.0), Some(6.8 * 1024.0), Some(52.0 * 1024.0)], [30, 730, 3650, 180]), true, NOW);
+        i.fs = Some(Fs { mount: "/".into(), size: 2 << 40, free: 1 << 40 });
+        let r = recommend(&i);
+        assert!((r.need / MB as f64 - 299.9).abs() < 0.1, "{}", r.need / MB as f64);
+        assert_eq!((r.bytes(), auto_total(&i)), (512 * MB, 256 * MB));
+        let p = plan(&i, &Choice::current(&i));
+        assert_eq!((p.total, days(&p)), (Some(256 * MB), [30, 730, 3650, 180]));
+        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false, false], "raw alone pays");
+        assert_eq!(p.rows[0].budget, Some(40 * MB));
+        assert_eq!(p.rows.map(|r| r.days.floor() as i64), [14, 730, 3650, 180]);
     }
 
     /// Every row the planner's, at `total`.
@@ -1029,9 +1092,11 @@ mod tests {
         // until the total needs the room: the history grows to the total
         assert!(!p.over && p.steady == GB as f64, "{}", p.steady / MB as f64);
         assert_eq!(p.rows.map(|r| r.days.round() as i64), [73, 1778, 8890, 438], "history is the whole retention");
-        // auto at a 2 TiB disk: 500M, ×1.19
+        // auto: the recommended 512M capped at 256M, under the 382M the
+        // defaults need: the retention stays, raw's budget shortens it
         let p = plan(&i, &auto(Total::Auto));
-        assert_eq!((p.total, p.total_auto, days(&p)), (Some(500 * MB), true, [35, 868, 4341, 214]));
+        assert_eq!((p.total, p.total_auto, days(&p)), (Some(256 * MB), true, [30, 730, 3650, 180]));
+        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, true, false, false]);
         // 2G: 1m and 15m almost at their ceilings
         assert_eq!(days(&plan(&i, &auto(Total::Size(2 * GB)))), [146, 3556, 17780, 876]);
         // 5G: every tier at its ceiling, settling at 2.5G (the rest is unused: a limit, not reserved)
@@ -1100,24 +1165,24 @@ mod tests {
         let hour = NOW - NOW % 3600;
         let raw = dir.0.join("raw");
         sys::mkdirp(&raw).unwrap();
-        // 3 MiB a day of raw
+        // 768 KiB a day of raw: ~97M at the defaults, auto 128M
         for h in 0..30 {
-            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 128 << 10]).unwrap();
+            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 32 << 10]).unwrap();
         }
         let cfg = crate::config::Config::default();
         let conf = Storage::of(&cfg);
         let (input, r) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, cfg.storage_auto, NOW);
-        assert!(r.auto.total && r.st.budgets.total == Some(r.rec.bytes()));
+        assert!(r.auto.total && r.st.budgets.total == Some(r.rec.auto_bytes()));
         assert_eq!(input.current(), r.st, "the input carries what it resolved");
         assert!(r.st.retention[0] > 30 * DAY, "spare room extends raw: {}", r.st.retention[0] / DAY);
         assert_eq!(r.time, CEILING_DAYS.map(|d| d * DAY));
         assert!(r.total_text().ends_with(" (auto)") && r.retention_text().starts_with("raw "), "{}", r.retention_text());
-        // twice the growth: the same disk, a bigger total
+        // four times the growth: the same disk, a bigger total
         for h in 0..30 {
-            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 512 << 10]).unwrap();
+            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 128 << 10]).unwrap();
         }
         let (_, r2) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, cfg.storage_auto, NOW);
-        assert!(r2.rec.need > r.rec.need * 2.0 && r2.st.budgets.total >= r.st.budgets.total, "{:?} {:?}", r.rec, r2.rec);
+        assert!(r2.rec.need > r.rec.need * 3.0 && r2.st.budgets.total >= r.st.budgets.total, "{:?} {:?}", r.rec, r2.rec);
         // total "off" and the retention by hand: as written, time limits
         let marks = StorageAuto { total: false, budget: [true; 4], retention: [false; 4] };
         let (_, r3) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, marks, NOW);

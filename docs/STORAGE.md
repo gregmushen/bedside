@@ -55,8 +55,12 @@ Every key is in [CONFIG.md](CONFIG.md#retention).
 A machine's history has one total size limit, split by bedside over the
 categories. By default it is **auto**: with no `[budget] total` (or
 `total = "auto"`) the daemon applies the recommended total below for its
-own disk and growth, and re-evaluates it at start, on reload and daily,
-logging a change ("storage: total 500M (auto) → 1G (auto)"). It is a
+own disk and growth, capped at **256M**, and re-evaluates it at start, on
+reload and daily, logging a change ("storage: total 128M (auto) → 256M
+(auto)"). A machine whose recommendation is lower (a small disk, slow
+growth) keeps the lower value; one whose recommendation is higher stays at
+256M until a larger notch is picked by hand, and the page and `bedside
+storage` say so ("★ 512M recommended · auto caps at 256M"). It is a
 limit, not a reservation: nothing is preallocated, and the history only
 grows into it. `total = "off"` means no limit; a size fixes it.
 
@@ -65,9 +69,15 @@ To change it, use `S` in the TUI's `?` overlay (the storage page,
 auto|SIZE|off` ([CLI.md](CLI.md#storage)). Both use the same planner
 (`src/storageplan.rs`) as the daemon and write the same keys.
 
-**Notches.** The total moves along 50M, 100M, 250M, 500M, 1G, 2G, 5G, 10G,
-20G, 50G and no limit, the recommended notch being "auto". A row's own
-budget moves along 1M to 50G (up to what the total leaves it), "auto" and
+Sizes are binary throughout: M means MiB (2^20 bytes) and G GiB (2^30),
+in the config file (`"256M"`, `"256MB"` and `"256MiB"` are the same), on
+the page and in `bedside storage`.
+
+**Notches.** The total moves along powers of two: 8M, 16M, 32M, 64M,
+128M, 256M, 512M, 1G, 2G, 4G, 8G and no limit, auto sitting on the
+recommended notch or 256M, whichever is lower. A row's own budget moves
+along 1M, 2M, 4M and the same notches up to 8G (up to what the total
+leaves it), "auto" and
 off (no budget of its own); its retention along 1d, 3d, 7d, 14d, 30d, 90d,
 180d, 1y, 2y, 5y, 10y and 50y, as far as fits the tier (raw 1d to 1y, 1m
 7d to 10y, 15m 30d to 50y, jobs 7d to 5y), and "auto". "Auto" sits where
@@ -86,12 +96,19 @@ how fast each category grows:
   smaller of 2% of its size and 10% of its free space (`statvfs`, or
   `GetDiskFreeSpaceEx` on Windows).
 - The recommendation is the smallest notch that holds `need` plus 10%, or
-  the largest notch at most `cap` when that is smaller; never below 50M.
-  The notches are 2 to 2.5 times apart, so "at most 1.5 times the need"
-  would often land below the need itself; the smallest notch above the
-  need wastes at most one step. A Linux box growing 3 MiB of raw a day
-  needs about 380 MiB at default retention: on a 2 TB disk that is 500M;
-  on a 16 GB card, where 2% is 327 MiB, 250M.
+  the largest notch at most `cap` when that is smaller; never below 8M.
+  The notches are twice apart, so "at most 1.5 times the need" would often
+  land below the need itself; the smallest notch above the need wastes at
+  most one step. A need past 8G recommends 8G: still a limit (8G holds
+  years past the defaults at any growth bedside sees), with "no limit" a
+  choice by hand. A Linux box growing 3 MiB of raw a day needs about
+  380 MiB at default retention: on a 2 TB disk that is 512M (auto: 256M);
+  on a 16 GB card, where 2% is 327 MiB, 256M.
+- Auto is the recommendation capped at 256M. A Mac growing 2.8 MiB of raw,
+  256 KiB of 1m, 6.8 KiB of 15m and 52 KiB of jobs a day needs ~300 MiB at
+  default retention (512M recommended); at auto's 256M raw gives up the
+  difference and keeps about 14 days (a 40 MiB budget), while 1m keeps
+  2 y, 15m 10 y and jobs 180 d.
 
 **Spare room extends retention.** With a total above what the default
 retention needs, the planner lengthens every retention it owns by one
@@ -99,8 +116,8 @@ factor `f`: each tier keeps `f` times its default (raw 30 d, 1m 2 y, 15m
 10 y, jobs 180 d), up to a ceiling per tier (raw 1 y, 1m 10 y, 15m 50 y,
 jobs 5 y), with `f` as large as fits these keeps in the total less 10%
 (headroom for growth that varies). A tier at its ceiling stops and the
-others go on. At 3 MiB of raw a day: 500M keeps raw 35 d, 1m 2.4 y, 15m
-11.9 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 5G
+others go on. At 3 MiB of raw a day: 512M keeps raw 36 d, 1m 2.4 y, 15m
+12 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 4G
 reaches every ceiling and settles near 2.5G (the rest stays unused).
 Below the ceilings the history still fills the total, not the total less
 10%: the keeps are what each tier is planned to hold, and files past them

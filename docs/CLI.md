@@ -96,11 +96,12 @@ is the plug, the whole Mac, or the CPU package; the GPU is the first one.
 
 `bedside storage` shows how this machine's history is kept: where the
 data directory is and how big its filesystem is, the recommended total and
-why, the total in use (`auto` by default: the recommended one, followed
-as the disk and growth change), and per store (raw, 1m, 15m, jobs) its
+why, the total in use (`auto` by default: the recommended one capped at
+256M, followed as the disk and growth change), and per store (raw, 1m, 15m, jobs) its
 use, growth per day, budget, retention and the history that leaves.
 `--target` sets the total the way the TUI's storage page does
-(docs/STORAGE.md, "One total per machine"): `auto`, a size (500M, 2G) or
+(docs/STORAGE.md, "One total per machine"): `auto`, a size (512M, 2G;
+binary units) or
 `off` (no limit); the planner's budgets and retention are planned for it
 and rows set by hand stay as they are. It prints what changes and what
 would be deleted at once, then has the local daemon write its config file
