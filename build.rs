@@ -12,6 +12,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/buildinfo.rs");
     println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_LABEL");
+    println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_SHA");
+    println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_TIME");
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     // only a checkout of bedside itself: a crate unpacked inside some other
@@ -26,17 +29,29 @@ fn main() {
         Ok(l) => l,
         Err(e) => panic!("{e}"),
     };
+    // a build where git can't see the checkout (tools/deploy.sh's container)
+    // is given its label by whoever can
+    let given = std::env::var("BEDSIDE_BUILD_LABEL").ok().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    let label = label.map(|l| given.map_or(l, |g| clean(&g)));
+    // the TUI's dev bar: branch - commit - the commit's time (from git, or
+    // given by tools/deploy.sh for its container, which has no git)
+    let env = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let sha = env("BEDSIDE_BUILD_SHA").or_else(|| git.as_ref().and_then(|g| g.sha.clone()));
+    let time =
+        env("BEDSIDE_BUILD_TIME").or_else(|| git.as_ref().and_then(|_| run_git(&dir, &["log", "-1", "--format=%ct"]))).and_then(|t| t.parse::<i64>().ok());
+    let bar = label.as_ref().map(|l| bar_text(l, sha.as_deref(), time)).unwrap_or_default();
     println!("cargo:rustc-env=BEDSIDE_DEV={}", if label.is_some() { "1" } else { "0" });
     println!("cargo:rustc-env=BEDSIDE_BUILD_LABEL={}", label.unwrap_or_default());
+    println!("cargo:rustc-env=BEDSIDE_BUILD_BAR={bar}");
 }
 
 /// HEAD's tags, branch and commit, or None if git is missing or fails. Asks
 /// cargo to rerun this when HEAD moves (checkout, commit, tag), not on every
 /// edit.
 fn git_state(dir: &Path, version: &str) -> Option<GitState> {
-    let sha = git(dir, &["rev-parse", "--short", "HEAD"])?;
-    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]);
-    let tags_at_head = git(dir, &["tag", "--points-at", "HEAD"]).map_or_else(Vec::new, |t| t.lines().map(str::to_string).collect());
+    let sha = run_git(dir, &["rev-parse", "--short", "HEAD"])?;
+    let branch = run_git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    let tags_at_head = run_git(dir, &["tag", "--points-at", "HEAD"]).map_or_else(Vec::new, |t| t.lines().map(str::to_string).collect());
     // a worktree keeps HEAD in its own git dir and the refs in the common
     // one; --git-path knows which
     let mut watch = vec!["HEAD".to_string(), "packed-refs".into(), "refs/tags".into(), format!("refs/tags/v{version}")];
@@ -50,7 +65,7 @@ fn git_state(dir: &Path, version: &str) -> Option<GitState> {
         // exists, so a commit writing the ref out is seen
         let mut name = w.as_str();
         loop {
-            if let Some(p) = git(dir, &["rev-parse", "--git-path", name]).map(|p| dir.join(p)).filter(|p| p.exists()) {
+            if let Some(p) = run_git(dir, &["rev-parse", "--git-path", name]).map(|p| dir.join(p)).filter(|p| p.exists()) {
                 if !seen.contains(&p) {
                     println!("cargo:rerun-if-changed={}", p.display());
                     seen.push(p);
@@ -66,7 +81,7 @@ fn git_state(dir: &Path, version: &str) -> Option<GitState> {
     Some(GitState { tags_at_head, branch, sha: Some(sha) })
 }
 
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
+fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").arg("-C").arg(dir).args(args).output().ok()?;
     let s = String::from_utf8(out.stdout).ok()?;
     let s = s.trim();

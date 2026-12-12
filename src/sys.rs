@@ -21,6 +21,9 @@ pub struct Build {
     pub dev: bool,
     /// empty for a release
     pub label: &'static str,
+    /// a development build's bar in the TUI: `branch - commit - time`;
+    /// empty for a release
+    pub bar: &'static str,
 }
 
 /// This binary's build. option_env: fuzz/ compiles this source without
@@ -30,6 +33,10 @@ pub const BUILD: Build = Build {
     dev: matches!(option_env!("BEDSIDE_DEV"), Some(v) if matches!(v.as_bytes(), b"1")),
     label: match option_env!("BEDSIDE_BUILD_LABEL") {
         Some(l) => l,
+        None => "",
+    },
+    bar: match option_env!("BEDSIDE_BUILD_BAR") {
+        Some(b) => b,
         None => "",
     },
 };
@@ -47,6 +54,15 @@ impl Build {
     /// or build time; None for a release.
     pub fn label(&self) -> Option<&'static str> {
         (self.dev && !self.label.is_empty()).then_some(self.label)
+    }
+
+    /// The TUI's top bar of a development build: `branch - commit -
+    /// time` (the label when the build gave no more); None for a release.
+    pub fn bar(&self) -> Option<&'static str> {
+        if !self.dev {
+            return None;
+        }
+        [self.bar, self.label].into_iter().find(|s| !s.is_empty()).or(Some(Self::DEV_MARK))
     }
 
     /// The daemon's `build` info value: `dev LABEL` for a development
