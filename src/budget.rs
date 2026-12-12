@@ -207,7 +207,7 @@ impl Trimmed {
     }
     /// "deleted 12 files (40.0 MiB): raw 10, jobs 2"
     pub fn describe(&self) -> String {
-        let mut s = format!("deleted {} files ({}):", self.count(), sys::human_bytes(self.bytes.iter().sum::<u64>() as f64));
+        let mut s = format!("deleted {} files ({}):", self.count(), crate::textfmt::human_bytes(self.bytes.iter().sum::<u64>() as f64));
         for (i, n) in self.files.iter().enumerate().filter(|(_, n)| **n > 0) {
             let _ = write!(s, " {} {n},", NAMES[i]);
         }
@@ -377,34 +377,30 @@ pub fn total_steady(u: &[Usage; 5]) -> Option<f64> {
     (!known.is_empty()).then(|| known.iter().sum())
 }
 
-fn days(secs: i64) -> String {
-    format!("{} d", secs.div_euclid(86400))
-}
-
 /// "raw 9.4 MiB, ~2.3 MiB/day, 30 d → ~69.0 MiB steady; budget 50.0 MiB holds ~21 d".
 /// `name` is padded to 5 columns; `i` is 0..4 for a category, 4 for the total.
 pub fn projection_line(name: &str, u: &Usage, steady_total: Option<f64>) -> String {
-    let mut s = format!("{name:<5} {}", sys::human_bytes(u.bytes as f64));
+    let mut s = format!("{name:<5} {}", crate::textfmt::human_bytes(u.bytes as f64));
     let steady = if name == "total" { steady_total } else { u.steady() };
     match u.per_day {
         Some(d) if name == "total" => {
-            let _ = write!(s, ", ~{}/day", sys::human_bytes(d));
+            let _ = write!(s, ", ~{}/day", crate::textfmt::human_bytes(d));
         }
         Some(d) => {
-            let _ = write!(s, ", ~{}/day, {}", sys::human_bytes(d), days(u.retention));
+            let _ = write!(s, ", ~{}/day, {}", crate::textfmt::human_bytes(d), crate::textfmt::fmt_ret(u.retention));
         }
         None if name != "total" => {
-            let _ = write!(s, ", {} retention (no complete files yet)", days(u.retention));
+            let _ = write!(s, ", {} retention (no complete files yet)", crate::textfmt::fmt_ret(u.retention));
         }
         None => {}
     }
     if let Some(st) = steady {
-        let _ = write!(s, " → ~{} steady", sys::human_bytes(st));
+        let _ = write!(s, " → ~{} steady", crate::textfmt::human_bytes(st));
     }
     match u.budget {
         None => s.push_str("; no budget"),
         Some(b) => {
-            let _ = write!(s, "; budget {}", sys::human_bytes(b as f64));
+            let _ = write!(s, "; budget {}", crate::textfmt::human_bytes(b as f64));
             if name == "total" {
                 if let Some(st) = steady {
                     s.push_str(if st <= b as f64 { ", fits" } else { ", oldest data trimmed proportionally" });
@@ -617,7 +613,7 @@ mod tests {
         assert_eq!(projection_line("raw", &u[0], st), "raw   70.3 KiB, ~23.4 KiB/day, 30 d → ~703.1 KiB steady; budget 10.0 MiB, fits the retention");
         let small = Usage { budget: Some(500_000), ..u[0] };
         assert_eq!(projection_line("raw", &small, st), "raw   70.3 KiB, ~23.4 KiB/day, 30 d → ~703.1 KiB steady; budget 488.3 KiB holds ~20 d");
-        assert_eq!(projection_line("1m", &u[1], st), "1m    0 B, 730 d retention (no complete files yet); no budget");
+        assert_eq!(projection_line("1m", &u[1], st), "1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(projection_line("total", &u[4], st), "total 77.2 KiB, ~25.4 KiB/day → ~1.0 MiB steady; budget 1.0 GiB, fits");
         // the info lines carry the same figures
         let mut s = String::new();

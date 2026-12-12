@@ -257,8 +257,8 @@ mod linux {
 
     struct PidFds {
         pid: i32,
-        /// fd count when listed (st_size of /proc/PID/fd); -1: list again
-        nfds: i64,
+        /// fd count when listed (st_size of /proc/PID/fd); None: list again
+        nfds: Option<i64>,
         listed_ns: u64,
         fds: Vec<i32>,
         scan_gen: u32,
@@ -331,17 +331,17 @@ mod linux {
                 let i = match self.pids.binary_search_by_key(&pid, |p| p.pid) {
                     Ok(i) => i,
                     Err(i) => {
-                        self.pids.insert(i, PidFds { pid, nfds: -1, listed_ns: 0, fds: Vec::new(), scan_gen: 0 });
+                        self.pids.insert(i, PidFds { pid, nfds: None, listed_ns: 0, fds: Vec::new(), scan_gen: 0 });
                         i
                     }
                 };
                 let pf = &mut self.pids[i];
                 pf.scan_gen = self.scan_gen;
                 let Some(n) = fd_count(pid) else { continue };
-                let stale = n != pf.nfds || (n == 0 && self.now_ns.saturating_sub(pf.listed_ns) >= RELIST_S * 1_000_000_000);
+                let stale = Some(n) != pf.nfds || (n == 0 && self.now_ns.saturating_sub(pf.listed_ns) >= RELIST_S * 1_000_000_000);
                 if stale {
                     list_drm_fds(pid, &mut pf.fds);
-                    pf.nfds = n;
+                    pf.nfds = Some(n);
                     pf.listed_ns = self.now_ns;
                 }
                 for k in 0..self.pids[i].fds.len() {
@@ -349,12 +349,12 @@ mod linux {
                     let suffix = format!("/fdinfo/{fd}");
                     self.fds_read += 1;
                     let Some(len) = read_proc(pid, suffix.as_bytes(), &mut self.buf) else {
-                        self.pids[i].nfds = -1;
+                        self.pids[i].nfds = None;
                         continue;
                     };
                     let Some(c) = std::str::from_utf8(&self.buf[..len]).ok().and_then(parse_fdinfo) else {
                         // the fd number now names something else
-                        self.pids[i].nfds = -1;
+                        self.pids[i].nfds = None;
                         continue;
                     };
                     if c.nvidia {

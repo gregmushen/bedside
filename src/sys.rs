@@ -376,11 +376,12 @@ impl ProcDir {
         std::ptr::NonNull::new(dir).map(|dir| ProcDir { dir })
     }
 
-    /// The directory's fd, for openat (valid while self lives; -1 if the
-    /// platform has none).
-    pub fn fd(&self) -> RawFd {
+    /// The directory's fd, for openat (valid while self lives; None if
+    /// the platform has none).
+    pub fn fd(&self) -> Option<RawFd> {
         // SAFETY: dir is a live DIR* until drop.
-        unsafe { libc::dirfd(self.dir.as_ptr()) }
+        let fd = unsafe { libc::dirfd(self.dir.as_ptr()) };
+        (fd >= 0).then_some(fd)
     }
 }
 
@@ -877,39 +878,6 @@ pub fn parse_time(s: &str, now_s: i64) -> Option<i64> {
     }
 }
 
-/// "1.5 KiB" style sizes (binary units).
-pub fn human_bytes(n: f64) -> String {
-    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut v = n;
-    let mut i = 0;
-    while v.abs() >= 1024.0 && i + 1 < units.len() {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 { format!("{v:.0} B") } else { format!("{v:.1} {}", units[i]) }
-}
-
-/// A duration for tables: "1m05s" (or "1m" without `secs`) under an hour,
-/// "2h05m" under `days_from` seconds, else "3d02h".
-pub struct Dur {
-    pub s: u64,
-    pub secs: bool,
-    pub days_from: u64,
-}
-
-impl std::fmt::Display for Dur {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let s = self.s;
-        if s < 3600 {
-            if self.secs { write!(f, "{}m{:02}s", s / 60, s % 60) } else { write!(f, "{}m", s / 60) }
-        } else if s < self.days_from {
-            write!(f, "{}h{:02}m", s / 3600, s % 3600 / 60)
-        } else {
-            write!(f, "{}d{:02}h", s / 86400, s % 86400 / 3600)
-        }
-    }
-}
-
 /// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
 /// faster than SipHash on short ASCII metric names and integer pid keys).
 #[derive(Clone, Copy)]
@@ -1051,17 +1019,6 @@ pub fn rusage() -> (i64, i64) {
     crate::win::rusage()
 }
 
-/// Seconds as "45s", "12m", "3h", "2d".
-pub fn ago(secs: i64) -> String {
-    let s = secs.max(0);
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m", s / 60),
-        3600..172800 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86400),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1108,8 +1065,7 @@ mod tests {
         File::create(d.join("uptime")).unwrap();
         let c = std::ffi::CString::new(d.to_str().unwrap()).unwrap();
         let mut dir = ProcDir::open(&c).unwrap();
-        let fd = dir.fd();
-        assert!(fd >= 0);
+        let fd = dir.fd().unwrap();
         let m = fs::metadata(&d).unwrap();
         let id = (m.dev(), m.ino());
         assert!(fd_is(fd, id));

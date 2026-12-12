@@ -539,9 +539,11 @@ the logs on from its own offsets.
 2 at its start, converts them once: it renames `agents/` to
 `agents.pre-utc/` (`agents.pre-utc-<unix time>/` when that exists),
 starts a new `agents/` holding only `pre-utc` (the first line
-`bedside-agents 3`, then the backup's path as a JSON string), and reads
-every agent log again from its start, with a larger read budget, into
-`B` rows (logs are never written). While it does, its `g` answer carries
+`bedside-agents 3`, then the backup's path as a JSON string; the backup
+holds a copy, so a start after a crash between the steps finds it), and
+reads every agent log again from its start into `B` rows (logs are never
+written): 150 ms of reading each sample, so the daemon samples and
+answers as usual meanwhile. While it does, its `g` answer carries
 `"rebuilding":true`. When every log has been read (and every OpenCode
 database queried up to now), the older version's `D` rows of each local
 day and agent that no log counted anything for (logs deleted since) are

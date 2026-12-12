@@ -182,7 +182,7 @@ impl<'c> State<'c> {
                     self.scheme_reports = true;
                     // a terminal that hides its background (Rex) may call
                     // itself dark while it draws light: macOS knows better
-                    if !(self.os_scheme && !self.bg_known) {
+                    if !self.os_scheme || self.bg_known {
                         changed |= btheme::scheme_report_light(params, fin).is_some_and(|l| self.look.set_light(l));
                     }
                     continue;
@@ -341,20 +341,19 @@ impl<'c> State<'c> {
                     changed = true;
                     continue;
                 }
-                if (k == b'K' || k == b'X') && !self.pv.filter_edit {
-                    if let Some(pid) = self.pv.selected_pid {
-                        if self.is_local_host() {
-                            if k == b'K' {
-                                self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
-                            } else {
-                                self.pv.sig_menu = Some(pid);
-                            }
-                        } else {
-                            self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
-                        }
-                        changed = true;
-                        continue;
+                if (k == b'K' || k == b'X')
+                    && !self.pv.filter_edit
+                    && let Some(pid) = self.pv.selected_pid
+                {
+                    if !self.is_local_host() {
+                        self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
+                    } else if k == b'K' {
+                        self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
+                    } else {
+                        self.pv.sig_menu = Some(pid);
                     }
+                    changed = true;
+                    continue;
                 }
                 if k == b'C' && !self.pv.filter_edit {
                     self.toggle_proc_per_core();

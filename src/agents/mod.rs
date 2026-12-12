@@ -75,6 +75,10 @@ pub const DAYS_FILE: &str = "days";
 /// late Claude cost figure or a slow log still changes them).
 const RECENT_DAYS: i64 = 3;
 
+/// While converting an older store: how long each tick's pass reads logs
+/// (the daemon answers nothing meanwhile), in `read_per_pass` steps.
+const MIGRATE_SLICE_NS: u64 = 150_000_000;
+
 /// The first bucket the state file and journal hold (older ones are in
 /// the days file): the start of the UTC day RECENT_DAYS - 1 days back.
 fn recent_from(now: i64) -> i64 {
@@ -137,8 +141,9 @@ pub struct Opts {
     pub read_per_pass: usize,
     /// learn of changes from the system (`watch`) instead of polling
     pub watch: bool,
-    /// convert an older version's per-day store (the daemon only; see
-    /// `Tracker::load`): others leave it alone and save nothing
+    /// the daemon's tracker: it converts an older version's per-day store
+    /// (`Tracker::load`; others leave it alone and save nothing), and its
+    /// first pass waits for the second tick
     pub migrate: bool,
 }
 
@@ -364,6 +369,9 @@ pub struct Tracker {
     pub zones: crate::zonelog::ZoneLog,
     /// an older version's per-day store being converted (see `migrate`)
     migration: Option<Migration>,
+    /// the daemon's first tick went by (its first pass waits for the next
+    /// one, so the first sample and answers go out at once)
+    ticked: bool,
     pub limits: Vec<(Kind, Limit)>,
     /// tokens per minute of the last hour, all kinds (minute, tokens)
     spark: Minutes,
@@ -476,7 +484,7 @@ fn dot_git(p: &Path) -> Option<(String, String)> {
     Some((p.to_string_lossy().into_owned(), String::new()))
 }
 
-pub use crate::textfmt::base;
+use crate::textfmt::base;
 
 fn q(s: &str) -> String {
     json::quote(s)
@@ -541,6 +549,7 @@ impl Tracker {
             usage: BTreeMap::new(),
             zones: crate::zonelog::ZoneLog::default(),
             migration: None,
+            ticked: false,
             limits: Vec::new(),
             spark: Vec::new(),
             repos: HashMap::new(),
@@ -925,7 +934,11 @@ impl Tracker {
 
     /// Called every sample: a pass when due, then the series values.
     pub fn tick(&mut self, t: i64, reg: &mut Registry, s: &mut Sample) {
-        if self.last_pass_t == 0 || t - self.last_pass_t >= self.o.scan_secs {
+        // the daemon's first sample goes out before the first pass (which
+        // looks through every log directory); while converting an older
+        // store, a slice of the logs is read every tick (`MIGRATE_SLICE_NS`)
+        let first = self.o.migrate && !std::mem::replace(&mut self.ticked, true);
+        if !first && (self.last_pass_t == 0 || self.migration.is_some() || t - self.last_pass_t >= self.o.scan_secs) {
             self.pass(t);
         }
         self.set_series(t, reg, s);
@@ -996,12 +1009,18 @@ impl Tracker {
             }
         }
         self.read_order(&mut todo);
-        // converting an older store: the logs are read again, faster
-        let mut budget = if self.migration.is_some() { self.o.read_per_pass.saturating_mul(16) } else { self.o.read_per_pass };
+        // converting an older store: the logs are read again, a slice of
+        // time each tick (`read_per_pass` at a time), so the daemon goes on
+        // answering in between
+        let mut budget = self.o.read_per_pass;
+        let slice_end = self.migration.as_ref().map(|_| sys::mono_ns() + MIGRATE_SLICE_NS);
         let mut buf = std::mem::take(&mut self.buf);
         for i in todo {
             if budget == 0 {
-                break;
+                match slice_end {
+                    Some(end) if sys::mono_ns() < end => budget = self.o.read_per_pass,
+                    _ => break,
+                }
             }
             let kind = self.files[i].kind.unwrap_or(Kind::Claude);
             let mut found = Found::default();

@@ -5,7 +5,7 @@ starts the TUI (docs/TUI.md).
 
 ```
 bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (local daemon by default)
-       [--fleet] [--discover] [--privacy 1|2] [--no-mouse] [--interval SECONDS] [--style btop]
+       [--fleet] [--discover] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
        [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
        [--keys STR] [--scroll ROWS]                 one frame as text (with colours), then exit
 bedside --version | --help

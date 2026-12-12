@@ -22,9 +22,8 @@ use crate::collect::Collector;
 use crate::collect::parse::{self, CpuStat};
 use crate::config::Config;
 use crate::json::{self, Value};
-// moved to the shared process module; re-exported so existing paths still work
-pub use crate::links::{AgentLink, JobLink};
-pub(crate) use crate::rusage::{ProcEntry, ProcTable, RusageReader, Usage};
+use crate::links::{AgentLink, JobLink};
+use crate::rusage::{ProcEntry, ProcTable, RusageReader, Usage};
 use crate::store::QueryResult;
 use crate::sys;
 use std::collections::VecDeque;
@@ -1838,7 +1837,7 @@ pub fn read_job_series(dir: &Path, key: &str, start_hint: i64) -> QueryResult {
 /// Unix time of a lease's grant (a float from state.json), or `now` when it
 /// is missing or not a plausible time.
 fn grant_time(granted: f64, now: i64) -> i64 {
-    if !(granted > 0.0) {
+    if granted.is_nan() || granted <= 0.0 {
         return now;
     }
     let t = granted as i64;

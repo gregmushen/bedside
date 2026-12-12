@@ -22,8 +22,7 @@ message text. Without `sqlite3` OpenCode is simply not tracked.
 `agents = false` turns this off.
 
 The `agents` Cargo feature builds this in (docs/FEATURES.md); `agents =
-false` in the config, or `[agents] enabled = false`, turns it off at run
-time ([CONFIG.md](CONFIG.md#agents)).
+false` in the config turns it off at run time ([CONFIG.md](CONFIG.md#agents)).
 
 ## Where the logs are
 
@@ -88,8 +87,9 @@ that travels keeps each past day where it was spent.
 **After upgrading** from a version with per-day totals, the daemon
 converts its store once at its next start: it moves the older files to
 `agents.pre-utc/` in the data directory, reads every agent log again from
-its start (logs back to `[retention] agents`; a few minutes for gigabytes
-of logs, during which the totals grow and `bedside agents` says so), and
+its start (logs back to `[retention] agents`; minutes for gigabytes of
+logs, read a slice at a time while the daemon samples and answers as
+usual; the totals grow meanwhile and `bedside agents` says so), and
 keeps the older per-day totals only of days and agents whose logs are
 gone, as one bucket at the start of that day marked approximate (`≈` in
 `bedside agents`, `"approx": true` in JSON). Days with logs come out the

@@ -1,8 +1,10 @@
-//! ~/.config/bedside/config.toml: a small TOML subset (docs/CONFIG.md lists every key).
-//! `[section]`, `key = value` with numbers, "strings", true/false and
-//! ["string", ...] arrays, and # comments.
+//! ~/.config/bedside/config.toml (docs/CONFIG.md lists every key), in
+//! the TOML subset `crate::toml` reads. Unknown keys and sections are
+//! warnings; removed keys that would change what bedside does if ignored
+//! are errors.
 use crate::store::Tiers;
 use crate::sys;
+use crate::toml;
 pub use bedside_proto::auth::Encrypt;
 use std::io;
 use std::path::PathBuf;
@@ -246,8 +248,6 @@ pub struct Config {
     pub agent_coord_dir: PathBuf,
     pub cgroup_root: PathBuf,
     pub jobs: bool,
-    /// TUI look: "btop"; "classic" (removed) falls back to it with a warning.
-    pub style: String,
     /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
     /// terminal's own text selection without holding Shift.
     pub mouse: bool,
@@ -337,7 +337,6 @@ impl Default for Config {
             agent_coord_dir: PathBuf::new(),
             cgroup_root: PathBuf::new(),
             jobs: cfg!(feature = "jobs"),
-            style: "btop".into(),
             mouse: true,
             proc_args: "auto".into(),
             proc_env: "auto".into(),
@@ -449,6 +448,9 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
     if let Err(m) = apply(&mut cfg, &text) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{p}: {m}")));
     }
+    for w in &mut cfg.warnings {
+        *w = format!("{p}: {w}");
+    }
     finish(&mut cfg);
     cfg.config_path = PathBuf::from(&p);
     Ok(cfg)
@@ -482,85 +484,48 @@ pub fn finish(cfg: &mut Config) {
     cfg.tiers.raw.interval = cfg.interval;
 }
 
-fn unquote(v: &str) -> &str {
-    let b = v.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] { &v[1..v.len() - 1] } else { v }
-}
-
-fn strip_comment(line: &str) -> &str {
-    let mut in_str = 0u8;
-    for (i, ch) in line.bytes().enumerate() {
-        if in_str != 0 {
-            if ch == in_str {
-                in_str = 0;
-            }
-        } else if ch == b'"' || ch == b'\'' {
-            in_str = ch;
-        } else if ch == b'#' {
-            return &line[..i];
-        }
-    }
-    line
-}
-
-/// Split `a = "x", b = 'y, z'` at the commas outside quotes.
-fn split_top(v: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut q, mut from) = (0u8, 0);
-    for (i, c) in v.bytes().enumerate() {
-        if q != 0 {
-            if c == q {
-                q = 0;
-            }
-        } else if c == b'"' || c == b'\'' {
-            q = c;
-        } else if c == b',' {
-            out.push(&v[from..i]);
-            from = i + 1;
-        }
-    }
-    out.push(&v[from..]);
-    out
-}
-
 /// A `[hosts]` value: "addr", or an inline table
 /// `{ addr = "nas.example:7777", token = "file:~/.config/bedside/keys/nas" }`.
-fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
-    let v = val_raw.trim();
-    let Some(inner) = v.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
-        return Ok(Host::new(name, unquote(v)));
+/// With the keys of the table it does not know, if any.
+fn parse_host(name: &str, val_raw: &str) -> Result<(Host, String), String> {
+    let Some(items) = toml::inline_table(val_raw) else {
+        return Ok((Host::new(name, &toml::string(val_raw)), String::new()));
     };
-    let mut h = Host::new(name, "");
-    for item in split_top(inner) {
-        let item = item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        let (k, val) = item.split_once('=').ok_or_else(|| format!("host {name}: expected key = value in {{ }}"))?;
-        let val = unquote(val.trim());
-        match unquote(k.trim()) {
-            "addr" => h.addr = val.to_string(),
+    let items = items.map_err(|_| format!("host {name}: expected key = value in {{ }}"))?;
+    let (mut h, mut unknown) = (Host::new(name, ""), Vec::<&str>::new());
+    for (k, val) in items {
+        let val = toml::string(val);
+        match k {
+            "addr" => h.addr = val.into_owned(),
             "encrypt" => {
-                h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
+                h.encrypt = Encrypt::parse(&val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
                 h.encrypt_set = true;
             }
-            "token" => {
-                h.token = match val.strip_prefix("file:") {
-                    Some(p) => format!("file:{}", expand(p)),
-                    None => val.to_string(),
-                }
-            }
-            _ => {}
+            "token" => h.token = token(&val),
+            _ => unknown.push(k),
         }
     }
     if h.addr.is_empty() {
         return Err(format!("host {name}: no addr"));
     }
-    Ok(h)
+    Ok((h, unknown.join(", ")))
 }
 
-fn parse_array(v: &str) -> Vec<String> {
-    v.trim_matches(|c| c == ' ' || c == '[' || c == ']').split(',').map(|item| unquote(item.trim_matches(' ')).to_string()).filter(|t| !t.is_empty()).collect()
+/// A token setting: `file:PATH` with `~/` expanded, else as written.
+fn token(val: &str) -> String {
+    match val.strip_prefix("file:") {
+        Some(p) => format!("file:{}", expand(p)),
+        None => val.to_string(),
+    }
+}
+
+/// A boolean: `true` or `false`, nothing else.
+fn flag(key: &str, v: &str) -> Result<bool, String> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!("{key} = {v}: want true or false")),
+    }
 }
 
 /// A bare number in the retention section means days.
@@ -617,23 +582,37 @@ fn whole(key: &str, v: &str, lo: u32, hi: u32) -> Result<u32, String> {
 }
 
 pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
-    let mut section = String::new();
-    for (lineno, raw) in text.split('\n').enumerate() {
-        let line = strip_comment(raw).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-        if line.is_empty() {
-            continue;
+    // a section the parser does not know: its keys are not reported again
+    let mut skip = false;
+    for line in toml::lines(text) {
+        let at = |e: String| format!("line {}: {e}", line.no);
+        match line.kind {
+            toml::Kind::Blank => {}
+            toml::Kind::Bad => return Err(at("expected key = value".into())),
+            toml::Kind::Header => {
+                let s = line.section;
+                if s == "power" {
+                    return Err(at("[power] was removed: its keys go at the top level".into()));
+                }
+                if s == "power.plug" {
+                    return Err(at("[power.plug] was removed: call it [plug]".into()));
+                }
+                skip = !SECTIONS.contains(&s) && !s.starts_with("collector.host.");
+                if skip {
+                    cfg.warnings.push(at(format!("unknown section [{s}], ignored")));
+                }
+            }
+            toml::Kind::Pair(key, val_raw) => {
+                let val = toml::string(val_raw);
+                match apply_kv(cfg, line.section, key, &val, val_raw).map_err(at)? {
+                    Known::Yes => {}
+                    Known::Removed(why) => cfg.warnings.push(at(why.into())),
+                    Known::No(_) if skip => {}
+                    Known::No(what) if line.section.is_empty() => cfg.warnings.push(at(format!("unknown key {what}, ignored"))),
+                    Known::No(what) => cfg.warnings.push(at(format!("unknown key {what} in [{}], ignored", line.section))),
+                }
+            }
         }
-        if line.starts_with('[') {
-            section = line.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
-            continue;
-        }
-        let Some(eq) = line.find('=') else {
-            return Err(format!("line {}: expected key = value", lineno + 1));
-        };
-        let key = unquote(line[..eq].trim_matches(|c| c == ' ' || c == '\t'));
-        let val_raw = line[eq + 1..].trim_matches(|c| c == ' ' || c == '\t');
-        let val = unquote(val_raw);
-        apply_kv(cfg, &section, key, val, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?;
     }
     // the lines there are say whose they are; a missing line stays as it was
     for (section, marks) in [("budget", &mut cfg.storage_auto.budget), ("retention", &mut cfg.storage_auto.retention)] {
@@ -643,11 +622,28 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// One `key = value` of `[section]`.
-fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str) -> Result<(), String> {
+/// The sections the config has ([collector.host.NAME] apart).
+const SECTIONS: [&str; 16] = [
+    "", "retention", "budget", "cache", "api", "agents", "agent_prices", "alerts", "alerts.rules", "thresholds", "btop", "theme", "hosts", "collector",
+    "discovery", "plug",
+];
+
+/// Whether [`apply_kv`] knew a key.
+enum Known {
+    Yes,
+    /// not a key of its section (or of its value's table): which
+    No(String),
+    /// a removed key that changes nothing, ignored (why)
+    Removed(&'static str),
+}
+
+/// One `key = value` of `[section]`; `val` is the value as a string,
+/// `val_raw` as written. Keys that were removed and would change what the
+/// daemon does if ignored are errors.
+fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str) -> Result<Known, String> {
     match section {
-        "" | "power" => match key {
-            "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
+        "" => match key {
+            "data_dir" => cfg.data_dir = PathBuf::from(expand(val)),
             "interval" => {
                 (cfg.interval, cfg.subsec_ms) = parse_interval(val).ok_or_else(|| format!("{key} = {val}: want {INTERVAL_TAKES}"))?;
             }
@@ -663,23 +659,24 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,
             "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
             "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
-            "jobs" => cfg.jobs = val != "false",
-            "agents" => cfg.agents = val != "false",
-            "style" => cfg.style = val.to_string(),
-            "mouse" => cfg.mouse = val != "false",
+            "jobs" => cfg.jobs = flag(key, val)?,
+            "agents" => cfg.agents = flag(key, val)?,
+            "mouse" => cfg.mouse = flag(key, val)?,
             "mem_graphs" => cfg.mem_graphs = val.to_string(),
-            _ => {}
+            _ if key == "dir" => return Err("dir was removed: write data_dir".into()),
+            _ if key == "style" => return Ok(Known::Removed("style was removed (the TUI has one look), ignored")),
+            _ => return Ok(Known::No(key.into())),
         },
         "retention" => {
-            let d = duration(val).map_err(|e| format!("[retention] {key}: {e}"))?;
-            match key {
-                "raw" => cfg.tiers.raw.retention = d,
-                "1m" => cfg.tiers.m1.retention = d,
-                "15m" => cfg.tiers.m15.retention = d,
-                "jobs" => cfg.jobs_retention = d,
-                "agents" => cfg.agents_retention = d,
-                _ => {}
-            }
+            let slot = match key {
+                "raw" => &mut cfg.tiers.raw.retention,
+                "1m" => &mut cfg.tiers.m1.retention,
+                "15m" => &mut cfg.tiers.m15.retention,
+                "jobs" => &mut cfg.jobs_retention,
+                "agents" => &mut cfg.agents_retention,
+                _ => return Ok(Known::No(key.into())),
+            };
+            *slot = duration(val).map_err(|e| format!("[retention] {key}: {e}"))?;
         }
         "budget" => {
             if key == "total" {
@@ -687,23 +684,24 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.storage_auto.total = val.eq_ignore_ascii_case("auto");
                 if cfg.storage_auto.total {
                     cfg.budgets.total = None;
-                    return Ok(());
+                    return Ok(Known::Yes);
                 }
             }
+            if cfg.budgets.slot(key).is_none() {
+                return Ok(Known::No(key.into()));
+            }
             let b = crate::budget::parse_size(val)?;
-            match cfg.budgets.slot(key) {
-                Some(slot) => *slot = b,
-                None => return Err(format!("[budget] {key}: want raw, 1m, 15m, jobs or total")),
+            if let Some(slot) = cfg.budgets.slot(key) {
+                *slot = b;
             }
         }
-        "cache" => {
-            if key == "ttl" {
-                cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("[cache] ttl: bad duration '{val}'"))?;
-            }
-        }
+        "cache" => match key {
+            "ttl" => cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("[cache] ttl: bad duration '{val}'"))?,
+            _ => return Ok(Known::No(key.into())),
+        },
         "api" => match key {
             "socket" => cfg.socket = expand(val),
-            "listen" => cfg.listen = parse_array(val_raw),
+            "listen" => cfg.listen = toml::array(val_raw),
             "proc_args" => cfg.proc_args = disclosure(key, val)?,
             "proc_env" => cfg.proc_env = disclosure(key, val)?,
             "auth" => {
@@ -718,23 +716,23 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.encrypt_set = true;
             }
             "agent_details" => cfg.agent_details = disclosure(key, val)?,
-            _ => {}
+            _ => return Ok(Known::No(key.into())),
         },
         "agents" => match key {
-            "enabled" => cfg.agents = val != "false",
             "scan_seconds" => cfg.agents_scan = whole(key, val, 1, 3600)? as i64,
             "read_kib" => cfg.agents_read_kib = whole(key, val, 64, 1 << 20)? as usize,
-            "watch" => cfg.agents_watch = val != "false",
-            _ => {}
+            "watch" => cfg.agents_watch = flag(key, val)?,
+            _ if key == "enabled" => return Err("[agents] enabled was removed: write agents = false at the top level".into()),
+            _ => return Ok(Known::No(key.into())),
         },
         "agent_prices" => crate::features::agent_price_entry(&mut cfg.agent_prices, key, val)?,
         "alerts" => {
             let a = &mut cfg.alerts;
             match key {
-                "enabled" => a.enabled = Some(val != "false"),
+                "enabled" => a.enabled = Some(flag(key, val)?),
                 "command" => a.command = val.to_string(),
-                "desktop" => a.desktop = val != "false",
-                "notify_clear" => a.notify_clear = val != "false",
+                "desktop" => a.desktop = flag(key, val)?,
+                "notify_clear" => a.notify_clear = flag(key, val)?,
                 "min_gap" => {
                     a.min_gap = sys::parse_duration(val).filter(|d| *d <= 7 * 86400).ok_or_else(|| format!("[alerts] min_gap: bad duration '{val}'"))?
                 }
@@ -745,7 +743,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                     a.host_check =
                         sys::parse_duration(val).filter(|d| (5..=3600).contains(d)).ok_or_else(|| format!("[alerts] host_check: want 5s to 1h, not '{val}'"))?
                 }
-                _ => {}
+                _ => return Ok(Known::No(key.into())),
             }
         }
         "alerts.rules" => {
@@ -763,17 +761,33 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
         }
         // every entry is kept: the TUI applies them in order
-        "btop" => cfg.btop_entries.push((key.to_string(), val.to_string())),
+        "btop" => {
+            crate::features::btop_check(key, val).map_err(|e| format!("[btop] {e}"))?;
+            if !crate::features::btop_key(key) {
+                return Ok(Known::No(key.into()));
+            }
+            cfg.btop_entries.push((key.to_string(), val.to_string()));
+        }
         "theme" => {
+            // an unknown key is left out: it would make the palette custom
+            if !crate::features::theme_key(key) {
+                return Ok(Known::No(key.into()));
+            }
             cfg.theme_entries.retain(|(k, _)| k != key);
             cfg.theme_entries.push((key.to_string(), val.to_string()));
         }
-        "hosts" => cfg.hosts.push(parse_host(key, val_raw)?),
+        "hosts" => {
+            let (h, unknown) = parse_host(key, val_raw)?;
+            cfg.hosts.push(h);
+            if !unknown.is_empty() {
+                return Ok(Known::No(format!("{unknown} (host {key})")));
+            }
+        }
         "collector" => {
             let c = &mut cfg.collector;
             match key {
-                "enabled" => c.enabled = Some(val != "false"),
-                "hosts" => c.hosts = parse_array(val_raw),
+                "enabled" => c.enabled = Some(flag(key, val)?),
+                "hosts" => c.hosts = toml::array(val_raw),
                 "every" => {
                     c.every =
                         sys::parse_duration(val).filter(|d| (60..=86400).contains(d)).ok_or_else(|| format!("[collector] every: want 1m to 1d, not '{val}'"))?
@@ -789,7 +803,7 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 }
                 "pause_ms" => c.pause_ms = whole(key, val, 0, 60_000)?,
                 "dir" => c.dir = PathBuf::from(expand(val)),
-                _ => {}
+                _ => return Ok(Known::No(key.into())),
             }
         }
         s if s.starts_with("collector.host.") => {
@@ -800,28 +814,18 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             let h = cfg.collector.host_mut(name);
             match key {
                 "addr" => h.addr = val.to_string(),
-                "token" => {
-                    h.token = match val.strip_prefix("file:") {
-                        Some(p) => format!("file:{}", expand(p)),
-                        None => val.to_string(),
-                    }
-                }
+                "token" => h.token = token(val),
                 "ssh" => h.ssh = val.to_string(),
                 "retention_1m" => h.m1_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
                 "retention_15m" => h.m15_retention = Some(duration(val).map_err(|e| format!("[{s}] {key}: {e}"))?),
-                _ => {}
+                _ => return Ok(Known::No(key.into())),
             }
         }
         "discovery" => {
             let d = &mut cfg.discovery;
-            let flag = |v: &str| match v {
-                "true" => Ok(true),
-                "false" => Ok(false),
-                _ => Err(format!("[discovery] {key} = {v}: want true or false")),
-            };
             match key {
-                "advertise" => d.advertise = flag(val)?,
-                "browse" => d.browse = flag(val)?,
+                "advertise" => d.advertise = flag(key, val).map_err(|e| format!("[discovery] {e}"))?,
+                "browse" => d.browse = flag(key, val).map_err(|e| format!("[discovery] {e}"))?,
                 "name" => {
                     // one DNS label: no dots, no control characters
                     if val.len() > 63 || val.contains('.') || val.chars().any(char::is_control) {
@@ -829,26 +833,21 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                     }
                     d.name = val.to_string()
                 }
-                "token" => {
-                    d.token = match val.strip_prefix("file:") {
-                        Some(p) => format!("file:{}", expand(p)),
-                        None => val.to_string(),
-                    }
-                }
+                "token" => d.token = token(val),
                 "keys" => d.keys = PathBuf::from(expand(val)),
-                _ => {}
+                _ => return Ok(Known::No(key.into())),
             }
         }
-        "plug" | "power.plug" => match key {
+        "plug" => match key {
             "type" => cfg.plug.kind = val.to_string(),
             "url" => cfg.plug.url = val.to_string(),
             "channel" => cfg.plug.channel = whole(key, val, 0, 255)?,
             "interval" => cfg.plug.interval = whole(key, val, 1, 3600)?,
-            _ => {}
+            _ => return Ok(Known::No(key.into())),
         },
-        _ => {}
+        _ => return Ok(Known::No(key.into())),
     }
-    Ok(())
+    Ok(Known::Yes)
 }
 
 /// `text` with the keys of `[section]` set (Some) or removed (None), every
@@ -856,86 +855,71 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
 /// line, spelling and trailing comment; a missing one is added after the
 /// section's last line, or in a new section at the end.
 pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> String {
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
-    if lines.last().is_some_and(|l| l.is_empty()) {
-        lines.pop();
-    }
+    let mut out: Vec<String> = Vec::new();
     let mut done = vec![false; keys.len()];
-    let mut cur = String::new();
     // where the first [section] ends: after its last key line
     let mut insert_at: Option<usize> = None;
     let (mut seen, mut in_first) = (false, false);
-    let mut i = 0;
-    while i < lines.len() {
-        let code = strip_comment(&lines[i]).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-        if code.starts_with('[') {
-            cur = code.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
-            in_first = cur == section && !seen;
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for l in toml::lines(body).filter(|_| !text.is_empty()) {
+        if let toml::Kind::Header = l.kind {
+            in_first = l.section == section && !seen;
             if in_first {
                 seen = true;
-                insert_at = Some(i + 1);
+                insert_at = Some(out.len() + 1);
             }
-            i += 1;
-            continue;
-        }
-        if cur == section && !code.is_empty() {
+        } else if l.section == section && !matches!(l.kind, toml::Kind::Blank) {
             if in_first {
-                insert_at = Some(i + 1);
+                insert_at = Some(out.len() + 1);
             }
-            if let Some(eq) = code.find('=') {
-                let k = unquote(code[..eq].trim_matches(|c| c == ' ' || c == '\t'));
-                if let Some(ki) = keys.iter().position(|(name, _)| *name == k) {
-                    done[ki] = true;
-                    match &keys[ki].1 {
-                        None => {
-                            lines.remove(i);
-                            if insert_at.is_some_and(|at| at > i) {
-                                insert_at = insert_at.map(|at| at - 1);
-                            }
-                            continue;
-                        }
-                        Some(v) => {
-                            let line = &lines[i];
-                            let code_raw = strip_comment(line);
-                            let comment = &line[code_raw.len()..];
-                            let eqpos = code_raw.find('=').unwrap_or(code_raw.len());
-                            let mut new = format!("{} = {v}", code_raw[..eqpos].trim_end());
-                            if !comment.is_empty() {
-                                // the comment stays in its column when the value fits
-                                let pad = code_raw.len().max(new.len() + 1);
-                                while new.len() < pad {
-                                    new.push(' ');
-                                }
-                                new.push_str(comment);
-                            }
-                            lines[i] = new;
-                        }
+            if let toml::Kind::Pair(k, _) = l.kind
+                && let Some(ki) = keys.iter().position(|(name, _)| *name == k)
+            {
+                done[ki] = true;
+                let Some(v) = &keys[ki].1 else {
+                    // the line goes
+                    if in_first {
+                        insert_at = Some(out.len());
                     }
+                    continue;
+                };
+                let comment = &l.text[l.code.len()..];
+                let eq = l.code.find('=').unwrap_or(l.code.len());
+                let mut new = format!("{} = {v}", l.code[..eq].trim_end());
+                if !comment.is_empty() {
+                    // the comment stays in its column when the value fits
+                    let pad = l.code.len().max(new.len() + 1);
+                    while new.len() < pad {
+                        new.push(' ');
+                    }
+                    new.push_str(comment);
                 }
+                out.push(new);
+                continue;
             }
         }
-        i += 1;
+        out.push(l.text.to_string());
     }
     let missing: Vec<String> = keys.iter().zip(&done).filter(|(_, d)| !**d).filter_map(|((k, v), _)| v.as_ref().map(|v| format!("{k} = {v}"))).collect();
     if !missing.is_empty() {
         match insert_at {
             Some(at) => {
                 for (n, l) in missing.into_iter().enumerate() {
-                    lines.insert(at + n, l);
+                    out.insert(at + n, l);
                 }
             }
             None => {
-                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                    lines.push(String::new());
+                if out.last().is_some_and(|l| !l.trim().is_empty()) {
+                    out.push(String::new());
                 }
-                lines.push(format!("[{section}]"));
-                lines.extend(missing);
+                out.push(format!("[{section}]"));
+                out.extend(missing);
             }
         }
     }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
 }
 
 /// A retention as written to the config: whole days bare ("30"), else "90m".
@@ -1025,22 +1009,18 @@ fn has_auto_mark(comment: &str) -> bool {
 /// Calls `f(category, code, comment)` for each raw, 1m, 15m or jobs line
 /// under `[section]` (any of its sections).
 fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
-    let mut cur = String::new();
-    for line in text.split('\n') {
-        let code = strip_comment(line);
-        let t = code.trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-        if t.starts_with('[') {
-            cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
-            continue;
+    for l in toml::lines(text) {
+        if let Some(c) = category(&l, section) {
+            f(c, l.code, &l.text[l.code.len()..]);
         }
-        if cur != section {
-            continue;
-        }
-        if let Some(eq) = t.find('=')
-            && let Some(c) = crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim()))
-        {
-            f(c, code, &line[code.len()..]);
-        }
+    }
+}
+
+/// The category (raw, 1m, 15m, jobs) a `[section]` line sets.
+fn category(l: &toml::Line, section: &str) -> Option<usize> {
+    match l.kind {
+        toml::Kind::Pair(k, _) if l.section == section => crate::budget::NAMES.iter().position(|n| *n == k),
+        _ => None,
     }
 }
 
@@ -1049,15 +1029,9 @@ fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
 /// comments stay.
 fn mark_auto(text: &str, section: &str, auto: [bool; 4]) -> String {
     let mut lines: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for line in text.split('\n') {
-        let code = strip_comment(line);
-        let t = code.trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
-        if t.starts_with('[') {
-            cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
-        }
-        let cat = t.find('=').filter(|_| cur == section).and_then(|eq| crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim())));
-        let Some(c) = cat else {
+    for l in toml::lines(text) {
+        let (line, code) = (l.text, l.code);
+        let Some(c) = category(&l, section) else {
             lines.push(line.to_string());
             continue;
         };
@@ -1186,7 +1160,6 @@ mod tests {
             r#"# bedside config
 price_per_kwh = 0.55   # USD
 baseline_watts = 25
-style = "btop"
 mem_graphs = "split"
 [retention]
 raw = "14d"
@@ -1208,7 +1181,6 @@ url = "http://192.0.2.10"
         .unwrap();
         assert_eq!(cfg.price_per_kwh, Some(0.55));
         assert_eq!(cfg.baseline_watts, 25.0);
-        assert_eq!(cfg.style, "btop");
         assert_eq!(cfg.mem_graphs, "split");
         assert_eq!(cfg.cache_ttl, 600);
         assert_eq!(cfg.tiers.raw.retention, 14 * 86400);
@@ -1220,6 +1192,7 @@ url = "http://192.0.2.10"
         assert_eq!((cfg.hosts[2].addr.as_str(), cfg.hosts[2].token.as_str()), ("100.64.0.3:7777", "file:/keys/lab"));
         assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:BEDSIDE_KEY"));
         assert_eq!(cfg.plug.kind, "shelly");
+        assert_eq!(cfg.warnings, ["line 16: unknown key other (host odd) in [hosts], ignored"]);
         assert!(cfg.thresholds.is_empty());
         apply(&mut cfg, "[thresholds]\ncpu = 80  # busy\n\"t.cpu\" = 85\n\"g*.t\" = 80\n'd.*.u' = off\nmem.press = false\n").unwrap();
         let th: Vec<(&str, Option<f64>)> = cfg.thresholds.iter().map(|t| (t.pattern.as_str(), t.limit)).collect();
@@ -1266,12 +1239,10 @@ url = "http://192.0.2.10"
             ("", "price_per_kwh", "0", "1000000000"),
             ("", "baseline_watts", "0", "1000000"),
             ("", "psu_efficiency", "0.1", "1"),
-            ("[power]", "baseline_watts", "0", "1000000"),
             ("[agents]", "scan_seconds", "1", "3600"),
             ("[agents]", "read_kib", "64", "1048576"),
             ("[plug]", "channel", "0", "255"),
             ("[plug]", "interval", "1", "3600"),
-            ("[power.plug]", "interval", "1", "3600"),
         ];
         for (sec, key, lo, hi) in keys {
             // the ends of the range are fine
@@ -1334,6 +1305,53 @@ url = "http://192.0.2.10"
         assert!(apply(&mut cfg, "[cache]\nttl = inf").unwrap_err().starts_with("line 2: [cache] ttl: bad duration"));
     }
 
+    /// Removed keys that would change what bedside does are errors, the
+    /// others and unknown keys warnings; booleans are true or false.
+    #[test]
+    fn removed_and_unknown_keys() {
+        let err = |text: &str| apply(&mut Config::default(), text).unwrap_err();
+        assert_eq!(err("dir = \"/srv/b\""), "line 1: dir was removed: write data_dir");
+        assert_eq!(err("interval = 2\n[power]\nprice_per_kwh = 0.3"), "line 2: [power] was removed: its keys go at the top level");
+        assert_eq!(err("[power.plug]\ntype = \"shelly\""), "line 1: [power.plug] was removed: call it [plug]");
+        assert_eq!(err("[agents]\nenabled = false"), "line 2: [agents] enabled was removed: write agents = false at the top level");
+        let mut cfg = Config::default();
+        apply(&mut cfg, "style = \"btop\"\nintervall = 2\n[api]\nlisten_on = 1\n[colours]\na = 1\nb = 2\n[collector.host.nas]\nsh = \"x\"\n").unwrap();
+        cfg.warnings.retain(|w| !w.contains("built without"));
+        assert_eq!(
+            cfg.warnings,
+            [
+                "line 1: style was removed (the TUI has one look), ignored",
+                "line 2: unknown key intervall, ignored",
+                "line 4: unknown key listen_on in [api], ignored",
+                "line 5: unknown section [colours], ignored",
+                "line 9: unknown key sh in [collector.host.nas], ignored",
+            ]
+        );
+        for line in ["jobs = yes", "agents = 0", "mouse = False", "[agents]\nwatch = off", "[alerts]\ndesktop = 1", "[collector]\nenabled = no"] {
+            let e = err(line);
+            assert!(e.ends_with("want true or false"), "{line}: {e}");
+        }
+        let mut cfg = Config::default();
+        apply(&mut cfg, "jobs = false\nagents = false\n[alerts]\nenabled = true\n").unwrap();
+        assert!(!cfg.jobs && !cfg.agents && cfg.alerts.enabled == Some(true));
+        // the TUI's own sections are checked by the TUI's readers
+        let mut cfg = Config::default();
+        apply(&mut cfg, "[btop]\nrounded_corners = true\nnet_iface = \"en0\"\nfancy = 1\n[theme]\npreset = \"auto\"\ncpu_mid = \"#123456\"\nmain_bg = \"#000000\"\nsparkle = \"#fff\"\n").unwrap();
+        let want: &[&str] =
+            if cfg!(feature = "tui") { &["line 4: unknown key fancy in [btop], ignored", "line 9: unknown key sparkle in [theme], ignored"] } else { &[] };
+        assert_eq!(cfg.warnings, want);
+        if cfg!(feature = "tui") {
+            for line in ["rounded_corners = yes", "vim_keys = True", "follow_btop = maybe"] {
+                assert!(err(&format!("[btop]\n{line}")).starts_with("line 2: [btop] "), "{line}");
+            }
+            apply(&mut Config::default(), "[btop]\nfollow_btop = \"auto\"\nvim_keys = true\n").unwrap();
+        }
+        // a basic string's escapes are read
+        let mut cfg = Config::default();
+        apply(&mut cfg, "currency = \"\\\"€\\\"\"   # quoted\ndata_dir = 'C:\\b'\n").unwrap();
+        assert_eq!((cfg.currency.as_str(), cfg.data_dir.to_str().unwrap()), ("\"€\"", "C:\\b"));
+    }
+
     #[test]
     fn budget_section() {
         let mut cfg = Config::default();
@@ -1347,7 +1365,11 @@ url = "http://192.0.2.10"
         assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
         assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
         assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
-        assert!(apply(&mut cfg, "[budget]\nagents = 1G").unwrap_err().contains("want raw, 1m, 15m, jobs or total"));
+        apply(&mut cfg, "[budget]\nagents = 1G\nraww = nonsense").unwrap();
+        assert_eq!(
+            cfg.warnings[cfg.warnings.len() - 2..],
+            ["line 2: unknown key agents in [budget], ignored", "line 3: unknown key raww in [budget], ignored"]
+        );
         apply(&mut cfg, "[retention]\njobs = 20").unwrap();
         assert_eq!(cfg.jobs_retention, 20 * 86400);
     }
@@ -1584,6 +1606,8 @@ url = "http://192.0.2.10"
                 if let Err(e) = apply(&mut c, block) {
                     panic!("{name}: {e}\n{block}");
                 }
+                let unknown: Vec<&String> = c.warnings.iter().filter(|w| !w.contains("built without")).collect();
+                assert!(unknown.is_empty(), "{name}: {unknown:?}\n{block}");
                 n += 1;
             }
         }

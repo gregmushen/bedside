@@ -6,8 +6,7 @@
 //! kept: never prompt or response text. See docs/FORMAT.md ("Agent logs").
 use super::prices;
 use crate::json::{self, Value};
-// moved to the shared time module; re-exported so existing paths still work
-pub use crate::timeutil::parse_iso;
+use crate::timeutil::parse_iso;
 #[allow(unused_imports)]
 pub(crate) use crate::timeutil::{civil_from_days, days_from_civil};
 

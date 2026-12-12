@@ -12,30 +12,24 @@ type Saved = libc::termios;
 #[cfg(windows)]
 type Saved = ();
 
-/// The 8 basic ANSI colors (the full palette, not all used).
-#[allow(dead_code)]
+/// The basic ANSI colours the TUI uses (the value is the colour's SGR
+/// offset, 30 + n; 0 is the terminal's default).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Color {
     #[default]
-    Default,
-    Red,
-    Green,
-    Yellow,
-    Blue,
-    Magenta,
-    Cyan,
-    White,
+    Default = 0,
+    Red = 1,
+    Green = 2,
+    Yellow = 3,
+    Cyan = 6,
 }
 
-/// A colour: the terminal default, one of the 8 ANSI colours, a 256-colour
-/// palette index or 24-bit RGB.
+/// A colour: the terminal default, a basic ANSI colour or 24-bit RGB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Ink {
     #[default]
     Default,
     Ansi(Color),
-    #[allow(dead_code)] // the palette index form, kept for themes that want it
-    X256(u8),
     Rgb(u8, u8, u8),
 }
 
@@ -355,14 +349,6 @@ impl Screen {
                 if n != 0 {
                     out.push(b';');
                     Self::push_u8(out, if bg { 40 } else { 30 } + n);
-                }
-            }
-            Ink::X256(i) => {
-                if low_color {
-                    Self::ansi16_sgr(out, if i < 16 { i } else { 7 }, bg);
-                } else {
-                    out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
-                    Self::push_u8(out, i);
                 }
             }
             Ink::Rgb(r, g, b) => {
@@ -1146,7 +1132,7 @@ mod tests {
             String::from_utf8(v).unwrap()
         };
         set_truecolor(true);
-        assert_eq!(sgr(Style { fg: Ink::rgb(1, 2, 3), bg: Ink::X256(236), bold: true, dim: false }), "\x1b[0;1;38;2;1;2;3;48;5;236m");
+        assert_eq!(sgr(Style { fg: Ink::rgb(1, 2, 3), bg: Ink::Ansi(Color::Cyan), bold: true, dim: false }), "\x1b[0;1;38;2;1;2;3;46m");
         let longest = sgr(Style { fg: Ink::rgb(255, 255, 255), bg: Ink::rgb(255, 255, 255), bold: true, dim: true });
         assert!(longest.len() <= Screen::MAX_SGR);
         set_truecolor(false);
