@@ -97,11 +97,14 @@ how fast each category grows:
 retention needs, the planner lengthens every retention it owns by one
 factor `f`: each tier keeps `f` times its default (raw 30 d, 1m 2 y, 15m
 10 y, jobs 180 d), up to a ceiling per tier (raw 1 y, 1m 10 y, 15m 50 y,
-jobs 5 y), with `f` as large as lets the history settle at the total less
-10% (headroom for growth that varies). A tier at its ceiling stops and
-the others go on. At 3 MiB of raw a day: 500M keeps raw 35 d, 1m 2.4 y,
-15m 11.9 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 5G
+jobs 5 y), with `f` as large as fits these keeps in the total less 10%
+(headroom for growth that varies). A tier at its ceiling stops and the
+others go on. At 3 MiB of raw a day: 500M keeps raw 35 d, 1m 2.4 y, 15m
+11.9 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 5G
 reaches every ceiling and settles near 2.5G (the rest stays unused).
+Below the ceilings the history still fills the total, not the total less
+10%: the keeps are what each tier is planned to hold, and files past them
+stay until the total needs the room (below).
 
 The trade-off: raw is the costliest per day (about ten times 1m), so one
 factor for every tier keeps the balance the defaults strike between
@@ -117,7 +120,9 @@ files are deleted when the total needs the room (the budget rule above,
 weighing each tier by its planned retention, so the files furthest past
 theirs go first), or past the tier's ceiling. So when the total shrinks,
 or growth speeds up, the daemon deletes no more than the total requires,
-and history past the planned retention stays while there is room. A
+and history past the planned retention stays while there is room. Queries
+pick a tier by what it holds as well as by its retention: raw just raised
+to a year but holding 30 days sends older times to 1m. A
 retention set by hand (a `[retention]` line without `# auto`) stays a
 time limit, as does any retention with no total (`"off"`), which is then
 the default.

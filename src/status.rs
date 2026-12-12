@@ -217,7 +217,7 @@ dry run: nothing written
                 o,
                 "
 set {}: {}",
-                sp::total_label(t, rec.bytes()),
+                sp::total_label(t, sp::auto_total(&input)),
                 String::from_utf8_lossy(&m)
             );
         }
@@ -278,7 +278,7 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let old = sp::plan_now(input);
     let p = ch.map_or(old, |c| sp::plan(input, c));
     let ch = ch.unwrap_or(base);
-    let lab = |t| sp::total_label(t, rec.bytes());
+    let lab = |t| sp::total_label(t, sp::auto_total(input));
     if ch.total == base.total {
         let _ = writeln!(o, "total        {}, settles at ~{} (a limit, not reserved)", lab(ch.total), h(p.steady));
     } else {

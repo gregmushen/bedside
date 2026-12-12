@@ -304,6 +304,22 @@ pub fn time_retention(retention: &[i64; 4], auto: &[bool; 4], total: Option<u64>
 
 // ---------------------------------------------------------------- notches
 
+/// The bytes "auto" stands for: the total the daemon applies when its
+/// total is auto (it re-evaluates daily), else the recommendation now.
+pub fn auto_total(input: &Input) -> u64 {
+    match input.usage[4].budget {
+        Some(b) if input.marks.total => b,
+        _ => recommend(input).bytes(),
+    }
+}
+
+/// The notch "auto" sits on: [`auto_total`]'s, or the recommended one
+/// when that is off the notches.
+pub fn auto_notch(input: &Input) -> usize {
+    let t = auto_total(input);
+    NOTCHES.iter().position(|&n| n == t).unwrap_or_else(|| recommend(input).notch)
+}
+
 /// The total: the planner's recommendation, no limit, or a size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Total {
@@ -620,8 +636,7 @@ fn round_budget(b: f64) -> u64 {
 
 /// The retention factor and split (module comment).
 pub fn plan(input: &Input, choice: &Choice) -> Plan {
-    let rec = recommend(input);
-    let total = choice.total.bytes(rec.bytes());
+    let total = choice.total.bytes(auto_total(input));
     let rates = input.rates();
     let def = default_retention();
     // budgets set by hand, cut alike when together they exceed the total
@@ -735,14 +750,19 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
             }
         }
     }
+    // under a total the planner's retention is no time limit: its files
+    // stay until the total needs the room, so the history grows to the
+    // total, or to the ceilings when they hold less
+    let time = time_retention(&retention, &rows.map(|r| r.ret_auto), total);
     let mut steady = 0.0;
-    for r in rows.iter_mut() {
+    for (c, r) in rows.iter_mut().enumerate() {
         let ret_days = r.retention as f64 / DAY as f64;
         r.days = match r.budget {
             Some(b) if r.rate > 0.0 => (b as f64 / r.rate).min(ret_days),
             _ => ret_days,
         };
-        steady += r.budget.map_or(r.need, |b| r.need.min(b as f64));
+        let grows = r.rate * time[c] as f64 / DAY as f64;
+        steady += r.budget.map_or(grows, |b| grows.min(b as f64));
     }
     if let Some(t) = total {
         steady = steady.min(t as f64);
@@ -1005,7 +1025,9 @@ mod tests {
         assert!((p.factor - 2.436).abs() < 0.01, "{}", p.factor);
         assert_eq!(days(&p), [73, 1778, 8890, 438]);
         assert!(p.rows.iter().all(|r| r.budget.is_none() && r.auto && r.ret_auto));
-        assert!(!p.over && (p.steady / MB as f64 - 930.9).abs() < 1.0, "{}", p.steady / MB as f64);
+        // the planned keeps fill the total less 10%; past them files stay
+        // until the total needs the room: the history grows to the total
+        assert!(!p.over && p.steady == GB as f64, "{}", p.steady / MB as f64);
         assert_eq!(p.rows.map(|r| r.days.round() as i64), [73, 1778, 8890, 438], "history is the whole retention");
         // auto at a 2 TiB disk: 500M, ×1.19
         let p = plan(&i, &auto(Total::Auto));

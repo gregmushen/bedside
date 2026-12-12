@@ -115,9 +115,9 @@ impl View {
         let Some(input) = self.input.as_ref() else { return false };
         let Some(ch) = self.choice.as_mut() else { return false };
         let before = *ch;
-        let rec = sp::recommend(input);
+        let (auto_t, auto_n) = (sp::auto_total(input), sp::auto_notch(input));
         match self.row {
-            0 => ch.total = sp::step_total(ch.total, rec.notch, dir),
+            0 => ch.total = sp::step_total(ch.total, auto_n, dir),
             r => {
                 let c = r - 1;
                 // what the planner would give it
@@ -130,7 +130,7 @@ impl View {
                     probe.pinned[c] = None;
                     let planned = sp::plan(input, &probe).rows[c].budget;
                     let others: u64 = (0..4).filter(|&o| o != c).filter_map(|o| ch.pinned[o].flatten()).sum();
-                    let fit = ch.total.bytes(rec.bytes()).map(|t| t.saturating_sub(others));
+                    let fit = ch.total.bytes(auto_t).map(|t| t.saturating_sub(others));
                     ch.pinned[c] = sp::step_row_budget(ch.pinned[c], planned, fit, dir);
                 }
             }
@@ -145,7 +145,7 @@ impl View {
             return false;
         }
         self.row = 0;
-        let Some(rec) = self.input.as_ref().map(|i| sp::recommend(i).notch) else { return false };
+        let Some(rec) = self.input.as_ref().map(sp::auto_notch) else { return false };
         let Some(ch) = self.choice.as_mut() else { return false };
         let t = sp::total_at(i, rec);
         let changed = ch.total != t;
@@ -228,7 +228,7 @@ pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
     }
     let (old_p, new_p) = (sp::plan_now(input), sp::plan(input, ch));
     let del = sp::deletions(input, &new_p);
-    let rec = sp::recommend(input).bytes();
+    let rec = sp::auto_total(input);
     let mut out = Vec::new();
     if base.total != ch.total {
         out.push(format!("total: {} → {} (a limit, not reserved)", sp::total_label(base.total, rec), sp::total_label(ch.total, rec)));
@@ -382,7 +382,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let mut y = 0;
     // the total
     let mut x = in_.text(s, 0, y, if wide { "total storage " } else { "total " }, cx.title_st());
-    x += cell(s, hits, x, y, 0, &sp::total_label(ch.total, rec.bytes()), ch.total != base.total);
+    x += cell(s, hits, x, y, 0, &sp::total_label(ch.total, sp::auto_total(input)), ch.total != base.total);
     let used = input.usage[4].bytes as f64;
     let sum = if wide {
         format!("  in use {} · settles at ~{} · ★ {}", sys::human_bytes(used), sys::human_bytes(p.steady), budget::fmt_size(rec.bytes()))
@@ -467,7 +467,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         // then the rest left to right, each only where it does not touch
         // another
         let label = |i: usize| if i == NO_LIMIT { "∞".to_string() } else { budget::fmt_size(NOTCHES[i]) };
-        let sel_notch = sp::notch_of(ch.total, rec.notch);
+        let sel_notch = sp::notch_of(ch.total, sp::auto_notch(input));
         let mut order: Vec<usize> = sel_notch.into_iter().chain([rec.notch, 0, NO_LIMIT]).chain(0..=NO_LIMIT).collect();
         order.dedup();
         let mut taken = vec![false; w + 2];
