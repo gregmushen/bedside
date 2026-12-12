@@ -32,7 +32,8 @@ Each client that reads a host over TCP gets its own token on that host.
 The daemon sends a fresh random challenge on every connection and the
 client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
-encrypted, unless both sides turn on [encryption](#encryption)). The local socket (the named pipe on Windows) never needs a
+encrypted, unless both sides can [encrypt](#encryption), as they do by
+default). The local socket (the named pipe on Windows) never needs a
 token. The wire format is in
 [PROTOCOL.md](PROTOCOL.md#authentication).
 
@@ -85,8 +86,8 @@ connection closes.
 ## Encryption
 
 A build with the `encrypt` Cargo feature (in the default set, so release
-binaries, packages and `cargo install bedside` have it; it stays off until
-configured; docs/FEATURES.md) can encrypt TCP connections, keyed by the
+binaries, packages and `cargo install bedside` have it; docs/FEATURES.md)
+encrypts TCP connections by default where both sides can, keyed by the
 token: the token's secret keys a Noise handshake
 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`, through the
 [snow](https://crates.io/crates/snow) crate) in place of the HMAC
@@ -96,13 +97,14 @@ that leaks later does not decrypt a recorded session), and a record that
 was changed, replayed or reordered ends the connection. No certificates,
 no new keys: the tokens you already have.
 
-It is off unless set, on each side ([CONFIG.md](CONFIG.md#api),
-[CONFIG.md](CONFIG.md#hosts)):
+Each side has a setting ([CONFIG.md](CONFIG.md#api),
+[CONFIG.md](CONFIG.md#hosts)), `"on"` by default: two bedside installs of
+this version with a token end up encrypted with nothing configured.
 
 ```toml
 # the daemon's config.toml
 [api]
-encrypt = "required"     # "off" (default) | "on": encrypt clients that ask | "required": only those
+encrypt = "required"     # "on" (default): encrypt clients that ask | "required": only those | "off"
 
 # a client's config.toml
 [hosts]
@@ -115,9 +117,11 @@ so a fleet can switch over one host at a time. `"required"` never falls
 back: a daemon refuses clients that do not ask (they see "the daemon
 accepts only encrypted connections"; older versions "auth failed:
 EncryptRequired"), and a client refuses a daemon that does not offer it.
-Encryption needs tokens (`auth = "required"`); a daemon with `encrypt`
-set and auth off does not start, and neither does one with `"required"`
-built without the feature (`"on"` there gives a warning and stays off).
+Encryption needs tokens (`auth = "required"`). The default `"on"` is
+inert where it cannot work: with auth off, and in a build without the
+feature, it is silently off. Written out, `"on"` or `"required"` with
+auth off stops the daemon, and so does `"required"` in a build without
+the feature (`"on"` there gives a warning and stays off).
 
 Where an attacker could be on the path, `"on"` is not enough. One who
 strips the request for encryption from the first message gets a plaintext
@@ -127,6 +131,15 @@ with no proof it reached the real daemon. `"required"` on the daemon
 keeps it from serving anything in the clear; `"required"` on a client is
 what makes that client's connections encrypted and to the real daemon.
 Set both.
+
+With the defaults (`encrypt = "on"` on both sides, `proc_args`,
+`proc_env` and `agent_details` `"auto"`), an encrypted client gets
+command lines, environments and agent details, and a downgraded one does
+not: the daemon looks at the session it actually set up, so an attacker
+who forces a connection into plaintext gets (or sees go by) the safe
+view only. That keeps the secrets in command lines and environments off
+a network in the clear; it does not stop the impostor above, which only
+`"required"` on the client does.
 
 Cost, measured on 2026-12-12: the feature adds 66 KB to the release
 binary on macOS (aarch64) and 135 KB on Linux (x86_64). A handshake
@@ -162,7 +175,8 @@ encrypts the traffic. It ends when the client closes its end.
   attacker can pose as a daemon or take over a connection after its
   handshake. Tokens keep strangers on a trusted network out; they do not
   make an untrusted network safe.
-- **With encryption** (`encrypt` feature, `encrypt = "required"`), an
+- **With encryption** (`encrypt` feature; `"on"` by default, `"required"`
+  against an active attacker), an
   attacker on the path sees only the token name, the timing and the sizes
   of what goes by; cannot read, change, replay or reorder it; and cannot
   pose as the daemon without the token's secret. They can still cut or
@@ -205,12 +219,25 @@ encrypts the traffic. It ends when the client closes its end.
   trusted not to flood the daemon with expensive queries.
 - **What it serves.** The API is read-only: no request names a file or
   writes data; `reload` re-reads the daemon's own config file and is
-  refused over TCP. Command lines and agent session details go to TCP
-  clients only if `proc_args` / `agent_details` say `all`. Environment
-  variables of processes (the ones a listening-sockets request names) go
-  to local clients only, never over TCP; with `proc_args = "none"` to
-  nobody. The macOS root helper reads them only for processes of the
-  user that asks it (any for root).
+  refused over TCP. Process command lines (`proc_args`), the
+  environment variables a listening-sockets request names (`proc_env`)
+  and coding-agent session ids, repositories, paths and titles
+  (`agent_details`, also in waiting-for-input alerts) go by default
+  (`"auto"`) to local clients and to TCP clients that authenticated with
+  a token over an [encrypted](#encryption) session, and to no other TCP
+  client: those get program names, `env=withheld` and agent totals.
+  Command lines and environments carry secrets (passwords in arguments,
+  API keys in variables), and the defaults are for the owner of the
+  machine and their own clients: such secrets never cross a network in
+  the clear, nor go to a client that did not prove who it is. The
+  decision looks at the session each connection actually set up, not at
+  the config: a plain client of an `encrypt = "on"` daemon gets the safe
+  view. `"local"` keeps the details to local clients, `"none"` from
+  everyone, and `"all"` sends them to every client, in the clear too,
+  as the owner's explicit choice; even then environments never go to a
+  client of `auth = "off"`. docs/CONFIG.md has the table. The macOS root
+  helper reads environments only for processes of the user that asks it
+  (any for root).
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses

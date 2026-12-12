@@ -7,7 +7,7 @@ pub use bedside_proto::auth::Encrypt;
 use std::io;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Host {
     pub name: String,
     pub addr: String,
@@ -15,13 +15,22 @@ pub struct Host {
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
     /// `encrypt`: whether TCP connections to it are encrypted (the
-    /// `encrypt` feature; off by default)
+    /// `encrypt` feature): by default "on", where the daemon offers it
     pub encrypt: Encrypt,
+    /// `encrypt` was written in the entry (not the default): only then
+    /// does a build without the feature warn about it
+    pub encrypt_set: bool,
 }
 
 impl Host {
     pub fn new(name: &str, addr: &str) -> Host {
-        Host { name: name.into(), addr: addr.into(), token: String::new(), encrypt: Encrypt::Off }
+        Host { name: name.into(), addr: addr.into(), token: String::new(), encrypt: Encrypt::On, encrypt_set: false }
+    }
+}
+
+impl Default for Host {
+    fn default() -> Host {
+        Host::new("", "")
     }
 }
 
@@ -235,18 +244,29 @@ pub struct Config {
     /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
     /// terminal's own text selection without holding Shift.
     pub mouse: bool,
-    /// [api] proc_args: who gets process command lines: "local" (the Unix
-    /// socket only; TCP clients get names), "all" or "none". Environment
-    /// variables follow it, but never go over TCP.
+    /// [api] proc_args: who gets process command lines: "auto" (local
+    /// clients, and TCP clients that authenticated with a token over an
+    /// encrypted session; other TCP clients get names), "local" (the local
+    /// socket or pipe only), "all" or "none" (`crate::daemon` decides per
+    /// connection).
     pub proc_args: String,
+    /// [api] proc_env: who gets the environment variables a listening
+    /// request names: "auto" (as proc_args), "local", "all" (every
+    /// authenticated client, encrypted or not; never one of auth = "off")
+    /// or "none".
+    pub proc_env: String,
     /// [api] auth: "required", "off", or "" (unset: required
     /// when the tokens file exists, else off)
     pub auth: String,
     /// [api] tokens: the daemon's tokens file
     pub tokens: PathBuf,
     /// [api] encrypt: whether TCP clients get encrypted sessions (the
-    /// `encrypt` feature; needs auth = "required")
+    /// `encrypt` feature). By default "on", which is inert without tokens
+    /// (auth off) or the feature; written out, "on" or "required" needs
+    /// auth = "required"
     pub encrypt: Encrypt,
+    /// `[api] encrypt` was written in the config (not the default)
+    pub encrypt_set: bool,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// `[btop]` view option entries, in file order: the TUI reads them
@@ -270,7 +290,8 @@ pub struct Config {
     /// [agents] watch: learn of log changes from inotify/FSEvents (else poll)
     pub agents_watch: bool,
     /// [api] agent_details: who gets session ids, paths and titles:
-    /// "local" (the Unix socket), "all" or "none"
+    /// "auto" (as proc_args), "local" (the local socket or pipe), "all" or
+    /// "none"
     pub agent_details: String,
     /// [agent_prices] model = "in, out, cache_read[, write_5m, write_1h]" (USD/Mtok)
     pub agent_prices: Vec<(String, [f64; 5])>,
@@ -309,10 +330,12 @@ impl Default for Config {
             jobs: cfg!(feature = "jobs"),
             style: "btop".into(),
             mouse: true,
-            proc_args: "local".into(),
+            proc_args: "auto".into(),
+            proc_env: "auto".into(),
             auth: String::new(),
             tokens: PathBuf::new(),
-            encrypt: Encrypt::Off,
+            encrypt: Encrypt::On,
+            encrypt_set: false,
             mem_graphs: "merged".into(),
             btop_entries: Vec::new(),
             theme_entries: Vec::new(),
@@ -323,7 +346,7 @@ impl Default for Config {
             agents_scan: 5,
             agents_read_kib: 4096,
             agents_watch: true,
-            agent_details: "local".into(),
+            agent_details: "auto".into(),
             agent_prices: Vec::new(),
             alerts: Alerts::default(),
             collector: Collector::default(),
@@ -339,6 +362,14 @@ impl Config {
     pub fn collector_dir(&self) -> PathBuf {
         if self.collector.dir.as_os_str().is_empty() { self.data_dir.join("collector") } else { self.collector.dir.clone() }
     }
+}
+
+/// The values of `[api] proc_args`, `proc_env` and `agent_details`.
+pub const DISCLOSURES: [&str; 4] = ["auto", "local", "all", "none"];
+
+/// A `[api]` disclosure setting, checked.
+fn disclosure(key: &str, val: &str) -> Result<String, String> {
+    if DISCLOSURES.contains(&val) { Ok(val.to_string()) } else { Err(format!("{key} = \"{val}\": must be \"auto\", \"local\", \"all\" or \"none\"")) }
 }
 
 /// Name used for the default config, state and socket paths.
@@ -500,7 +531,10 @@ fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
         let val = unquote(val.trim());
         match unquote(k.trim()) {
             "addr" => h.addr = val.to_string(),
-            "encrypt" => h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
+            "encrypt" => {
+                h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
+                h.encrypt_set = true;
+            }
             "token" => {
                 h.token = match val.strip_prefix("file:") {
                     Some(p) => format!("file:{}", expand(p)),
@@ -645,7 +679,8 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
         "api" => match key {
             "socket" => cfg.socket = expand(val),
             "listen" => cfg.listen = parse_array(val_raw),
-            "proc_args" => cfg.proc_args = val.to_string(),
+            "proc_args" => cfg.proc_args = disclosure(key, val)?,
+            "proc_env" => cfg.proc_env = disclosure(key, val)?,
             "auth" => {
                 if crate::auth::Mode::parse(val).is_none() {
                     return Err(format!("auth = \"{val}\": must be \"required\" or \"off\""));
@@ -653,13 +688,11 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.auth = val.to_string()
             }
             "tokens" => cfg.tokens = PathBuf::from(expand(val)),
-            "encrypt" => cfg.encrypt = Encrypt::parse(val).ok_or_else(|| format!("encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
-            "agent_details" => {
-                if !matches!(val, "local" | "all" | "none") {
-                    return Err("agent_details must be \"local\", \"all\" or \"none\"".into());
-                }
-                cfg.agent_details = val.to_string()
+            "encrypt" => {
+                cfg.encrypt = Encrypt::parse(val).ok_or_else(|| format!("encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
+                cfg.encrypt_set = true;
             }
+            "agent_details" => cfg.agent_details = disclosure(key, val)?,
             _ => {}
         },
         "agents" => match key {
@@ -1114,6 +1147,17 @@ url = "http://192.0.2.10"
         assert!(e.contains("\"optional\"") && e.contains("\"required\" or \"off\""), "{e}");
         apply(&mut cfg, "[api]\nauth = \"off\"\ntokens = \"/etc/t\"").unwrap();
         assert!(apply(&mut cfg, "[api]\nagent_details = \"some\"").is_err());
+        let d = Config::default();
+        assert_eq!((d.proc_args.as_str(), d.proc_env.as_str(), d.agent_details.as_str()), ("auto", "auto", "auto"));
+        for key in ["proc_args", "proc_env", "agent_details"] {
+            let e = apply(&mut cfg, &format!("[api]\n{key} = \"some\"")).unwrap_err();
+            assert!(e.contains(key) && e.contains("\"auto\""), "{e}");
+            for v in DISCLOSURES {
+                apply(&mut cfg, &format!("[api]\n{key} = \"{v}\"")).unwrap();
+            }
+        }
+        apply(&mut cfg, "[api]\nproc_args = \"local\"\nproc_env = \"all\"").unwrap();
+        assert_eq!((cfg.proc_args.as_str(), cfg.proc_env.as_str()), ("local", "all"));
         apply(&mut cfg, "agents = false\n[api]\nagent_details = \"none\"\n[retention]\nagents = 7\n[agents]\nscan_seconds = 10\n[agent_prices]\n\"gpt-x\" = \"1, 8, 0.1\"\n").unwrap();
         assert!(!cfg.agents);
         assert_eq!((cfg.agent_details.as_str(), cfg.agents_retention, cfg.agents_scan), ("none", 7 * 86400, 10));

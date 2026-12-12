@@ -1,5 +1,6 @@
 //! Connections: the listeners, each client's buffered input and output,
 //! and the limits that keep one client from holding up the rest.
+use super::api::Session;
 use super::{Daemon, MAX_OUT, MAX_REQ};
 use crate::auth::{self, Mode};
 use crate::proto::{self, resp};
@@ -170,6 +171,19 @@ impl Client {
             #[cfg(feature = "encrypt")]
             caps: None,
         }
+    }
+
+    /// What the `[api]` disclosure settings know of this client: from the
+    /// session it negotiated (a plain client of an `encrypt = "on"` daemon
+    /// is not encrypted).
+    pub(super) fn session(&self) -> Session {
+        // a token name is set only by a successful handshake (`A`/`X`)
+        let authenticated = self.tcp && !self.user.is_empty() && self.gate == Gate::Open;
+        #[cfg(feature = "encrypt")]
+        let encrypted = authenticated && self.sec.is_some();
+        #[cfg(not(feature = "encrypt"))]
+        let encrypted = false;
+        Session { local: !self.tcp, authenticated, encrypted }
     }
 
     /// A TCP client must authenticate first unless auth is off; only the

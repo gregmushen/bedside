@@ -39,8 +39,9 @@ impl AgentsRequest {
     }
 
     /// Leave out session ids, paths, branches and titles
-    /// ([`proto::AGENTS_NO_DETAILS`]). A TCP client gets none unless the
-    /// daemon's `[api] agent_details` is `all`.
+    /// ([`proto::AGENTS_NO_DETAILS`]). Without it a TCP client still gets
+    /// them only where the daemon's `[api] agent_details` allows (by
+    /// default: authenticated with a token over an encrypted session).
     pub fn without_details(mut self) -> AgentsRequest {
         self.flags |= proto::AGENTS_NO_DETAILS;
         self
@@ -193,8 +194,9 @@ fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
 impl Client {
     /// The host's top `n` processes by `key` (`p`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
-    /// come to local clients only unless the daemon's `[api] proc_args` is
-    /// `all`. The daemon reads processes only while asked: the first
+    /// come where the daemon's `[api] proc_args` allows: by default to
+    /// local clients and to TCP clients authenticated over an encrypted
+    /// session. The daemon reads processes only while asked: the first
     /// answer after a pause has no rates ([`Processes::window`] is zero);
     /// [`Client::processes_report`] says so. A daemon that serves no
     /// processes answers [`ServerError::UnknownRequest`];

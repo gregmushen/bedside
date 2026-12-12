@@ -374,6 +374,8 @@ pub struct Handshake {
     key: Option<Key>,
     sent: bool,
     encrypt: Encrypt,
+    /// `encrypt` was set by [`Handshake::with_encrypt`], not defaulted
+    encrypt_set: bool,
     /// the caps byte our `a` carried
     asked: Option<u8>,
     #[cfg(feature = "encrypt")]
@@ -400,12 +402,17 @@ impl Handshake {
         Ok(Handshake::with_key(key))
     }
 
-    /// With a key already loaded (None: none).
+    /// With a key already loaded (None: none). Encryption is
+    /// [`Encrypt::On`] unless [`Handshake::with_encrypt`] says otherwise:
+    /// a build with the `encrypt` feature asks for it and gets it from a
+    /// daemon that offers it, and goes on plain with one that does not
+    /// (bedside-client 0.3.0 asked only when told to).
     pub fn with_key(key: Option<Key>) -> Handshake {
         Handshake {
             key,
             sent: false,
-            encrypt: Encrypt::Off,
+            encrypt: Encrypt::On,
+            encrypt_set: false,
             asked: None,
             #[cfg(feature = "encrypt")]
             init: None,
@@ -421,6 +428,7 @@ impl Handshake {
     /// `On` is plain and `Required` fails with [`AuthError::NoEncrypt`].
     pub fn with_encrypt(mut self, encrypt: Encrypt) -> Handshake {
         self.encrypt = encrypt;
+        self.encrypt_set = true;
         self
     }
 
@@ -444,7 +452,7 @@ impl Handshake {
         match ty {
             bedside_proto::resp::ERR => match AuthError::from_handshake(&String::from_utf8_lossy(payload)) {
                 // asked for by this host's setting, but not in this build
-                AuthError::EncryptRequired if self.encrypt != Encrypt::Off && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
+                AuthError::EncryptRequired if self.encrypt_set && self.encrypt != Encrypt::Off && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
                 e => Err(e),
             },
             resp::CHALLENGE if !self.sent => {
@@ -518,7 +526,8 @@ impl Handshake {
 }
 
 /// Connect to `addr` and, over TCP, run the handshake with `token`
-/// (None: none). The local socket needs no token. `timeout` bounds the
+/// (None: none), encrypted where both sides can ([`Encrypt::On`],
+/// [`Handshake::with_key`]). The local socket needs no token. `timeout` bounds the
 /// lookup of a TCP host's name, and the handshake (None: no limit).
 pub fn open(addr: &Addr, token: Option<&TokenSpec>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     let cn = Conn::open_timeout(addr, timeout)?;
@@ -685,9 +694,13 @@ mod tests {
         use bedside_proto::auth::{Mode, encode_challenge, encode_challenge_caps};
         let key = Key { name: "laptop".into(), secret: S1 };
         let mut b = Vec::new();
-        let mut hs = Handshake::with_key(Some(key.clone()));
+        let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(Encrypt::Off);
         hs.first_frame(&mut b);
         assert_eq!(b, [1, 0, 0, 0, b'a'], "off: the old hello");
+        // the default is on: asked for where the build can encrypt
+        b.clear();
+        Handshake::with_key(Some(key.clone())).first_frame(&mut b);
+        assert_eq!(b.len(), if cfg!(feature = "encrypt") { 6 } else { 5 }, "{b:?}");
         let mut old = Vec::new();
         encode_challenge(&mut old, Mode::Required, Some(&N1));
         let mut no_auth = Vec::new();
