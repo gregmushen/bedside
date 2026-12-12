@@ -39,12 +39,14 @@ pub(super) fn disclose(setting: &str, s: Session, env: bool) -> bool {
     }
 }
 
-/// Whether the info carries `machine_id`: to the local socket or pipe and
-/// to authenticated TCP clients, not over TCP with auth off. It names the
-/// machine, not a person, so it needs no `[api]` setting of its own; with
-/// auth off anyone who can reach the port could read it.
-fn send_machine_id(mode: Mode, tcp: bool) -> bool {
-    !tcp || mode != Mode::Off
+/// Whether the info carries `machine_id` to the session `s`: the local
+/// socket or pipe and every TCP client that authenticated with a token,
+/// encrypted or not; not a TCP client of a daemon with auth off. It names
+/// the machine, not a person, so it needs no `[api]` setting of its own
+/// (what [`disclose`] gives under "all", with `env`); with auth off anyone
+/// who can reach the port could read it.
+fn send_machine_id(s: Session) -> bool {
+    s.local || s.authenticated
 }
 
 /// A frame of type `ty` whose payload is the text `f` writes, through the
@@ -398,7 +400,7 @@ impl Daemon<'_> {
                 let at = proto::begin(out, resp::INFO);
                 out.extend_from_slice(&self.info);
                 if let Some(id) = &self.machine_id
-                    && send_machine_id(self.mode, self.clients[ci].tcp)
+                    && send_machine_id(self.clients[ci].session())
                 {
                     out.extend_from_slice(b"machine_id=");
                     out.extend_from_slice(id.as_bytes());
@@ -570,6 +572,8 @@ mod tests {
             let got: Vec<bool> = sessions.iter().map(|&s| disclose(setting, s, true)).collect();
             assert_eq!(got, env, "{setting} (proc_env)");
         }
+        // the machine id: everyone but TCP with auth off, whatever the settings
+        assert_eq!(sessions.map(send_machine_id), [true, false, true, true]);
     }
 
     /// A connection's [`Session`] comes from what it negotiated: TCP

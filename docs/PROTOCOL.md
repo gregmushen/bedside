@@ -936,9 +936,10 @@ removed. It does not send that id as read: it sends the name-based UUID
 machine with none of them sends no `machine_id`. (Sheprd reads no
 `MachineGuid` on Windows yet; bedside computes the same UUID from it.)
 
-The id names the machine, not a person, so `[api] proc_args` and
-`agent_details` do not govern it: the local socket or pipe and every
-authenticated TCP client get it. A daemon whose TCP `auth` is `off` leaves
+The id names the machine, not a person, so `[api] proc_args`,
+`proc_env` and `agent_details` do not govern it, and the safe view keeps
+it: the local socket or pipe and every TCP client that authenticated with
+a token get it, encrypted or not. A daemon whose TCP `auth` is `off` leaves
 it out of the info it sends over TCP, where anyone who reaches the port
 reads the info.
 
