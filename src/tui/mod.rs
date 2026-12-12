@@ -154,6 +154,9 @@ pub(crate) struct State<'c> {
     disk_io_mode: bool,
     /// `?` Help, live options & layout presets overlay.
     show_help: bool,
+    /// the version and dev-build label in the help banner (sys::BUILD;
+    /// tests set their own)
+    build: crate::sys::Build,
     help_sel: usize,
     /// the storage page (opened with `S` in the `?` overlay)
     show_storage: bool,
@@ -321,6 +324,7 @@ impl<'c> State<'c> {
             net_iface: None,
             disk_io_mode: false,
             show_help: false,
+            build: crate::sys::BUILD,
             help_sel: 0,
             show_storage: false,
             days_prompt: None,

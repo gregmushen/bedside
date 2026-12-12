@@ -11,6 +11,74 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// answer and the TUI help.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// What this binary is: its version and, for a development build (built
+/// from a git checkout off the release tag; build.rs, src/buildinfo.rs),
+/// the branch, commit or build time it came from. Shown by `--version`,
+/// the TUI help and the daemon's info (`build=`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Build {
+    pub version: &'static str,
+    pub dev: bool,
+    /// empty for a release
+    pub label: &'static str,
+}
+
+/// This binary's build. option_env: fuzz/ compiles this source without
+/// build.rs, as a release.
+pub const BUILD: Build = Build {
+    version: VERSION,
+    dev: matches!(option_env!("BEDSIDE_DEV"), Some(v) if matches!(v.as_bytes(), b"1")),
+    label: match option_env!("BEDSIDE_BUILD_LABEL") {
+        Some(l) => l,
+        None => "",
+    },
+};
+
+impl Build {
+    /// The marker after a development build's version.
+    pub const DEV_MARK: &'static str = "dev";
+
+    /// `0.3.0`, or `0.3.0dev` for a development build.
+    pub fn version_text(&self) -> String {
+        if self.dev { format!("{}{}", self.version, Self::DEV_MARK) } else { self.version.to_string() }
+    }
+
+    /// The label under the version: a development build's branch, commit
+    /// or build time; None for a release.
+    pub fn label(&self) -> Option<&'static str> {
+        (self.dev && !self.label.is_empty()).then_some(self.label)
+    }
+
+    /// The daemon's `build` info value: `dev LABEL` for a development
+    /// build, None (no key) for a release.
+    pub fn info_value(&self) -> Option<String> {
+        self.dev.then(|| self.label().map_or_else(|| Self::DEV_MARK.to_string(), |l| format!("{} {l}", Self::DEV_MARK)))
+    }
+
+    /// `bedside --version`: `bedside 0.3.0` with the features left out;
+    /// a development build says `0.3.0dev` (the `dev` in colour when
+    /// `color`) and its label on the next line.
+    pub fn version_lines(&self, missing: &str, color: bool) -> String {
+        let mut s = format!("bedside {}", self.version);
+        if self.dev {
+            if color {
+                s += &format!("\x1b[1;35m{}\x1b[0m", Self::DEV_MARK);
+            } else {
+                s += Self::DEV_MARK;
+            }
+        }
+        if !missing.is_empty() {
+            s += &format!(" (without {missing})");
+        }
+        s.push('\n');
+        if let Some(l) = self.label() {
+            s += l;
+            s.push('\n');
+        }
+        s
+    }
+}
+
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
 pub const IS_WINDOWS: bool = cfg!(windows);

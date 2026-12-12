@@ -19,6 +19,8 @@ mod alerts;
 mod appenergy;
 mod auth;
 mod budget;
+#[cfg(test)]
+mod buildinfo;
 mod codec;
 mod collect;
 #[cfg(feature = "collector")]
@@ -435,11 +437,9 @@ fn main() {
         return;
     }
     if list.iter().any(|x| x == "-V" || x == "--version") {
-        if missing.is_empty() {
-            println!("bedside {}", sys::VERSION);
-        } else {
-            println!("bedside {} (without {missing})", sys::VERSION);
-        }
+        use std::io::IsTerminal;
+        let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+        print!("{}", sys::BUILD.version_lines(&missing, color));
         return;
     }
     // each command takes only its own options, with valid values (an
@@ -626,6 +626,21 @@ mod tests {
 
     fn parse(line: &str) -> Result<super::Args, String> {
         parse_args(&v(&line.split_whitespace().collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn version_output_marks_dev_builds() {
+        use crate::sys::Build;
+        let release = Build { version: "0.3.0", dev: false, label: "" };
+        assert_eq!(release.version_lines("", true), "bedside 0.3.0\n");
+        assert_eq!(release.version_lines("agents, jobs", false), "bedside 0.3.0 (without agents, jobs)\n");
+        assert_eq!((release.version_text().as_str(), release.info_value()), ("0.3.0", None));
+        let dev = Build { version: "0.3.0", dev: true, label: "main" };
+        assert_eq!(dev.version_lines("", false), "bedside 0.3.0dev\nmain\n");
+        assert_eq!(dev.version_lines("tui", true), "bedside 0.3.0\x1b[1;35mdev\x1b[0m (without tui)\nmain\n");
+        assert_eq!((dev.version_text().as_str(), dev.info_value().as_deref()), ("0.3.0dev", Some("dev main")));
+        let bare = Build { label: "", ..dev };
+        assert_eq!((bare.version_lines("", false).as_str(), bare.info_value().as_deref()), ("bedside 0.3.0dev\n", Some("dev")));
     }
 
     /// Regression: `bedside --data D daemon` started the TUI.

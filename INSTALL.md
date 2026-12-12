@@ -192,6 +192,15 @@ collector (`collector`), for example
 remote viewer. [docs/FEATURES.md](docs/FEATURES.md) lists what each one
 covers and what a daemon without storage keeps.
 
+A build from a git checkout that is not at the release tag (`v0.3.0`) is a
+development build: `bedside --version` says `bedside 0.3.0dev` and, on the
+next line, the branch it was built from (the commit on a detached HEAD);
+the TUI's `?` banner says the same. A build from a release tag, a
+crates.io download or any source tree without `.git` beside `Cargo.toml`
+is a release. Packagers can set `BEDSIDE_BUILD=release` (or `dev`) to
+decide it either way; with no git information a development build is
+labelled with its build time, from `SOURCE_DATE_EPOCH` when set.
+
 Crates it depends on:
 
 - `libc`, for system calls.
