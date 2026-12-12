@@ -47,6 +47,7 @@ mod links;
 mod listening;
 #[cfg(not(feature = "storage"))]
 mod live;
+mod machineid;
 mod macos_helper;
 mod plug;
 mod procs;

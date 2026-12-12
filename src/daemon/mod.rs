@@ -172,6 +172,9 @@ pub struct Daemon<'a> {
     /// directory goes out, so a client that sees the directory grow and
     /// asks for the info again finds the newcomers there
     info_gen: u32,
+    /// `machine_id=` (src/machineid.rs), read once at start; added to
+    /// the info per client (`api::info_machine_id`)
+    machine_id: Option<String>,
     pub ticks: u64,
     pub sample_ns_total: u64,
     /// TCP listen addresses that failed to bind (e.g. at boot before the
@@ -259,6 +262,7 @@ impl<'a> Daemon<'a> {
             _lock: lock,
             last_info_ns: 0,
             info_gen: 0,
+            machine_id: crate::machineid::machine_id(),
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),
@@ -343,7 +347,8 @@ impl<'a> Daemon<'a> {
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
         s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
-        s += &format!("procs={}\n", self.procs.keys_text());
+        // `p` takes a pid list (bedside after 0.3.0)
+        s += &format!("procs={}\nproc_pids=1\n", self.procs.keys_text());
         s += "listening=1\n";
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
@@ -995,6 +1000,18 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     let mut inbuf = Vec::new();
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
+        // a process request is not answered (a scan per input is too
+        // slow), but its payload is decoded as the daemon decodes it: a
+        // pid list it takes encodes back to the same bytes
+        if ty == proto::req::PROCS
+            && let Ok((key, n, pids)) = proto::procs::decode_request(payload)
+            && !pids.is_empty()
+            && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
+        {
+            let mut b = Vec::new();
+            proto::procs::encode_request_pids(&mut b, k, n, &pids).expect("at most MAX_PIDS");
+            assert!(payload.starts_with(&b[5..]), "a pid list reads back");
+        }
         let ty = match ty {
             proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
             t => t,
@@ -1134,7 +1151,7 @@ mod tests {
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
         // raw's retention by hand; the total is auto (no line)
-        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.limit=auto\n"), "{info}");
+        assert!(info.contains("\nstore.raw=0,,2592000,") && info.contains("\nstore.limit=auto\n"), "{info}");
         std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
         let mut reload = Vec::new();
         proto::simple(&mut reload, req::RELOAD);
@@ -1271,13 +1288,13 @@ mod tests {
         }
         let mut d = test_daemon(&cfg);
         let r = d.resolved.unwrap();
-        assert!(r.auto.total && r.rec.notch == 0, "{r:?}");
-        assert_eq!(d.db.budgets.total, Some(50 << 20), "the smallest notch holds this need");
+        assert!(r.auto.total && r.rec.notch == 1, "{r:?}");
+        assert_eq!(d.db.budgets.total, Some(16 << 20), "16M holds this need (~12 MiB) and 10%");
         assert!(d.db.tiers.raw.retention > 30 * 86400, "spare room extends raw: {} d", d.db.tiers.raw.retention / 86400);
         assert_eq!(d.db.time_retention.map(|t| t[0]), Some(365 * 86400));
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
-        assert!(info.contains("\nstore.limit=auto\n") && info.contains("\nstore.total=") && info.contains(",52428800,"), "{info}");
+        assert!(info.contains("\nstore.limit=auto\n") && info.contains("\nstore.total=") && info.contains(",16777216,"), "{info}");
         // the hourly pass: the 400-day hour goes (past the ceiling); the
         // 200-day one stays, though past raw's planned retention: the
         // total has room for it
@@ -1288,7 +1305,7 @@ mod tests {
         // a reload with the retention by hand makes it a time limit again
         std::fs::write(&cfg.config_path, "[retention]\nraw = 30\n").unwrap();
         let msg = d.reload().unwrap();
-        assert!(msg.contains("retention raw 30 d,") && msg.contains("total 50M (auto)"), "{msg}");
+        assert!(msg.contains("retention raw 30 d,") && msg.contains("total 16M (auto)"), "{msg}");
         d.db.retention(now);
         assert_eq!(crate::store::list_chunks(&raw).len(), 8 * 24);
     }

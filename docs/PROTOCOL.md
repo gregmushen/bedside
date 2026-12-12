@@ -17,9 +17,9 @@ version `N`:
 - ignores info keys, series, fields and lines it does not know, and treats
   an `E` name it does not know as a generic error;
 - checks the info before a request that came later (`listening=1`,
-  `job_groups=1`, `procs=`, `sensors=1`, `agents=`, `alerts=1`,
-  `storage_cfg=1`), or treats `E`
-  `UnknownRequest` as "not served here";
+  `job_groups=1`, `procs=`, `proc_pids=1`, `sensors=1`, `agents=`,
+  `alerts=1`, `storage_cfg=1`), or treats `E` `UnknownRequest` as "not
+  served here";
 - treats a series missing from the directory (or a `NONE` value) as not
   measured on that host, and a missing info key as unknown.
 
@@ -333,7 +333,7 @@ authentication) are those above.
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
 | `j`  | jobs        | i64 since (0 = live jobs only), optional u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed; daemons with `job_groups=1` in their info) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
-| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, optional u16 count and count × u32 pid (at most 256; daemons with `proc_pids=1` in their info): only those processes | `P` |
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
@@ -472,6 +472,7 @@ interval=2                     seconds between the daemon's scans now (2, or 4 a
 e12span=3600                   macOS: seconds the e12 column covers (the daemon's 12-hour
                                energy ledger has run this long, at most 43200; 0 or absent:
                                no ledger yet)
+pids=2                         the request listed pids: how many (absent otherwise)
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
@@ -533,6 +534,21 @@ authenticated unless the owner chose `"all"`. What counts is the session
 the connection set up: a plain client of an `encrypt = "on"` daemon is
 not encrypted. More columns may be appended; clients must ignore
 them.
+
+#### By pid
+
+A `p` request may end with a pid list (bedside after 0.3.0; the info says
+`proc_pids=1`): u16 count, then count × u32 pid, at most 256. The answer
+then has a row only for the listed processes the scan sees (a pid that
+has exited, or whose counters the daemon cannot read, has none), sorted by
+the key, at most n rows, and its header says `pids=` with the count asked
+for. Everything else is as above: the same 10-second window, the same
+first answer without rates, the same rule for `args`. A count over 256, or
+a list shorter than its count, is answered `E` `Corrupt`; a count of 0 is
+the plain request, and bytes after the list are ignored. A daemon before
+it ignores the list and answers its top n: a client tells by the missing
+`pids=` (or checks `proc_pids=1` first). bedside-client's
+`processes_by_pid` sends one.
 
 ### Listening sockets (`t` → `T`)
 
@@ -878,6 +894,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | key | example | meaning |
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
+| `machine_id` | `e703c74a-317b-51a1-b5b2-c32f9879a681` | a stable id of the machine (bedside after 0.3.0), the same whatever the host is called or renamed; see [Machine id](#machine-id). Absent from a machine without an id of its own, and over TCP when `auth` is `off` |
 | `version` | `0.1.0` | bedside version |
 | `build` | `dev main` | only from a development build (bedside after 0.3.0; built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
 | `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
@@ -908,6 +925,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
 | `job_groups` | `1` | the daemon takes `j`'s `groups` flag (with `jobs=1`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
+| `proc_pids` | `1` | `p` takes a pid list (bedside after 0.3.0; see [By pid](#by-pid)) |
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
 | `listening` | `1` | the daemon answers `t` (absent from older daemons) |
@@ -919,6 +937,28 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `store.limit` | `auto`, `set` or `off` | whose the total is: the daemon's recommendation (`[budget] total` "auto" or absent), a size in the config, or none. The `store.*` retention and budgets are those in use: the planner's settings planned (docs/STORAGE.md) |
 
 Unknown keys must be ignored.
+
+### Machine id
+
+`machine_id` is the host id Sheprd computes (sheprd-traces `Host::id_of`),
+so the two name a machine the same way without translation. The daemon
+reads the machine's own id once at start: the first non-empty one of
+`/etc/machine-id`, `/var/lib/dbus/machine-id`, then macOS's
+`IOPlatformUUID` (IOKit's `IOPlatformExpertDevice`, as `ioreg -rd1 -c
+IOPlatformExpertDevice` prints it) or Windows' `MachineGuid`
+(`HKLM\SOFTWARE\Microsoft\Cryptography`), with surrounding whitespace
+removed. It does not send that id as read: it sends the name-based UUID
+(RFC 4122 version 5, SHA-1) of `sheprd-traces:<id>` in the OID namespace
+(`6ba7b812-9dad-11d1-80b4-00c04fd430c8`), lowercase and hyphenated. A
+machine with none of them sends no `machine_id`. (Sheprd reads no
+`MachineGuid` on Windows yet; bedside computes the same UUID from it.)
+
+The id names the machine, not a person, so `[api] proc_args`,
+`proc_env` and `agent_details` do not govern it, and the safe view keeps
+it: the local socket or pipe and every TCP client that authenticated with
+a token get it, encrypted or not. A daemon whose TCP `auth` is `off` leaves
+it out of the info it sends over TCP, where anyone who reaches the port
+reads the info.
 
 The info describes the host as the daemon sees it at the time: it is
 rebuilt every minute, and (bedside after 0.3.0) as soon as a series is added,

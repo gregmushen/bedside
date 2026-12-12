@@ -251,6 +251,9 @@ impl<'c> State<'c> {
         let mut l = Box::new(Local { reg, col, sample: Sample::new(), procs: crate::procs::Scanner::new(), procs_w: Default::default() });
         self.interval_s = self.cfg.interval;
         let mut ib = format!("host={}\nsource=local\n", sys::hostname());
+        if let Some(id) = crate::machineid::machine_id() {
+            let _ = writeln!(ib, "machine_id={id}");
+        }
         l.sample.reset(l.reg.count(), sys::now());
         l.col.sample(&mut l.reg, &mut l.sample);
         l.col.info(&mut ib);
