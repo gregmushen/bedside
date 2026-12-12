@@ -1033,7 +1033,7 @@ mod seeds {
             br#"# bedside config
 price_per_kwh = 0.55   # USD
 baseline_watts = 25
-style = "btop"
+mouse = true
 [retention]
 raw = "14d"   # two weeks
 1m = 365

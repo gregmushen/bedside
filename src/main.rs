@@ -64,6 +64,7 @@ mod store;
 mod sys;
 mod textfmt;
 mod timeutil;
+mod toml;
 #[cfg(feature = "tui")]
 mod tui;
 #[cfg(windows)]
@@ -82,7 +83,6 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
-              [--style btop]                           TUI look (classic was removed; shows btop)
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
               [--zoom N] [--jobs | --agents]           with the zoom level (0 live .. 4 1mo), the
               [--keys STR] [--scroll ROWS]             jobs or agents view, keys pressed first and
@@ -165,7 +165,6 @@ enum Val {
     Num(&'static str, u64, u64),
     /// a sampling interval (config::parse_interval)
     Interval(&'static str),
-    Word(&'static [&'static str]),
 }
 
 const U32: u64 = u32::MAX as u64;
@@ -220,7 +219,6 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--host", Val::Text("NAME|ADDR")),
     ("--token", Val::Text("file:PATH|env:VAR")),
     ("--interval", Val::Interval("SECONDS")),
-    ("--style", Val::Word(&["btop", "classic"])),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
     ("--discover", Val::Flag),
@@ -282,10 +280,7 @@ const COMMANDS: &[Cmd] = &[
     cmd(
         "tui",
         true,
-        &[
-            "--interval", "--style", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys",
-            "--scroll",
-        ],
+        &["--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll"],
         0,
     ),
     cmd("daemon", false, &["--interval", "--log"], 0),
@@ -332,7 +327,6 @@ impl Cmd {
             out.push(match val {
                 Val::Flag => name.to_string(),
                 Val::Text(m) | Val::Num(m, ..) | Val::Interval(m) => format!("{name} {m}"),
-                Val::Word(w) => format!("{name} {}", w.join("|")),
             });
         }
         if out.is_empty() { "none".into() } else { out.join(", ") }
@@ -365,8 +359,6 @@ fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
         },
         Val::Interval(_) if config::parse_interval(v).is_some() => Ok(()),
         Val::Interval(_) => Err(format!("{name} takes {}, not '{v}'", config::INTERVAL_TAKES)),
-        Val::Word(w) if w.contains(&v) => Ok(()),
-        Val::Word(w) => Err(format!("{name} takes {}, not '{v}'", w.join(" or "))),
     }
 }
 
@@ -549,13 +541,7 @@ fn main() {
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,
             });
-            let opts = tui::Opts {
-                style: args.opt("--style").map(str::to_string),
-                fleet: args.flag("--fleet"),
-                discover: args.flag("--discover"),
-                privacy: args.privacy(),
-                no_mouse: args.flag("--no-mouse"),
-            };
+            let opts = tui::Opts { fleet: args.flag("--fleet"), discover: args.flag("--discover"), privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
@@ -692,14 +678,11 @@ mod tests {
             "",
             "--host gpu-box",
             "--host box --token file:/k --config C",
-            "--style classic --privacy 2 --fleet --no-mouse",
+            "--privacy 2 --fleet --no-mouse",
             "--privacy 0",
-            // the removed classic style still parses (it falls back to btop)
-            "--privacy 2 --style classic",
             "--config C --data D --socket S --dump 100x30",
             "--dump 120x40 --zoom 4 --jobs --keys oo --scroll 3",
             "--dump-ansi 80x24 --agents --interval 2",
-            "--dump 80x24 --style btop",
             "tui --fleet",
             "daemon",
             "daemon --config C --data D --socket S",
@@ -810,7 +793,7 @@ mod tests {
             ("--privacy 3", "not '3'"),
             ("--privacy -1", "not '-1'"),
             ("agents --live --privacy 9", "--privacy takes"),
-            ("--dump 80x24 --style bogus", "--style takes btop or classic, not 'bogus'"),
+            ("--dump 80x24 --style btop", "unknown option --style"),
             ("--dump 80x24 --zoom 10", "--zoom takes a whole number from 0 to"),
             ("--dump 80x24 --zoom x", "--zoom takes"),
             ("--dump 80x24 --scroll -1", "--scroll takes"),

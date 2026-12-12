@@ -509,10 +509,6 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    // the classic style was removed: old configs and scripts get btop
-    if opts.style.as_deref().unwrap_or(&cfg.style) == "classic" {
-        eprintln!("bedside: the classic style was removed; showing the btop style");
-    }
     st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new(), ..Default::default() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
