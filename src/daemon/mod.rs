@@ -368,7 +368,13 @@ impl<'a> Daemon<'a> {
                 budget::info_lines(&u, &mut self.store_info);
                 // whose the total is: the planner's, none, or set
                 let a = &self.storage_conf.1;
-                let limit = if a.total { "auto" } else if self.db.budgets.total.is_none() { "off" } else { "set" };
+                let limit = if a.total {
+                    "auto"
+                } else if self.db.budgets.total.is_none() {
+                    "off"
+                } else {
+                    "set"
+                };
                 self.store_info += &format!("store.limit={limit}\n");
             }
             // live only: no store.* figures, so clients hide the storage page

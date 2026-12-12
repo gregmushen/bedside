@@ -355,7 +355,9 @@ mod tests {
         let mut t = String::new();
         write(&mut t, &f);
         assert!(
-            t.contains("\nstore.raw=10,3,2592000,1048576,2\n") && t.contains("\nstore.total=15,3,,1073741824,3\n") && t.contains("\nauto=raw,15m\n")
+            t.contains("\nstore.raw=10,3,2592000,1048576,2\n")
+                && t.contains("\nstore.total=15,3,,1073741824,3\n")
+                && t.contains("\nauto=raw,15m\n")
                 && t.contains("\nauto.retention=1m,15m,jobs\nauto.total=1\n"),
             "{t}"
         );

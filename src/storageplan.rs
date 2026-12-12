@@ -886,11 +886,8 @@ mod tests {
 
     /// gpu-box-like growth: raw 3 MiB, 1m 300 KiB, 15m 20 KiB, jobs 40 KiB a day
     fn host(fs: Option<(u64, u64)>) -> Input {
-        let mut i = Input::from_usage(
-            usage([Some(3.0 * MB as f64), Some(300.0 * 1024.0), Some(20.0 * 1024.0), Some(40.0 * 1024.0)], [30, 730, 3650, 180]),
-            false,
-            NOW,
-        );
+        let mut i =
+            Input::from_usage(usage([Some(3.0 * MB as f64), Some(300.0 * 1024.0), Some(20.0 * 1024.0), Some(40.0 * 1024.0)], [30, 730, 3650, 180]), false, NOW);
         i.fs = fs.map(|(size, free)| Fs { mount: "/".into(), size, free });
         i
     }
@@ -945,7 +942,10 @@ mod tests {
         assert_eq!((notch_of(Size(GB), 3), notch_of(Off, 3), notch_of(Size(3 * GB), 3), notch_of(Auto, 3)), (Some(4), Some(10), None, Some(3)));
         assert_eq!((size_label(Some(250 * MB)), size_label(None)), ("250M".to_string(), "no limit".to_string()));
         assert_eq!((total_label(Auto, 500 * MB), total_label(Off, 0), total_label(Size(GB), 0)), ("auto 500M".into(), "no limit".into(), "1G".into()));
-        assert_eq!((fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)), ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into()));
+        assert_eq!(
+            (fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)),
+            ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
+        );
         assert_eq!((fmt_ret(30 * DAY), fmt_ret(730 * DAY), fmt_ret(5400), fmt_ret(400 * DAY)), ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into()));
     }
 
@@ -1230,7 +1230,12 @@ mod tests {
         // raw: 60 days of 1 MiB hours (1.4 GiB), now kept 365 d of auto 5G
         let raw: Vec<DataFile> = (0..1440).map(|h| file(hour - (1440 - h) * 3600, hour - (1439 - h) * 3600, MB)).collect();
         let cat = |name, span, retention, files| Cat { name, dir: PathBuf::new(), span, retention, files };
-        i.cats = Some([cat("raw", 3600, 365 * DAY, raw), cat("1m", DAY, 3650 * DAY, vec![]), cat("15m", 7 * DAY, 18250 * DAY, vec![]), cat("jobs", DAY, 1825 * DAY, vec![])]);
+        i.cats = Some([
+            cat("raw", 3600, 365 * DAY, raw),
+            cat("1m", DAY, 3650 * DAY, vec![]),
+            cat("15m", 7 * DAY, 18250 * DAY, vec![]),
+            cat("jobs", DAY, 1825 * DAY, vec![]),
+        ]);
         i.usage[0].retention = 365 * DAY;
         i.usage[0].bytes = 1440 * MB;
         i.usage[4].budget = Some(5 * GB);
