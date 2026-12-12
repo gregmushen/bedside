@@ -1036,6 +1036,13 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
     true
 }
 
+/// The `[btop]` options that are booleans (`follow_btop` also takes auto).
+pub const BOOL_OPTS: [&str; 20] = [
+    "theme_background", "rounded_corners", "cpu_single_graph", "cpu_invert_lower", "show_coretemp", "show_cpu_freq", "show_battery", "show_battery_watts",
+    "net_sync", "net_auto", "swap_disk", "zfs_arc_cached", "show_io_stat", "io_mode", "show_uptime", "force_tty", "low_color", "base_10_sizes", "vim_keys",
+    "proc_per_core",
+];
+
 /// Whether `key` is a `[btop]` option.
 pub fn is_opt_key(key: &str) -> bool {
     apply_opt_text(&mut Opts::default(), &mut TextOpts::default(), key, "")
@@ -1449,6 +1456,15 @@ pub fn write_sections(dst: &std::path::Path, block: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bool_opts_are_the_boolean_options() {
+        for k in BOOL_OPTS {
+            let (mut a, mut b) = (Opts::default(), Opts::default());
+            assert!(apply_opt(&mut a, k, "true") && apply_opt(&mut b, k, "false"), "{k}");
+            assert!(format!("{a:?}") != format!("{b:?}"), "{k} is not a boolean");
+        }
+    }
 
     #[test]
     fn theme_colours_hex_grey_decimal() {

@@ -1,7 +1,7 @@
 //! The TOML subset bedside's files are written in (`config.toml`, the
 //! `[btop]` and `[theme]` sections the TUI saves into it): `[section]`
 //! headers, one `key = value` a line, `#` comments, basic ("...", with
-//! `\\`, `\"`, `\t` and `\n` escapes) and literal ('...') strings, bare
+//! the `\\` and `\"` escapes) and literal ('...') strings, bare
 //! values, `[a, b]` arrays and `{ k = v }` inline tables. The one reader
 //! for them: the config parser, the code that rewrites single keys
 //! (`config::set_keys`) and the TUI's theme saving all split lines here.
@@ -101,10 +101,9 @@ pub fn string(v: &str) -> Cow<'_, str> {
                     continue;
                 }
                 match it.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
                     Some(e @ ('\\' | '"')) => out.push(e),
-                    // not an escape TOML has (a Windows path): kept as written
+                    // anything else is kept as written: "C:\Users\me\tokens"
+                    // is a Windows path, not a tab
                     Some(e) => {
                         out.push('\\');
                         out.push(e);
@@ -120,7 +119,7 @@ pub fn string(v: &str) -> Cow<'_, str> {
 
 /// `s` as a basic string's contents (what [`string`] reads back).
 pub fn escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\t', "\\t")
+    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Split `a = "x", b = 'y, z'` at the commas outside strings.
@@ -178,9 +177,10 @@ mod tests {
         assert_eq!(string("\"a\\\"b\\\\c\""), "a\"b\\c");
         assert_eq!(string("'C:\\x'"), "C:\\x");
         assert_eq!(string("\"C:\\x\""), "C:\\x", "an unknown escape stays");
+        assert_eq!(string(r#""C:\Temp\tokens\new""#), r"C:\Temp\tokens\new", "no tab, no newline");
         assert_eq!(string("42"), "42");
         assert_eq!(string("\""), "\"");
-        for s in ["plain", "a \"quoted\" \\ path", "tab\there", ""] {
+        for s in ["plain", "a \"quoted\" \\ path", "C:\\tmp\\new", ""] {
             assert_eq!(string(&format!("\"{}\"", escape(s))), s);
         }
         assert_eq!(strip_comment("a = \"x # y\" # z"), "a = \"x # y\" ");

@@ -679,10 +679,12 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                     return Ok(Known::Yes);
                 }
             }
+            if cfg.budgets.slot(key).is_none() {
+                return Ok(Known::No(key.into()));
+            }
             let b = crate::budget::parse_size(val)?;
-            match cfg.budgets.slot(key) {
-                Some(slot) => *slot = b,
-                None => return Err(format!("[budget] {key}: want raw, 1m, 15m, jobs or total")),
+            if let Some(slot) = cfg.budgets.slot(key) {
+                *slot = b;
             }
         }
         "cache" => match key {
@@ -752,17 +754,19 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
         }
         // every entry is kept: the TUI applies them in order
         "btop" => {
-            cfg.btop_entries.push((key.to_string(), val.to_string()));
+            crate::features::btop_check(key, val).map_err(|e| format!("[btop] {e}"))?;
             if !crate::features::btop_key(key) {
                 return Ok(Known::No(key.into()));
             }
+            cfg.btop_entries.push((key.to_string(), val.to_string()));
         }
         "theme" => {
-            cfg.theme_entries.retain(|(k, _)| k != key);
-            cfg.theme_entries.push((key.to_string(), val.to_string()));
+            // an unknown key is left out: it would make the palette custom
             if !crate::features::theme_key(key) {
                 return Ok(Known::No(key.into()));
             }
+            cfg.theme_entries.retain(|(k, _)| k != key);
+            cfg.theme_entries.push((key.to_string(), val.to_string()));
         }
         "hosts" => {
             let (h, unknown) = parse_host(key, val_raw)?;
@@ -1328,6 +1332,12 @@ url = "http://192.0.2.10"
         let want: &[&str] =
             if cfg!(feature = "tui") { &["line 4: unknown key fancy in [btop], ignored", "line 9: unknown key sparkle in [theme], ignored"] } else { &[] };
         assert_eq!(cfg.warnings, want);
+        if cfg!(feature = "tui") {
+            for line in ["rounded_corners = yes", "vim_keys = True", "follow_btop = maybe"] {
+                assert!(err(&format!("[btop]\n{line}")).starts_with("line 2: [btop] "), "{line}");
+            }
+            apply(&mut Config::default(), "[btop]\nfollow_btop = \"auto\"\nvim_keys = true\n").unwrap();
+        }
         // a basic string's escapes are read
         let mut cfg = Config::default();
         apply(&mut cfg, "currency = \"\\\"€\\\"\"   # quoted\ndata_dir = 'C:\\b'\n").unwrap();
@@ -1347,7 +1357,11 @@ url = "http://192.0.2.10"
         assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
         assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
         assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
-        assert!(apply(&mut cfg, "[budget]\nagents = 1G").unwrap_err().contains("want raw, 1m, 15m, jobs or total"));
+        apply(&mut cfg, "[budget]\nagents = 1G\nraww = nonsense").unwrap();
+        assert_eq!(
+            cfg.warnings[cfg.warnings.len() - 2..],
+            ["line 2: unknown key agents in [budget], ignored", "line 3: unknown key raww in [budget], ignored"]
+        );
         apply(&mut cfg, "[retention]\njobs = 20").unwrap();
         assert_eq!(cfg.jobs_retention, 20 * 86400);
     }

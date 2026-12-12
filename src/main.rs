@@ -574,8 +574,6 @@ fn main() {
         "bench-sample" => status::bench_sample(&args),
         #[cfg(feature = "jobs")]
         "bench-jobs" => jobs::bench(&cfg, &args),
-        #[cfg(feature = "storage")]
-        #[cfg(feature = "storage")]
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
         #[cfg(feature = "storage")]

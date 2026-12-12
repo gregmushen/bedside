@@ -7,8 +7,9 @@ missing default file means the defaults; a missing `--config` file is an
 error.
 
 Every key is optional. The file is a small TOML subset: `[section]`,
-`key = value` with numbers, `"strings"` (with `\\`, `\"`, `\t` and `\n`
-escapes) or `'strings'` (as written), `true`/`false`, `["string", ...]`
+`key = value` with numbers, `"strings"` (where `\\` and `\"` are escapes
+and any other backslash stays, so a Windows path can be written as it is)
+or `'strings'` (as written), `true`/`false`, `["string", ...]`
 arrays, inline tables in `[hosts]`, and `#` comments. A number that is not
 finite or is outside the key's range (such as `scan_seconds = nan` or
 `psu_efficiency = 90`) is an error naming the line, and so is a boolean

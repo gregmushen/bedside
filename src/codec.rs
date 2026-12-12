@@ -541,10 +541,10 @@ fn decode_values(r: &mut Reader, mode: u8, vals: &mut [u64]) -> Result<(), Corru
 
 // ---------------------------------------------------------------- tests
 
-/// Small deterministic PRNG for tests (xorshift64*).
-#[cfg(test)]
+/// Small deterministic PRNG for tests and the fuzz targets (xorshift64*).
+#[cfg(any(test, fuzzing))]
 pub struct Rng(pub u64);
-#[cfg(test)]
+#[cfg(any(test, fuzzing))]
 impl Rng {
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;
