@@ -238,6 +238,9 @@ impl<'c> State<'c> {
     fn apply_pend_live(&mut self) {
         if !self.pend_live.is_empty() {
             let p = std::mem::take(&mut self.pend_live);
+            // `peek_live` showed this sample (and its time) already: its
+            // graph point is still to come, also from a sub-second daemon
+            self.last_t = 0;
             self.on_live(&p);
         }
     }
@@ -413,7 +416,9 @@ impl<'c> State<'c> {
     /// point in the graphs waits in `pend_live` until the history is in,
     /// so the graphs stay in time order.
     fn peek_live(&mut self, p: &[u8]) {
-        if self.dir.on_live(p).is_ok() {
+        if let Ok(t) = self.dir.on_live(p) {
+            // the clock and uptime go with the numbers
+            self.last_t = t;
             self.have_data = true;
             self.cached_at = 0;
             if self.await_live {
