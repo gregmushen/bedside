@@ -812,6 +812,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | key | example | meaning |
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
+| `machine_id` | `e703c74a-317b-51a1-b5b2-c32f9879a681` | a stable id of the machine (bedside after 0.3.0), the same whatever the host is called or renamed; see [Machine id](#machine-id). Absent from a machine without an id of its own, and over TCP when `auth` is `off` |
 | `version` | `0.1.0` | bedside version |
 | `build` | `dev main` | only from a development build (bedside after 0.3.0; built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
 | `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
@@ -851,6 +852,27 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
 
 Unknown keys must be ignored.
+
+### Machine id
+
+`machine_id` is the host id Sheprd computes (sheprd-traces `Host::id_of`),
+so the two name a machine the same way without translation. The daemon
+reads the machine's own id once at start: the first non-empty one of
+`/etc/machine-id`, `/var/lib/dbus/machine-id`, then macOS's
+`IOPlatformUUID` (IOKit's `IOPlatformExpertDevice`, as `ioreg -rd1 -c
+IOPlatformExpertDevice` prints it) or Windows' `MachineGuid`
+(`HKLM\SOFTWARE\Microsoft\Cryptography`), with surrounding whitespace
+removed. It does not send that id as read: it sends the name-based UUID
+(RFC 4122 version 5, SHA-1) of `sheprd-traces:<id>` in the OID namespace
+(`6ba7b812-9dad-11d1-80b4-00c04fd430c8`), lowercase and hyphenated. A
+machine with none of them sends no `machine_id`. (Sheprd reads no
+`MachineGuid` on Windows yet; bedside computes the same UUID from it.)
+
+The id names the machine, not a person, so `[api] proc_args` and
+`agent_details` do not govern it: the local socket or pipe and every
+authenticated TCP client get it. A daemon whose TCP `auth` is `off` leaves
+it out of the info it sends over TCP, where anyone who reaches the port
+reads the info.
 
 The info describes the host as the daemon sees it at the time: it is
 rebuilt every minute, and (bedside after 0.3.0) as soon as a series is added,

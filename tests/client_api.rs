@@ -83,6 +83,13 @@ fn exercise(mut c: Client) {
     let info = c.info().unwrap();
     assert!(info.host().is_some(), "{info:?}");
     assert_eq!(info.proto(), Some(proto::VERSION));
+    // the machine's id, as Sheprd names it, on the local socket; every Mac
+    // and Windows machine has one (Linux containers may lack machine-id)
+    if let Some(id) = info.machine_id() {
+        assert!(id.len() == 36 && id.as_bytes()[14] == b'5', "{id}");
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    assert!(info.machine_id().is_some(), "{info:?}");
 
     // the daemon's errors, typed
     let mut b = Vec::new();

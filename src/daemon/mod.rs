@@ -161,6 +161,9 @@ pub struct Daemon<'a> {
     /// directory goes out, so a client that sees the directory grow and
     /// asks for the info again finds the newcomers there
     info_gen: u32,
+    /// `machine_id=` (src/machineid.rs), read once at start; added to
+    /// the info per client (`api::info_machine_id`)
+    machine_id: Option<String>,
     pub ticks: u64,
     pub sample_ns_total: u64,
     /// TCP listen addresses that failed to bind (e.g. at boot before the
@@ -242,6 +245,7 @@ impl<'a> Daemon<'a> {
             _lock: lock,
             last_info_ns: 0,
             info_gen: 0,
+            machine_id: crate::machineid::machine_id(),
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),

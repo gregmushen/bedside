@@ -45,6 +45,7 @@ mod jobs;
 mod json;
 mod links;
 mod listening;
+mod machineid;
 #[cfg(not(feature = "storage"))]
 mod live;
 mod macos_helper;
