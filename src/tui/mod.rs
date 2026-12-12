@@ -85,9 +85,6 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 /// TUI options from the command line.
 #[derive(Clone, Debug, Default)]
 pub struct Opts {
-    /// --style btop|classic (over the config's `style`); "classic" was
-    /// removed and falls back to btop with a warning.
-    pub style: Option<String>,
     /// --fleet: start in the fleet view.
     pub fleet: bool,
     /// --discover: the fleet view looks for daemons on the local network

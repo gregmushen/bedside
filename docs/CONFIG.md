@@ -7,11 +7,14 @@ missing default file means the defaults; a missing `--config` file is an
 error.
 
 Every key is optional. The file is a small TOML subset: `[section]`,
-`key = value` with numbers, `"strings"` or `'strings'`, `true`/`false`,
-`["string", ...]` arrays, inline tables in `[hosts]`, and `#` comments. A
-number that is not finite or is outside the key's range (such as
-`scan_seconds = nan` or `psu_efficiency = 90`) is an error naming the line,
-and so is a bad duration, size or rule. Unknown keys are ignored. `~/` at
+`key = value` with numbers, `"strings"` (where `\\` and `\"` are escapes
+and any other backslash stays, so a Windows path can be written as it is)
+or `'strings'` (as written), `true`/`false`, `["string", ...]`
+arrays, inline tables in `[hosts]`, and `#` comments. A number that is not
+finite or is outside the key's range (such as `scan_seconds = nan` or
+`psu_efficiency = 90`) is an error naming the line, and so is a boolean
+other than `true` or `false`, or a bad duration, size or rule. An unknown
+key or section is a warning naming the line, and is ignored. `~/` at
 the start of a path is your home directory (on Windows your profile
 folder). Durations are written `30s`, `15m`, `12h`, `7d`; retentions also
 take `2y` or a bare number of days; sizes take `500M`, `2G`, `800k`
@@ -37,7 +40,6 @@ agents = true                 # coding-agent tracking (false: off)
 jobs = true                   # agent-coord job tracking (false: off)
 agent_coord_dir = "~/.local/state/agent-coord"
 cgroup_root = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"
-style = "btop"                # TUI look; "classic" was removed and shows btop with a warning
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph per kind)
 ```
@@ -50,16 +52,13 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph 
 | `psu_efficiency` | 0.9 | The power supply's efficiency; the wall estimate divides by it |
 | `interval` | 1 (2 on macOS) | Seconds between samples of the daemon, and of the TUI when it samples by itself; `--interval` overrides it. The daemon also takes a fraction of a second that divides it (0.1, 0.125, 0.2, 0.25 or 0.5): live clients then get that many samples a second, to the millisecond when they ask (docs/PROTOCOL.md, "Live sample times"), while the store keeps one a second (docs/FORMAT.md). Everything else (the TUI sampling by itself, `show`, `tail`) takes such a value as 1 |
 | `fsync_seconds` | 5 | How often the daemon syncs the write-ahead log (the open hour) to disk |
-| `data_dir` | `$XDG_STATE_HOME/bedside`, else `~/.local/state/bedside` (`%LOCALAPPDATA%\bedside` on Windows) | Where the store lives; `--data` overrides it. `dir` is an older spelling |
-| `agents` | `true` | Coding-agent tracking (docs/CODING-AGENTS.md); `[agents] enabled` is the same switch |
+| `data_dir` | `$XDG_STATE_HOME/bedside`, else `~/.local/state/bedside` (`%LOCALAPPDATA%\bedside` on Windows) | Where the store lives; `--data` overrides it |
+| `agents` | `true` | Coding-agent tracking (docs/CODING-AGENTS.md); `[agents]` tunes it |
 | `jobs` | `true` | agent-coord job tracking (docs/JOBS.md) |
 | `agent_coord_dir` | `~/.local/state/agent-coord` (`%LOCALAPPDATA%\agent-coord` on Windows) | Where agent-coord keeps its `state.json` |
 | `cgroup_root` | `/sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service` | Linux: the cgroup tree jobs' scopes are looked for in |
-| `style` | `"btop"` | The TUI's look; `--style` overrides it |
 | `mouse` | `true` | Mouse and touch reporting in the TUI; `--no-mouse` turns it off |
 | `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind |
-
-A `[power]` section is read like the top level (an older layout).
 
 ## `[retention]`
 
@@ -241,7 +240,6 @@ Coding-agent tracking (docs/CODING-AGENTS.md).
 
 ```toml
 [agents]
-enabled = true                # the same as agents at the top level
 scan_seconds = 5              # how often appended log bytes are read (1 to 3600)
 read_kib = 4096               # at most this much log per pass (64 to 1048576; a backlog is read over several)
 watch = true                  # learn of log changes from inotify / FSEvents (false: poll)
@@ -298,7 +296,7 @@ cpu_busy = "cpu > 90 for 5m clear 80"
 ## `[plug]`
 
 A smart plug measuring the machine at the wall (`p.wall`), polled over its
-local HTTP API by the daemon. `[power.plug]` is an older name for it.
+local HTTP API by the daemon.
 
 ```toml
 [plug]

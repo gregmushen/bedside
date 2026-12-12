@@ -143,20 +143,10 @@ pub fn fmt_num(v: f64) -> String {
     if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
 }
 
-/// "5m", "90s", "2h", "1h30m".
-pub fn fmt_dur(s: i64) -> String {
-    match s {
-        s if s < 60 || (s < 600 && s % 60 != 0) => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s % 3600 == 0 || s >= 86400 => format!("{}h", s / 3600),
-        s => format!("{}h{}m", s / 3600, s % 3600 / 60),
-    }
-}
-
 fn fire_msg(r: &Rule, subject: &str, v: f64, about: Option<&str>) -> String {
-    let dur = if r.for_s > 0 { format!(" for {}", fmt_dur(r.for_s)) } else { String::new() };
+    let dur = if r.for_s > 0 { format!(" for {}", crate::textfmt::span(r.for_s)) } else { String::new() };
     match &r.source {
-        Source::AgentWaiting(_) => format!("{}{WAITING_FOR}{}", about.unwrap_or(subject), fmt_dur(v.max(0.0) as i64)),
+        Source::AgentWaiting(_) => format!("{}{WAITING_FOR}{}", about.unwrap_or(subject), crate::textfmt::span(v.max(0.0) as i64)),
         Source::Host(_) => format!("{} is not answering{dur}", subject.trim_start_matches("host.").trim_end_matches(".up")),
         Source::AgentCost(_) => format!("{subject} ${} {} ${}", fmt_num(v), r.op.name(), fmt_num(r.limit)),
         _ => format!("{subject} {} {} {}{dur}", fmt_num(v), r.op.name(), fmt_num(r.limit)),
@@ -164,7 +154,7 @@ fn fire_msg(r: &Rule, subject: &str, v: f64, about: Option<&str>) -> String {
 }
 
 fn clear_msg(r: &Rule, subject: &str, v: f64, a: &Active, t: i64) -> String {
-    let after = fmt_dur((t - a.since).max(0));
+    let after = crate::textfmt::span((t - a.since).max(0));
     match &r.source {
         Source::Host(_) => format!("{} is answering again after {after}", subject.trim_start_matches("host.").trim_end_matches(".up")),
         Source::AgentWaiting(_) => format!("{subject} no longer waiting after {after}"),
@@ -607,7 +597,7 @@ impl Engine {
         let name = self.rules[ri].rule.name.clone();
         let ran = (e.end - e.start).max(0);
         let label = if e.label.is_empty() { e.lease.as_str() } else { e.label.as_str() };
-        let mut msg = format!("job {label} finished after {}", fmt_dur(ran));
+        let mut msg = format!("job {label} finished after {}", crate::textfmt::span(ran));
         let by = [(!e.label.is_empty()).then_some(e.lease.as_str()), (!e.agent.is_empty()).then_some(e.agent.as_str())];
         let by: Vec<&str> = by.into_iter().flatten().collect();
         if !by.is_empty() {
@@ -1068,7 +1058,7 @@ pub fn to_text(list: &[Alert], label: &str, now: i64) -> String {
     for a in list {
         let when = match a.until {
             Some(u) => format!("{} – {}", sys::fmt_local(a.since), sys::fmt_local(u).get(11..).unwrap_or("")),
-            None => format!("{} ({} ago)", sys::fmt_local(a.since), fmt_dur((now - a.since).max(0))),
+            None => format!("{} ({} ago)", sys::fmt_local(a.since), crate::textfmt::span((now - a.since).max(0))),
         };
         let _ = writeln!(s, "{:<7}  {:<w$}  {when}  {}", if a.state == State::Active { "ACTIVE" } else { "cleared" }, a.rule, a.msg);
     }

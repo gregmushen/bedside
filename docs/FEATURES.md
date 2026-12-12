@@ -186,8 +186,7 @@ disk (`src/live.rs`):
 - A client built without `storage` cannot read the files: without a daemon
   `summary`, `export` and `show` fail (the agents and jobs reports, which
   read their own state files, still work), `status` says it cannot show disk
-  use, and `fsck`, `chunk-stats`, `recode` and
-  `fuzz-chunks` are left out.
+  use, and `fsck` and `chunk-stats` are left out.
 
 ## Crates
 

@@ -292,7 +292,7 @@ fn rows(v: Option<&Value>, max: usize) -> Vec<Row> {
 }
 
 fn dur(s: f64) -> SBuf<24> {
-    sf!(24, "{}", sys::Dur { s: s.max(0.0) as u64, secs: true, days_from: 86400 })
+    sf!(24, "{}", crate::textfmt::Dur { s: s.max(0.0) as u64, secs: true, days_from: 86400 })
 }
 
 /// The request for the totals by label of the last `days` days.

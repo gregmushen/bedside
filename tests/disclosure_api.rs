@@ -137,7 +137,9 @@ impl Setup {
     fn sees(&self, via: Via) -> (bool, bool, Option<bool>) {
         let mut c = self.client(via);
         assert_eq!(c.conn().is_encrypted(), matches!(via, Via::Token), "{via:?}: encrypted");
-        let l = c.listening_with(&ListeningRequest::new().env([VAR])).unwrap();
+        // a failed request shows the daemon's log too
+        let log = || std::fs::read_to_string(self.dir.join("daemon.log")).unwrap_or_default();
+        let l = c.listening_with(&ListeningRequest::new().env([VAR])).unwrap_or_else(|e| panic!("{via:?}: listening: {e:?}\n{}", log()));
         let me = l.listeners.iter().find(|r| r.pid == Some(self.pid)).unwrap_or_else(|| panic!("{via:?}: the daemon's listener in {l:?}"));
         let args = me.args.as_ref().is_some_and(|a| a.contains("daemon"));
         let env = match l.env {
@@ -153,12 +155,12 @@ impl Setup {
         };
         // the process list: command lines in it or not (this test's own
         // processes have some, so a list with details has one)
-        let ps = c.processes(SortKey::Mem, proto::procs::MAX_ROWS).unwrap();
+        let ps = c.processes(SortKey::Mem, proto::procs::MAX_ROWS).unwrap_or_else(|e| panic!("{via:?}: processes: {e:?}\n{}", log()));
         let p_args = ps.iter().any(|p| p.args.as_ref().is_some_and(|a| !a.is_empty()));
         assert_eq!(p_args, args, "{via:?}: `p` and `t` agree");
         // `"details":true` in the answer to `g` (no sessions in this home)
         let agents = cfg!(feature = "agents").then(|| {
-            let g = c.agents(&AgentsRequest::new()).unwrap();
+            let g = c.agents(&AgentsRequest::new()).unwrap_or_else(|e| panic!("{via:?}: agents: {e:?}\n{}", log()));
             assert!(g.contains("\"details\":"), "{g}");
             g.contains("\"details\":true")
         });

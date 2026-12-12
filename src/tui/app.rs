@@ -349,7 +349,7 @@ impl App<'_> {
             // take the whole time (their answers and totals come later)
             let until = sys::mono_ns() + 2_500_000_000;
             let lists = st.show_jobs || st.show_agents;
-            while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
+            while sys::mono_ns() < until && (lists || st.live_n - n0 < 2) {
                 if st.local.is_some() {
                     st.local_sample(true);
                     if st.live_n - n0 < 2 || lists {
@@ -532,10 +532,6 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    // the classic style was removed: old configs and scripts get btop
-    if opts.style.as_deref().unwrap_or(&cfg.style) == "classic" {
-        eprintln!("bedside: the classic style was removed; showing the btop style");
-    }
     st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it

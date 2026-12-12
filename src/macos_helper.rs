@@ -21,7 +21,9 @@
 //!
 //! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
-#![allow(dead_code)]
+// the protocol's parsers and constants are built everywhere (and tested
+// everywhere), but only macOS uses them
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
