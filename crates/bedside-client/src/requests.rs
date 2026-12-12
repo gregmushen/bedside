@@ -77,7 +77,11 @@ impl AgentsRequest {
     pub fn ranges(mut self, spans: impl IntoIterator<Item = Range<SystemTime>>, by_key: bool) -> AgentsRequest {
         self.flags |= proto::usage::RANGES;
         self.by = if by_key { proto::usage::BY_KEY } else { proto::usage::BY_KIND };
-        self.ranges = spans.into_iter().map(|r| (proto::unix_secs(r.start), proto::unix_secs(r.end).max(proto::unix_secs(r.start)))).take(proto::usage::MAX_RANGES).collect();
+        self.ranges = spans
+            .into_iter()
+            .map(|r| (proto::unix_secs(r.start), proto::unix_secs(r.end).max(proto::unix_secs(r.start))))
+            .take(proto::usage::MAX_RANGES)
+            .collect();
         self
     }
 
@@ -404,7 +408,10 @@ mod tests {
         let r = AgentsRequest::new().periods(None).ranges([t..t + Duration::from_secs(900), t..t], true);
         let f = r.frame();
         let got = proto::usage::decode(&f[5..]).unwrap();
-        assert_eq!((got.flags, got.by, got.ranges), (proto::AGENTS_PERIODS | proto::usage::RANGES, proto::usage::BY_KEY, vec![(1_800_000_000, 1_800_000_900), (1_800_000_000, 1_800_000_000)]));
+        assert_eq!(
+            (got.flags, got.by, got.ranges),
+            (proto::AGENTS_PERIODS | proto::usage::RANGES, proto::usage::BY_KEY, vec![(1_800_000_000, 1_800_000_900), (1_800_000_000, 1_800_000_000)])
+        );
     }
 
     /// The typed process and listening requests: the frames they send and
