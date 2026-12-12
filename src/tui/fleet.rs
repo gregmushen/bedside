@@ -1657,7 +1657,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
 fn copy_body(s: &mut Screen, in_: Reg, h: &FHost, c: &CopyView) {
     let cx = in_.cx;
     let now = sys::now();
-    let ago = |t: i64| if t > 0 { sys::ago(now - t) } else { "-".into() };
+    let ago = |t: i64| if t > 0 { crate::textfmt::span(now - t) } else { "-".into() };
     let line = sf!(96, "collector copy · pulled {} ago · data to {} ago", ago(c.pulled), ago(c.until));
     in_.text(s, 0, 0, &line, cx.gtext());
     let gh = in_.r.h.saturating_sub(1);

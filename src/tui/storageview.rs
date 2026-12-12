@@ -21,7 +21,6 @@ use super::term::{Screen, Style};
 use super::ulen;
 use crate::budget::{self, NAMES, Usage};
 use crate::storageplan::{self as sp, Choice, Input, NO_LIMIT, NOTCHES, Plan, Total};
-use crate::sys;
 use std::path::PathBuf;
 
 /// Selectable cells: the total, then budget and retention of raw, 1m,
@@ -184,15 +183,6 @@ fn auto_stop(input: &Input, ch: &Choice) -> usize {
     p.total.and_then(|t| NOTCHES.iter().rposition(|&n| n <= t)).unwrap_or_else(|| sp::auto_notch(input))
 }
 
-/// "9.6M", "1.0G", "800k" for narrow columns.
-fn short(b: f64) -> String {
-    let s = sys::human_bytes(b);
-    match s.split_once(' ') {
-        Some((n, u)) => format!("{n}{}", &u[..1]).replace('B', ""),
-        None => s,
-    }
-}
-
 /// A row's budget as shown: "120M" (by hand), "off", "auto 120M", "auto".
 fn budget_text(p: &Plan, c: usize) -> String {
     let r = &p.rows[c];
@@ -229,7 +219,7 @@ fn wrap(l: &str, w: usize) -> Vec<String> {
 
 /// A row's retention as shown: "auto 1.1 y" (the planner's), "30 d".
 fn keep_text(r: &sp::Row) -> String {
-    if r.ret_auto { format!("auto {}", sp::fmt_ret(r.retention)) } else { sp::fmt_ret(r.retention) }
+    if r.ret_auto { format!("auto {}", crate::textfmt::fmt_ret(r.retention)) } else { crate::textfmt::fmt_ret(r.retention) }
 }
 
 /// The lines Enter shows: each change, and what goes at once.
@@ -244,7 +234,11 @@ pub fn summary(input: &Input, ch: &Choice) -> Vec<String> {
     // against the total in effect now, not replanned for today's growth
     let (was, now) = (sp::current_total_text(input), new_p.total_text(ch));
     if sp::total_changes(input, &new_p, ch) {
-        out.push(format!("total: {was} → {now}; projected ~{} → ~{} (a limit, not reserved)", sys::human_bytes(old_p.steady), sys::human_bytes(new_p.steady)));
+        out.push(format!(
+            "total: {was} → {now}; projected ~{} → ~{} (a limit, not reserved)",
+            crate::textfmt::human_bytes(old_p.steady),
+            crate::textfmt::human_bytes(new_p.steady)
+        ));
     }
     for (c, name) in NAMES.iter().enumerate() {
         let mut parts = Vec::new();
@@ -263,11 +257,11 @@ pub fn summary(input: &Input, ch: &Choice) -> Vec<String> {
             // the whole retention both before and after: "keeps" said it
             && [&old_p, &new_p].iter().any(|p| p.rows[c].days + 0.5 < p.rows[c].retention as f64 / sp::DAY as f64)
         {
-            parts.push(format!("history {} → {}", sp::fmt_days(old_p.rows[c].days), sp::fmt_days(new_p.rows[c].days)));
+            parts.push(format!("history {} → {}", crate::textfmt::fmt_days(old_p.rows[c].days), crate::textfmt::fmt_days(new_p.rows[c].days)));
         }
         let (os, ns) = (old_p.rows[c].proj, new_p.rows[c].proj);
         if !parts.is_empty() && (os - ns).abs() >= MIB.max(0.05 * os.max(ns)) {
-            parts.push(format!("size ~{} → ~{}", sys::human_bytes(os), sys::human_bytes(ns)));
+            parts.push(format!("size ~{} → ~{}", crate::textfmt::human_bytes(os), crate::textfmt::human_bytes(ns)));
         }
         if !parts.is_empty() {
             out.push(format!("{name}: {}", parts.join("; ")));
@@ -400,9 +394,9 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     x += cell(s, hits, x, y, 0, &p.total_text(&ch), ch.total != base.total);
     let used = input.usage[4].bytes as f64;
     let sum = if wide {
-        format!("  in use {} · projected ~{} · ★ {}", sys::human_bytes(used), sys::human_bytes(p.steady), budget::fmt_size(rec.bytes()))
+        format!("  in use {} · projected ~{} · ★ {}", crate::textfmt::human_bytes(used), crate::textfmt::human_bytes(p.steady), budget::fmt_size(rec.bytes()))
     } else {
-        format!(" {} → ~{} ★{}", short(used), short(p.steady), budget::fmt_size(rec.bytes()))
+        format!(" {} → ~{} ★{}", crate::textfmt::human(used, ""), crate::textfmt::human(p.steady, ""), budget::fmt_size(rec.bytes()))
     };
     if x + 2 < w {
         in_.text(s, x, y, super::cut(&sum, w - x), cx.gtext());
@@ -550,26 +544,26 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         let sel_row = edit && v.row == c + 1;
         in_.text(s, 0, y, name, if sel_row { cx.title_st() } else { fill });
         if wide {
-            in_.text_r(s, 15, y, &sys::human_bytes(input.usage[c].bytes as f64), fill);
-            let pd = format!("{}{}", if row.estimated { "~" } else { "" }, sys::human_bytes(row.rate));
+            in_.text_r(s, 15, y, &crate::textfmt::human_bytes(input.usage[c].bytes as f64), fill);
+            let pd = format!("{}{}", if row.estimated { "~" } else { "" }, crate::textfmt::human_bytes(row.rate));
             in_.text_r(s, 25, y, &pd, if row.estimated { dim } else { fill });
         }
         let pinned_changed = ch.pinned[c] != base.pinned[c];
         cell(s, hits, xb, y, 1 + 2 * c, &budget_text(&p, c), pinned_changed);
-        let keep = if wide { keep_text(row) } else { sp::fmt_ret(row.retention) };
+        let keep = if wide { keep_text(row) } else { crate::textfmt::fmt_ret(row.retention) };
         cell(s, hits, xk, y, 2 + 2 * c, &keep, ch.retention[c] != base.retention[c]);
         let ret_days = row.retention as f64 / sp::DAY as f64;
         let cut_short = row.days + 0.5 < ret_days;
-        let mut hist = if cut_short { format!("≈ {}", sp::fmt_days(row.days)) } else { sp::fmt_days(row.days) };
+        let mut hist = if cut_short { format!("≈ {}", crate::textfmt::fmt_days(row.days)) } else { crate::textfmt::fmt_days(row.days) };
         if wide && cut_short {
-            hist.push_str(&format!(" of {}", sp::fmt_ret(row.retention)));
+            hist.push_str(&format!(" of {}", crate::textfmt::fmt_ret(row.retention)));
         }
         let hw = if sized { xz - 1 - xh } else { w.saturating_sub(xh) };
         if xh + 2 < w {
             in_.text(s, xh, y, super::cut(&hist, hw), if cut_short { cx.warn_st() } else { cx.gtext() });
         }
         if sized {
-            let z = if wide { format!("~{}", sys::human_bytes(row.proj)) } else { short(row.proj) };
+            let z = if wide { format!("~{}", crate::textfmt::human_bytes(row.proj)) } else { crate::textfmt::human(row.proj, "").to_string() };
             in_.text(s, xz, y, super::cut(&z, w - xz), if row.pinned { fill } else { cx.gtext() });
         }
         y += 1;

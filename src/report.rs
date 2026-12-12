@@ -1231,7 +1231,7 @@ struct JobRow {
 
 /// Hours up to two days ("47h59m"), then days.
 fn dur(s: f64) -> String {
-    sys::Dur { s: s.max(0.0) as u64, secs: true, days_from: 2 * 86400 }.to_string()
+    crate::textfmt::Dur { s: s.max(0.0) as u64, secs: true, days_from: 2 * 86400 }.to_string()
 }
 
 pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, as_json: bool) -> io::Result<()> {
@@ -1347,7 +1347,8 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
 /// One line of the `jobs` table.
 fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
     let key = if r.key.is_empty() { "(none)" } else { sys::str_prefix(&r.key, 30) };
-    let mem = format!("{}/{}", sys::human_bytes(r.mem_peak.max(0.0)), if r.res_mem > 0.0 { sys::human_bytes(r.res_mem) } else { "-".into() });
+    let mem =
+        format!("{}/{}", crate::textfmt::human_bytes(r.mem_peak.max(0.0)), if r.res_mem > 0.0 { crate::textfmt::human_bytes(r.res_mem) } else { "-".into() });
     let _ = writeln!(
         o,
         "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
@@ -1355,7 +1356,7 @@ fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
         dur(r.wall),
         format!("{:.1}/{:.1}", r.used_core_s / 3600.0, r.res_core_s / 3600.0),
         r.p95_max,
-        if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
+        if r.vram_peak > 0.0 { crate::textfmt::human_bytes(r.vram_peak) } else { "-".into() },
         r.gpu_s / 3600.0,
         format!("{:.1}Wh", r.wh),
         price.map_or("-".into(), |p| format!("{cur}{:.4}", r.wh / 1000.0 * p)),

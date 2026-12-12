@@ -163,7 +163,7 @@ pub fn start(cfg: &Config) {
         elog!("collector: no hosts to pull (every [hosts] entry is this machine, or none is configured)");
         return;
     }
-    elog!("collector: {} host(s) every {}, {} at once, into {}", opts.targets.len(), sys::ago(opts.every), opts.concurrency, opts.dir.display());
+    elog!("collector: {} host(s) every {}, {} at once, into {}", opts.targets.len(), crate::textfmt::span(opts.every), opts.concurrency, opts.dir.display());
     let r = std::thread::Builder::new().name("collector".into()).spawn(move || run(&opts, crate::daemon::stopping));
     if let Err(e) = r {
         elog!("collector: cannot start its thread: {e}");
@@ -187,7 +187,7 @@ pub fn run(opts: &Opts, stop: fn() -> bool) {
                 res.len(),
                 ok.iter().map(|p| p.series).sum::<usize>(),
                 ok.iter().map(|p| p.requests).sum::<u64>(),
-                sys::human_bytes(ok.iter().map(|p| p.bytes).sum::<u64>() as f64),
+                crate::textfmt::human_bytes(ok.iter().map(|p| p.bytes).sum::<u64>() as f64),
                 if behind > 0 { format!("; {behind} still catching up") } else { String::new() }
             );
         }
@@ -195,7 +195,7 @@ pub fn run(opts: &Opts, stop: fn() -> bool) {
         let now = sys::now();
         let (n, b) = enforce(opts, now);
         if n > 0 {
-            elog!("collector: removed {n} file(s) ({}) past retention or the budget", sys::human_bytes(b as f64));
+            elog!("collector: removed {n} file(s) ({}) past retention or the budget", crate::textfmt::human_bytes(b as f64));
         }
         while !stop() && sys::mono_ns().saturating_sub(t0) < opts.every as u64 * 1_000_000_000 {
             std::thread::sleep(Duration::from_millis(500));

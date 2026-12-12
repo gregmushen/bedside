@@ -43,7 +43,7 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     }
     let _ = writeln!(o, "data       {}", cfg.data_dir.display());
     if let Some(w) = sys::file_size(cfg.data_dir.join("wal")) {
-        let _ = writeln!(o, "wal        {}", sys::human_bytes(w as f64));
+        let _ = writeln!(o, "wal        {}", crate::textfmt::human_bytes(w as f64));
     }
     match storage_note(daemon_info.as_deref()) {
         Some(note) => {
@@ -72,9 +72,9 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
         o,
         "collector  {} host(s) every {}, {} at once, {} in {} ({budget})",
         opts.targets.len(),
-        sys::ago(c.every),
+        crate::textfmt::span(c.every),
         c.concurrency,
-        sys::human_bytes(total as f64),
+        crate::textfmt::human_bytes(total as f64),
         opts.dir.display()
     );
     let _ = writeln!(o, "  {:<16} {:>10} {:>6} {:>10} {:>17}  note", "host", "pulled", "files", "size", "until");
@@ -99,9 +99,9 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
             o,
             "  {:<16} {:>10} {:>6} {:>10} {:>17}  {note}",
             n,
-            if st.ok > 0 { format!("{} ago", sys::ago(now - st.ok)) } else { "never".into() },
+            if st.ok > 0 { format!("{} ago", crate::textfmt::span(now - st.ok)) } else { "never".into() },
             files,
-            sys::human_bytes(bytes as f64),
+            crate::textfmt::human_bytes(bytes as f64),
             if until > 0 { sys::fmt_local(until) } else { "-".into() }
         );
     }
@@ -262,7 +262,7 @@ wrote {}",
 fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: Option<&crate::storageplan::Choice>) -> String {
     use crate::storageplan as sp;
     let mut o = String::new();
-    let h = sys::human_bytes;
+    let h = crate::textfmt::human_bytes;
     match &input.fs {
         Some(fs) => {
             let _ = writeln!(o, "data         {} (on {}: {}, {} free)", input.data_dir, fs.mount, h(fs.size as f64), h(fs.free as f64));
@@ -302,9 +302,13 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
         if btxt(&old, c) != b || old.rows[c].budget != r.budget {
             b = format!("{} → {b}", btxt(&old, c));
         }
-        let ktxt = |r: &sp::Row| if r.ret_auto { format!("auto {}", sp::fmt_ret(r.retention)) } else { sp::fmt_ret(r.retention) };
+        let ktxt = |r: &sp::Row| if r.ret_auto { format!("auto {}", crate::textfmt::fmt_ret(r.retention)) } else { crate::textfmt::fmt_ret(r.retention) };
         let keep = if ktxt(&old.rows[c]) != ktxt(r) { format!("{} → {}", ktxt(&old.rows[c]), ktxt(r)) } else { ktxt(r) };
-        let hist = if r.days + 0.5 < r.retention as f64 / sp::DAY as f64 { format!("≈ {}", sp::fmt_days(r.days)) } else { sp::fmt_days(r.days) };
+        let hist = if r.days + 0.5 < r.retention as f64 / sp::DAY as f64 {
+            format!("≈ {}", crate::textfmt::fmt_days(r.days))
+        } else {
+            crate::textfmt::fmt_days(r.days)
+        };
         let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
         let size = format!("~{}", h(r.proj));
         let line =
@@ -363,8 +367,8 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 5], auto: &[bool; 4]) {
             "{:<6} {:>6} {:>11} {:>12} {:>17}  {}d{}",
             budget::NAMES[i],
             x.files,
-            sys::human_bytes(x.bytes as f64),
-            x.per_day.map_or("-".into(), sys::human_bytes),
+            crate::textfmt::human_bytes(x.bytes as f64),
+            x.per_day.map_or("-".into(), crate::textfmt::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
             x.retention.div_euclid(86400),
             if auto[i] { " (auto)" } else { "" }
@@ -626,7 +630,7 @@ mod tests {
         assert!(lines[1].starts_with("raw        73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d"), "{}", lines[1]);
         assert!(lines[2].starts_with("1m          0         0 B            -                 -  730d (auto)"), "{}", lines[2]);
         assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
-        assert_eq!(lines[7], "  1m    0 B, 730 d retention (no complete files yet); no budget");
+        assert_eq!(lines[7], "  1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
         assert_eq!(lines[10], "  total 10.0 MiB, ~2.0 MiB/day → ~60.2 MiB steady; budget 1.0 GiB, fits");
     }

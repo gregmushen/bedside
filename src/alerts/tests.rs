@@ -251,7 +251,10 @@ fn no_rules_no_engine_and_bad_rules_are_config_errors() {
 #[test]
 fn messages_and_text() {
     assert_eq!((fmt_num(97.5), fmt_num(1234.56), fmt_num(3.0), fmt_num(0.126)), ("97.5".into(), "1235".into(), "3".into(), "0.13".into()));
-    assert_eq!((fmt_dur(5), fmt_dur(300), fmt_dur(90), fmt_dur(7200), fmt_dur(5400)), ("5s".into(), "5m".into(), "90s".into(), "2h".into(), "1h30m".into()));
+    assert_eq!(
+        (crate::textfmt::span(5), crate::textfmt::span(300), crate::textfmt::span(90), crate::textfmt::span(7200), crate::textfmt::span(5400)),
+        ("5s".into(), "5m".into(), "90s".into(), "2h".into(), "1h30m".into())
+    );
     let r = rule::parse("nas", "host.nas.up < 1 for 2m").unwrap();
     assert_eq!(fire_msg(&r, "host.nas.up", 0.0, None), "nas is not answering for 2m");
     let r = rule::parse("spend", "agents.cost.today > 20").unwrap();

@@ -122,7 +122,7 @@ impl CommWalk {
     fn count(&mut self) -> Option<(i64, [i64; 3])> {
         use sys::FileExt;
         let dir = sys::ProcDir::open(&self.root)?;
-        let dfd = dir.fd();
+        let dfd = dir.fd()?;
         let cap = Self::cap();
         let mut total = 0i64;
         let mut ag = [0i64; 3];
