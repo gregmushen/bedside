@@ -41,7 +41,17 @@ ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
 EOF
   fi
   echo "building Linux x86_64 and aarch64"
-  docker run --rm -v "$here:/src" -v bedside-cargo-registry:/usr/local/cargo/registry \
+  # the container has no git: tell its build script what this checkout is
+  # (a dev build, and its branch or commit) unless HEAD is the release tag
+  version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -1)
+  if git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qx "v$version"; then
+    buildenv="-e BEDSIDE_BUILD=release"
+  else
+    label=$(git -C "$here" symbolic-ref --short -q HEAD || git -C "$here" rev-parse --short HEAD)
+    buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label"
+  fi
+  # shellcheck disable=SC2086 # $buildenv is two or three words on purpose
+  docker run --rm -v "$here:/src" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
     -w /src -e CARGO_TARGET_DIR=/src/target/docker -e CARGO_BUILD_BUILD_DIR=/src/target/docker/build "$image" \
     sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
 fi

@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/buildinfo.rs");
     println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD_LABEL");
     let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     // only a checkout of bedside itself: a crate unpacked inside some other
@@ -26,6 +27,10 @@ fn main() {
         Ok(l) => l,
         Err(e) => panic!("{e}"),
     };
+    // a build where git can't see the checkout (tools/deploy.sh's container)
+    // is given its label by whoever can
+    let given = std::env::var("BEDSIDE_BUILD_LABEL").ok().map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    let label = label.map(|l| given.map_or(l, |g| clean(&g)));
     println!("cargo:rustc-env=BEDSIDE_DEV={}", if label.is_some() { "1" } else { "0" });
     println!("cargo:rustc-env=BEDSIDE_BUILD_LABEL={}", label.unwrap_or_default());
 }
