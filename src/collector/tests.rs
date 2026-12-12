@@ -413,19 +413,21 @@ fn config_targets_and_this_daemon_left_out() {
     // without `net` the TCP [hosts] entries are dropped from the config
     if cfg!(feature = "net") {
         assert_eq!(names, ["nas", "pi", "extra"], "this daemon's own address is left out");
-        assert_eq!(by("nas").via, Via::Addr { addr: "nas:7777".into(), token: "env:T".into(), encrypt: Encrypt::Off });
+        assert_eq!(by("nas").via, Via::Addr { addr: "nas:7777".into(), token: "env:T".into(), encrypt: Encrypt::On });
     } else {
         assert_eq!(names, ["pi", "extra"]);
     }
     assert_eq!(by("pi").via, Via::Ssh("pi.lan".into()));
     assert_eq!((by("pi").m1_retention, by("pi").m15_retention), (14 * 86400, 0));
-    assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new(), encrypt: Encrypt::Off });
+    // a host's encrypt is "on" by default: inert without the feature
+    let dflt = if cfg!(feature = "encrypt") { Encrypt::On } else { Encrypt::Off };
+    assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new(), encrypt: dflt });
     // a list picks hosts; another port of this machine is another daemon;
     // an address override keeps the [hosts] entry's token
     if cfg!(feature = "net") {
         let mut cfg3 = crate::config::Config::default();
         crate::config::apply(&mut cfg3, "[hosts]\nnas = { addr = \"nas:7777\", token = \"env:T\" }\n[collector.host.nas]\naddr = \"nas.lan:7777\"\n").unwrap();
-        assert_eq!(targets(&cfg3)[0].via, Via::Addr { addr: "nas.lan:7777".into(), token: "env:T".into(), encrypt: Encrypt::Off });
+        assert_eq!(targets(&cfg3)[0].via, Via::Addr { addr: "nas.lan:7777".into(), token: "env:T".into(), encrypt: Encrypt::On });
         let mut cfg2 = crate::config::Config::default();
         crate::config::apply(&mut cfg2, "[api]\nlisten = [\"127.0.0.1:7777\"]\n[hosts]\na = \"127.0.0.1:7801\"\nb = \"b\"\n[collector]\nhosts = [\"a\"]\n")
             .unwrap();

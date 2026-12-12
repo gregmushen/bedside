@@ -110,7 +110,7 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
             // a token left out is the [hosts] entry's
             Some(o) if !o.addr.is_empty() => {
                 let token = if o.token.is_empty() { entry.map(|h| h.token.clone()).unwrap_or_default() } else { o.token.clone() };
-                Via::Addr { addr: o.addr.clone(), token, encrypt: entry.map(|h| h.encrypt).unwrap_or_default() }
+                Via::Addr { addr: o.addr.clone(), token, encrypt: entry.map_or(crate::config::Host::default().encrypt, |h| h.encrypt) }
             }
             _ => match entry {
                 Some(h) => Via::Addr {
@@ -118,7 +118,9 @@ pub fn targets(cfg: &Config) -> Vec<Target> {
                     token: over.filter(|o| !o.token.is_empty()).map_or(h.token.clone(), |o| o.token.clone()),
                     encrypt: h.encrypt,
                 },
-                None => Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default(), encrypt: Encrypt::Off },
+                None => {
+                    Via::Addr { addr: name.clone(), token: over.map(|o| o.token.clone()).unwrap_or_default(), encrypt: crate::config::Host::default().encrypt }
+                }
             },
         };
         if let Via::Addr { addr, .. } = &via

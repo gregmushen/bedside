@@ -108,9 +108,9 @@ network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). Daemons and clients can also
-encrypt TCP connections, keyed by the same tokens (`encrypt = "required"`
-on both sides). See [docs/FLEET.md](docs/FLEET.md),
+history (`[collector]`). TCP connections with a token are encrypted
+by default where both sides can, keyed by the same tokens (`encrypt =
+"required"` on both sides keeps out an attacker on the path). See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and
 [docs/COLLECTOR.md](docs/COLLECTOR.md).
 

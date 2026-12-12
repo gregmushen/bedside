@@ -24,7 +24,7 @@ and alert rules
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (docs/ALERTS.md). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
-| `encrypt` | Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Built by default but off at run time until `[api] encrypt` or a host's `encrypt` turns it on. Adds 66 KB to the release binary on macOS (aarch64), 132 KB on Linux (x86_64) ([below](#encryption-in-the-default-set)) |
+| `encrypt` | Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Built by default and on by default at run time (`encrypt = "on"`: encrypted where both sides can, plain otherwise; inert without tokens). Adds 66 KB to the release binary on macOS (aarch64), 132 KB on Linux (x86_64) ([below](#encryption-in-the-default-set)) |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`, `tail`,
@@ -138,8 +138,8 @@ x86_64 Linux PC, each built from the same tree with `-j 4`):
 The cost is the same in both builds, and the lite build stays under half
 of the full one, so bedside-lite takes `encrypt` too: a headless collector
 is the machine most often reached over TCP. With encryption off in its
-config (the default), a build with the feature answers, draws and prints
-exactly as one without it. These sizes are larger than the table above,
+config (`encrypt = "off"`), a build with the feature answers, draws and
+prints exactly as one without it. These sizes are larger than the table above,
 which was measured on an older tree.
 
 ## A feature left out behaves like one switched off

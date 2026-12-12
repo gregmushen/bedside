@@ -32,7 +32,8 @@ Each client that reads a host over TCP gets its own token on that host.
 The daemon sends a fresh random challenge on every connection and the
 client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
-encrypted, unless both sides turn on [encryption](#encryption)). The local socket (the named pipe on Windows) never needs a
+encrypted, unless both sides can [encrypt](#encryption), as they do by
+default). The local socket (the named pipe on Windows) never needs a
 token. The wire format is in
 [PROTOCOL.md](PROTOCOL.md#authentication).
 
@@ -85,8 +86,8 @@ connection closes.
 ## Encryption
 
 A build with the `encrypt` Cargo feature (in the default set, so release
-binaries, packages and `cargo install bedside` have it; it stays off until
-configured; docs/FEATURES.md) can encrypt TCP connections, keyed by the
+binaries, packages and `cargo install bedside` have it; docs/FEATURES.md)
+encrypts TCP connections by default where both sides can, keyed by the
 token: the token's secret keys a Noise handshake
 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`, through the
 [snow](https://crates.io/crates/snow) crate) in place of the HMAC
@@ -96,13 +97,14 @@ that leaks later does not decrypt a recorded session), and a record that
 was changed, replayed or reordered ends the connection. No certificates,
 no new keys: the tokens you already have.
 
-It is off unless set, on each side ([CONFIG.md](CONFIG.md#api),
-[CONFIG.md](CONFIG.md#hosts)):
+Each side has a setting ([CONFIG.md](CONFIG.md#api),
+[CONFIG.md](CONFIG.md#hosts)), `"on"` by default: two bedside installs of
+this version with a token end up encrypted with nothing configured.
 
 ```toml
 # the daemon's config.toml
 [api]
-encrypt = "required"     # "off" (default) | "on": encrypt clients that ask | "required": only those
+encrypt = "required"     # "on" (default): encrypt clients that ask | "required": only those | "off"
 
 # a client's config.toml
 [hosts]
@@ -115,9 +117,11 @@ so a fleet can switch over one host at a time. `"required"` never falls
 back: a daemon refuses clients that do not ask (they see "the daemon
 accepts only encrypted connections"; older versions "auth failed:
 EncryptRequired"), and a client refuses a daemon that does not offer it.
-Encryption needs tokens (`auth = "required"`); a daemon with `encrypt`
-set and auth off does not start, and neither does one with `"required"`
-built without the feature (`"on"` there gives a warning and stays off).
+Encryption needs tokens (`auth = "required"`). The default `"on"` is
+inert where it cannot work: with auth off, and in a build without the
+feature, it is silently off. Written out, `"on"` or `"required"` with
+auth off stops the daemon, and so does `"required"` in a build without
+the feature (`"on"` there gives a warning and stays off).
 
 Where an attacker could be on the path, `"on"` is not enough. One who
 strips the request for encryption from the first message gets a plaintext
@@ -127,6 +131,15 @@ with no proof it reached the real daemon. `"required"` on the daemon
 keeps it from serving anything in the clear; `"required"` on a client is
 what makes that client's connections encrypted and to the real daemon.
 Set both.
+
+With the defaults (`encrypt = "on"` on both sides, `proc_args`,
+`proc_env` and `agent_details` `"auto"`), an encrypted client gets
+command lines, environments and agent details, and a downgraded one does
+not: the daemon looks at the session it actually set up, so an attacker
+who forces a connection into plaintext gets (or sees go by) the safe
+view only. That keeps the secrets in command lines and environments off
+a network in the clear; it does not stop the impostor above, which only
+`"required"` on the client does.
 
 Cost, measured on 2026-12-12: the feature adds 66 KB to the release
 binary on macOS (aarch64) and 135 KB on Linux (x86_64). A handshake
@@ -162,7 +175,8 @@ encrypts the traffic. It ends when the client closes its end.
   attacker can pose as a daemon or take over a connection after its
   handshake. Tokens keep strangers on a trusted network out; they do not
   make an untrusted network safe.
-- **With encryption** (`encrypt` feature, `encrypt = "required"`), an
+- **With encryption** (`encrypt` feature; `"on"` by default, `"required"`
+  against an active attacker), an
   attacker on the path sees only the token name, the timing and the sizes
   of what goes by; cannot read, change, replay or reorder it; and cannot
   pose as the daemon without the token's secret. They can still cut or

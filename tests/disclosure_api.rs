@@ -66,6 +66,8 @@ fn command(dir: &Path, args: &[&str]) -> Command {
 /// A daemon with these `[api]` lines on a TCP port, and a token `laptop`
 /// in `key` when auth is required.
 struct Setup {
+    /// the daemon offers no encryption (`encrypt = "off"`, or auth off)
+    plain: bool,
     _s: Scratch,
     dir: PathBuf,
     addr: String,
@@ -106,7 +108,17 @@ fn setup(tag: &str, api: &str) -> Setup {
         assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
         std::thread::sleep(Duration::from_millis(100));
     }
-    Setup { _s: s, dir, addr, pid, _d: d }
+    let plain = api.contains("encrypt = \"off\"") || !api.contains("auth = \"required\"");
+    Setup { plain, _s: s, dir, addr, pid, _d: d }
+}
+
+fn is_encrypted_via(via: Via) -> bool {
+    #[cfg(feature = "encrypt")]
+    if matches!(via, Via::Encrypted) {
+        return true;
+    }
+    let _ = via;
+    false
 }
 
 /// How a test client connects.
@@ -116,8 +128,11 @@ enum Via {
     Stdio,
     /// TCP, no token (auth = "off")
     Open,
-    /// TCP, the token handshake in the clear
+    /// TCP, the token handshake in the clear (`encrypt` off)
     Token,
+    /// TCP, the token with bedside-client's default (encrypted where the
+    /// daemon offers it and the build can)
+    Default,
     /// TCP, the token over an encrypted session
     #[cfg(feature = "encrypt")]
     Encrypted,
@@ -132,6 +147,7 @@ impl Setup {
             Via::Stdio => Client::over_command(command(&self.dir, &["connect", "--stdio"])).unwrap(),
             Via::Open => Client::connect(&tcp).unwrap(),
             Via::Token => Client::connect_encrypted(&tcp, Some(&token()), Encrypt::Off).unwrap(),
+            Via::Default => Client::connect_with_token(&tcp, Some(&token())).unwrap(),
             #[cfg(feature = "encrypt")]
             Via::Encrypted => Client::connect_encrypted(&tcp, Some(&token()), Encrypt::Required).unwrap(),
         }
@@ -142,6 +158,8 @@ impl Setup {
     /// (it would have been sent).
     fn sees(&self, via: Via) -> (bool, bool, Option<bool>) {
         let mut c = self.client(via);
+        let encrypted = c.conn().is_encrypted();
+        assert_eq!(encrypted, matches!(via, Via::Default) && cfg!(feature = "encrypt") && !self.plain || is_encrypted_via(via), "{via:?}: encrypted");
         let l = c.listening_with(&ListeningRequest::new().env([VAR])).unwrap();
         let me = l.listeners.iter().find(|r| r.pid == Some(self.pid)).unwrap_or_else(|| panic!("{via:?}: the daemon's listener in {l:?}"));
         let args = me.args.as_ref().is_some_and(|a| a.contains("daemon"));
@@ -190,6 +208,22 @@ fn auto_gives_details_to_local_and_encrypted_clients_only() {
     s.expect(Via::Encrypted, true);
 }
 
+/// No `encrypt` and no `proc_*` settings anywhere: a new client with a
+/// token gets an encrypted session from a new daemon with tokens, and with
+/// it the details; one that turns encryption off gets the safe view.
+#[test]
+fn defaults_end_encrypted_with_details() {
+    let s = setup("defaults", "auth = \"required\"");
+    s.expect(Via::Default, cfg!(feature = "encrypt"));
+    s.expect(Via::Token, false);
+    s.expect(Via::Socket, true);
+    let log = std::fs::read_to_string(s.dir.join("daemon.log")).unwrap();
+    assert!(!log.contains("warning") && !log.contains("encrypt = "), "no warning for the defaults: {log}");
+    // a daemon whose encryption is off: the default client goes on plain
+    let s = setup("defaultsoff", "auth = \"required\"\nencrypt = \"off\"");
+    s.expect(Via::Default, false);
+}
+
 /// "auto" with encryption required: every TCP client is encrypted, and
 /// sees everything.
 #[cfg(feature = "encrypt")]
@@ -206,6 +240,9 @@ fn auth_off_gets_the_safe_view() {
     let s = setup("off", "auth = \"off\"");
     s.expect(Via::Socket, true);
     s.expect(Via::Open, false);
+    // the default encrypt = "on" is inert here: no error, no warning
+    let log = std::fs::read_to_string(s.dir.join("daemon.log")).unwrap();
+    assert!(!log.contains("encrypt"), "{log}");
     let s = setup("offall", "auth = \"off\"\nproc_args = \"all\"\nproc_env = \"all\"\nagent_details = \"all\"");
     let (args, env, agents) = s.sees(Via::Open);
     assert_eq!((args, env, agents.unwrap_or(true)), (true, false, true), "all: command lines and agent details, never environments");
@@ -230,4 +267,79 @@ fn explicit_settings() {
     let s = setup("mixed", "auth = \"required\"\nproc_args = \"all\"\nproc_env = \"none\"");
     let (args, env, agents) = s.sees(Via::Token);
     assert_eq!((args, env, agents.unwrap_or(false)), (true, false, false));
+}
+
+/// `command`, run with the binary `b` instead.
+fn command_of(b: &str, dir: &Path, args: &[&str]) -> Command {
+    let cmd = command(dir, args);
+    let mut c = Command::new(b);
+    c.args(cmd.get_args()).envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).stdin(Stdio::null());
+    c
+}
+
+/// A `[hosts]` entry `box` for `addr` with the scratch key, no `encrypt`.
+fn add_host(dir: &Path, addr: &str) {
+    let cfg = dir.join("config.toml");
+    let mut t = std::fs::read_to_string(&cfg).unwrap();
+    t.push_str(&format!("[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\n", dir.join("key").display().to_string().replace('\\', "/")));
+    std::fs::write(&cfg, t).unwrap();
+}
+
+/// `export --host box` with the binary `b`, retried until the daemon has
+/// samples.
+fn export_ok(b: &str, dir: &Path, what: &str) {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let o = command_of(b, dir, &["export", "--host", "box", "--metrics", "cpu", "--csv", "--since", "5m"]).output().unwrap();
+        if o.status.success() {
+            return;
+        }
+        assert!(Instant::now() < until, "{what}: {}", String::from_utf8_lossy(&o.stderr));
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// bedside 0.3.0 (no encryption) and this one, both ways, with no
+/// `encrypt` setting on either side: they talk plain. Needs a 0.3.0
+/// binary in BEDSIDE_OLD_BIN (skipped without one).
+#[test]
+fn old_and_new_interoperate_by_default() {
+    let Some(old) = std::env::var_os("BEDSIDE_OLD_BIN") else {
+        eprintln!("BEDSIDE_OLD_BIN not set: skipped");
+        return;
+    };
+    let old = old.to_str().unwrap().to_string();
+    // a new daemon (encrypt "on" by default), an old client
+    let s = setup("newd", "auth = \"required\"");
+    add_host(&s.dir, &s.addr);
+    export_ok(&old, &s.dir, "old client, new daemon");
+    // an old daemon, new clients: the CLI and bedside-client's default
+    let dir = std::env::temp_dir().join(format!("bedside-disclose-oldd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let _s = Scratch(dir.clone());
+    let addr = format!("127.0.0.1:{}", free_port());
+    let tokens = dir.join("tokens").display().to_string().replace('\\', "/");
+    std::fs::write(dir.join("config.toml"), format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\nauth = \"required\"\ntokens = \"{tokens}\"\n")).unwrap();
+    let o = command_of(&old, &dir, &["token", "add", "laptop"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::write(dir.join("key"), &o.stdout).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+    let _d = Daemon(command_of(&old, &dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+    let until = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(&addr).is_err() {
+        assert!(Instant::now() < until, "no old daemon after 20 s");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let tcp: Addr = addr.parse().unwrap();
+    let mut cl = Client::connect_with_token(&tcp, Some(&TokenSpec::File(dir.join("key")))).unwrap();
+    assert!(!cl.conn().is_encrypted());
+    assert!(cl.info().unwrap().host().is_some());
+    add_host(&dir, &addr);
+    export_ok(&bin(), &dir, "new client, old daemon");
 }

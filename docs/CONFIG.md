@@ -103,7 +103,7 @@ socket = "/run/user/1000/bedside.sock"   # default: $XDG_RUNTIME_DIR/bedside.soc
 listen = ["100.64.0.1:7777"]  # TCP listeners (none by default); retried every 30 s until they bind
 auth = "required"             # "required" or "off"; see below
 tokens = "~/.config/bedside/tokens"      # client tokens (bedside token add NAME), mode 0600
-encrypt = "off"               # TCP encryption (encrypt feature): "off", "on" or "required"
+encrypt = "on"                # TCP encryption (encrypt feature): "on", "required" or "off"
 proc_args = "auto"            # process command lines: "auto", "local", "all" or "none"
 proc_env = "auto"             # environment variables a listening request names: the same values
 agent_details = "auto"        # agent session ids, repos, paths and titles: the same values
@@ -115,7 +115,7 @@ agent_details = "auto"        # agent session ids, repos, paths and titles: the 
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
 | `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
-| `encrypt` | `"off"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served as before. `"required"`: only encrypted clients. Needs `auth = "required"`. `"on"` in a build without the feature is a warning and stays off; `"required"` there stops the daemon |
+| `encrypt` | `"on"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served plain. `"required"`: only encrypted clients. `"off"`: none. Encryption needs `auth = "required"`: the default is inert without it, and in a build without the feature, with no warning; written out, `"on"` or `"required"` with auth off stops the daemon, `"on"` in a build without the feature is a warning and stays off, and `"required"` there stops the daemon |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
 | `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert); the others get kinds, models and totals. See the table below |
@@ -156,10 +156,12 @@ lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encryp
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
 you) or `"env:VAR"`. `encrypt` (builds with the `encrypt` feature;
-docs/SECURITY.md, "Encryption") is `"off"` (the default), `"on"`
-(encrypt where the daemon offers it, else the plain token handshake) or
-`"required"` (refuse a daemon that does not offer it; the only setting
-that protects against an impostor daemon); it needs a token. The
+docs/SECURITY.md, "Encryption") is `"on"` (the default: encrypt where
+the daemon offers it, else the plain token handshake), `"required"`
+(refuse a daemon that does not offer it; the only setting that protects
+against an impostor daemon) or `"off"`; it needs a token, and without
+one (or the feature) the default does nothing. `--host ADDRESS` and
+hosts found on the network use the default too. The
 collector uses a host's `[hosts]` setting. An entry that is this machine is skipped. See
 docs/FLEET.md and docs/SECURITY.md.
 

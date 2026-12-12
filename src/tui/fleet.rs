@@ -606,7 +606,11 @@ impl Fleet {
                     if h.state != HostState::AuthFailed {
                         h.state = HostState::Idle;
                     }
-                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt }, h.no_token));
+                    self.added.push((
+                        h.idx,
+                        CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt, encrypt_set: false },
+                        h.no_token,
+                    ));
                     if self.open && !h.no_token && !h.dup {
                         h.start_connect();
                     }
@@ -665,7 +669,11 @@ impl Fleet {
             h.token = token;
             h.no_token = false;
             h.hint = Default::default();
-            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt }, false));
+            self.added.push((
+                h.idx,
+                CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt, encrypt_set: false },
+                false,
+            ));
             if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
                 h.start_connect();
             }
@@ -2002,8 +2010,10 @@ mod tests {
             }
             got.extend_from_slice(&b[..n]);
         }
+        // the hello a host entry sends by default (asking for encryption
+        // where the build can)
         let mut hello = Vec::new();
-        crate::auth::ClientHs::hello(&mut hello);
+        crate::auth::client_hs("", crate::config::Host::default().encrypt).unwrap().first_frame(&mut hello);
         assert_eq!(got, hello, "only the hello frame before authenticating");
     }
 

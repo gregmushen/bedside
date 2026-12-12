@@ -196,12 +196,13 @@ would only run into the rate limit.
 ## Encryption
 
 A daemon and a client built with the `encrypt` Cargo feature can run the
-TCP connection as an encrypted session, keyed by the same token. It is
-off unless configured: `[api] encrypt` on the daemon, a host's `encrypt`
-on the client, each `"off"` (the default), `"on"` (encrypt when the other
-side can) or `"required"` (never in the clear). Encryption needs `auth =
-"required"`: a daemon with `encrypt` set and auth off does not start. The
-Unix socket is never encrypted.
+TCP connection as an encrypted session, keyed by the same token: `[api]
+encrypt` on the daemon, a host's `encrypt` on the client, each `"on"`
+(the default: encrypt when the other side can), `"required"` (never in
+the clear) or `"off"`. bedside-client asks for it by default too (after
+0.3.0). Encryption needs `auth = "required"`: the default is inert
+without it, and a daemon with `encrypt` written out and auth off does
+not start. The Unix socket is never encrypted.
 
 **Negotiation.** It is part of the authentication handshake and only adds
 to it, so clients and daemons that know nothing of it work as before:

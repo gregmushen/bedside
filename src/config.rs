@@ -7,7 +7,7 @@ pub use bedside_proto::auth::Encrypt;
 use std::io;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Host {
     pub name: String,
     pub addr: String,
@@ -15,13 +15,22 @@ pub struct Host {
     /// ("" = none); see bedside_client::auth::TokenSpec
     pub token: String,
     /// `encrypt`: whether TCP connections to it are encrypted (the
-    /// `encrypt` feature; off by default)
+    /// `encrypt` feature): by default "on", where the daemon offers it
     pub encrypt: Encrypt,
+    /// `encrypt` was written in the entry (not the default): only then
+    /// does a build without the feature warn about it
+    pub encrypt_set: bool,
 }
 
 impl Host {
     pub fn new(name: &str, addr: &str) -> Host {
-        Host { name: name.into(), addr: addr.into(), token: String::new(), encrypt: Encrypt::Off }
+        Host { name: name.into(), addr: addr.into(), token: String::new(), encrypt: Encrypt::On, encrypt_set: false }
+    }
+}
+
+impl Default for Host {
+    fn default() -> Host {
+        Host::new("", "")
     }
 }
 
@@ -252,8 +261,12 @@ pub struct Config {
     /// [api] tokens: the daemon's tokens file
     pub tokens: PathBuf,
     /// [api] encrypt: whether TCP clients get encrypted sessions (the
-    /// `encrypt` feature; needs auth = "required")
+    /// `encrypt` feature). By default "on", which is inert without tokens
+    /// (auth off) or the feature; written out, "on" or "required" needs
+    /// auth = "required"
     pub encrypt: Encrypt,
+    /// `[api] encrypt` was written in the config (not the default)
+    pub encrypt_set: bool,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// `[btop]` view option entries, in file order: the TUI reads them
@@ -321,7 +334,8 @@ impl Default for Config {
             proc_env: "auto".into(),
             auth: String::new(),
             tokens: PathBuf::new(),
-            encrypt: Encrypt::Off,
+            encrypt: Encrypt::On,
+            encrypt_set: false,
             mem_graphs: "merged".into(),
             btop_entries: Vec::new(),
             theme_entries: Vec::new(),
@@ -517,7 +531,10 @@ fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
         let val = unquote(val.trim());
         match unquote(k.trim()) {
             "addr" => h.addr = val.to_string(),
-            "encrypt" => h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
+            "encrypt" => {
+                h.encrypt = Encrypt::parse(val).ok_or_else(|| format!("host {name}: encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
+                h.encrypt_set = true;
+            }
             "token" => {
                 h.token = match val.strip_prefix("file:") {
                     Some(p) => format!("file:{}", expand(p)),
@@ -671,7 +688,10 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
                 cfg.auth = val.to_string()
             }
             "tokens" => cfg.tokens = PathBuf::from(expand(val)),
-            "encrypt" => cfg.encrypt = Encrypt::parse(val).ok_or_else(|| format!("encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?,
+            "encrypt" => {
+                cfg.encrypt = Encrypt::parse(val).ok_or_else(|| format!("encrypt = \"{val}\": must be \"off\", \"on\" or \"required\""))?;
+                cfg.encrypt_set = true;
+            }
             "agent_details" => cfg.agent_details = disclosure(key, val)?,
             _ => {}
         },

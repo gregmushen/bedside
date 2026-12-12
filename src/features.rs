@@ -60,13 +60,19 @@ pub fn fit_config(cfg: &mut Config) {
     }
     // "required" stays: the daemon refuses to start rather than serve in
     // the clear (daemon::api::encrypt_setup), and a host's connections fail
+    // The default "on" is turned off silently: a warning only for one
+    // written out
     if !cfg!(feature = "encrypt") {
         if cfg.encrypt == Encrypt::On {
-            cfg.warnings.push("[api] encrypt = \"on\": built without the encrypt feature; TCP connections are not encrypted".into());
+            if cfg.encrypt_set {
+                cfg.warnings.push("[api] encrypt = \"on\": built without the encrypt feature; TCP connections are not encrypted".into());
+            }
             cfg.encrypt = Encrypt::Off;
         }
         for h in cfg.hosts.iter_mut().filter(|h| h.encrypt == Encrypt::On) {
-            cfg.warnings.push(format!("[hosts] {}: encrypt = \"on\": built without the encrypt feature; its connections are not encrypted", h.name));
+            if h.encrypt_set {
+                cfg.warnings.push(format!("[hosts] {}: encrypt = \"on\": built without the encrypt feature; its connections are not encrypted", h.name));
+            }
             h.encrypt = Encrypt::Off;
         }
     }

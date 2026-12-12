@@ -368,7 +368,8 @@ impl Client {
     }
 
     /// Connect to `addr` and, over TCP, authenticate with `token` (None:
-    /// none). The local socket ignores it.
+    /// none), encrypted where this build and the daemon can
+    /// ([`auth::Encrypt::On`]; plain otherwise). The local socket ignores it.
     pub fn connect_with_token(addr: &Addr, token: Option<&auth::TokenSpec>) -> Result<Client, ConnError> {
         let conn = auth::open(addr, token, Some(DEFAULT_TIMEOUT))?;
         Ok(Client::from_conn(conn))

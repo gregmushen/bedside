@@ -22,17 +22,20 @@ has the steps). `tab` and `shift-tab` step through the hosts in the TUI,
 `--host NAME` opens one, and every report command (`summary`, `export`,
 `jobs`, `agents`, `alerts`, `ports`, `show`, `tail`) takes `--host` too.
 
-A host entry with a token may also say `encrypt = "on"` or `"required"`
-(builds with the `encrypt` feature): its connections, from the TUI, the
-fleet view, `--host` and the collector, are then encrypted, keyed by the
-token ([SECURITY.md](SECURITY.md#encryption)):
+A host entry with a token is encrypted, keyed by the token, where the
+daemon offers it (builds with the `encrypt` feature; `encrypt = "on"`,
+the default): its connections from the TUI, the fleet view, `--host` and
+the collector. `encrypt = "required"` refuses a daemon that does not
+offer it, which is what keeps out an impostor; `"off"` never asks
+([SECURITY.md](SECURITY.md#encryption)):
 
 ```toml
 [hosts]
 lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }
 ```
 
-Hosts found on the network connect without encryption.
+Hosts found on the network are encrypted the same way when a token is
+found for them.
 
 ## The fleet view
 
