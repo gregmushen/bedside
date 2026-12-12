@@ -412,4 +412,3 @@ fn storage_settings_over_the_socket_not_tcp() {
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
 }
-
