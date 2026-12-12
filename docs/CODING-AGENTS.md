@@ -21,8 +21,7 @@ message text. Without `sqlite3` OpenCode is simply not tracked.
 `agents = false` turns this off.
 
 The `agents` Cargo feature builds this in (docs/FEATURES.md); `agents =
-false` in the config, or `[agents] enabled = false`, turns it off at run
-time ([CONFIG.md](CONFIG.md#agents)).
+false` in the config turns it off at run time ([CONFIG.md](CONFIG.md#agents)).
 
 ## Where the logs are
 

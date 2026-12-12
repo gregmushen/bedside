@@ -109,7 +109,7 @@ impl Ledger {
 
     /// Add `joules` used by `app` in the current hour.
     pub fn add(&mut self, app: &str, joules: f64) {
-        if !(joules > 0.0) || app.is_empty() {
+        if joules.is_nan() || joules <= 0.0 || app.is_empty() {
             return;
         }
         let slot = (self.hour % BUCKETS as u64) as usize;

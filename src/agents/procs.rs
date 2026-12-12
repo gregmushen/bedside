@@ -171,7 +171,7 @@ pub fn table() -> Vec<PInfo> {
     // SAFETY: sysconf has no preconditions.
     let (hz, page) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64, libc::sysconf(libc::_SC_PAGESIZE).max(1) as u64) };
     let Some(dir) = crate::sys::ProcDir::open(c"/proc") else { return out };
-    let dfd = dir.fd();
+    let Some(dfd) = dir.fd() else { return out };
     let mut buf = [0u8; 1024];
     for e in dir {
         let pid = e.pid;

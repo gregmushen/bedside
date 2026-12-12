@@ -64,6 +64,7 @@ mod store;
 mod sys;
 mod textfmt;
 mod timeutil;
+mod toml;
 #[cfg(feature = "tui")]
 mod tui;
 #[cfg(windows)]
@@ -82,7 +83,6 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
-              [--style btop]                           TUI look (classic was removed; shows btop)
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
               [--zoom N] [--jobs | --agents]           with the zoom level (0 live .. 4 1mo), the
               [--keys STR] [--scroll ROWS]             jobs or agents view, keys pressed first and
@@ -165,7 +165,6 @@ enum Val {
     Num(&'static str, u64, u64),
     /// a sampling interval (config::parse_interval)
     Interval(&'static str),
-    Word(&'static [&'static str]),
 }
 
 const U32: u64 = u32::MAX as u64;
@@ -191,8 +190,6 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("fsck", &["storage"]),
     ("storage", &["storage"]),
     ("chunk-stats", &["storage"]),
-    ("recode", &["storage"]),
-    ("fuzz-chunks", &["storage"]),
 ];
 
 /// Exit with a message when `cmd` needs a feature this build leaves out.
@@ -220,7 +217,6 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--host", Val::Text("NAME|ADDR")),
     ("--token", Val::Text("file:PATH|env:VAR")),
     ("--interval", Val::Interval("SECONDS")),
-    ("--style", Val::Word(&["btop", "classic"])),
     ("--privacy", Val::Num("0|1|2", 0, 2)),
     ("--fleet", Val::Flag),
     ("--discover", Val::Flag),
@@ -252,8 +248,6 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--target", Val::Text("SIZE|auto|off")),
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
-    ("--out", Val::Text("DIR")),
-    ("--seed", Val::Num("S", 0, u64::MAX)),
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
     ("--uid", Val::Num("UID", 0, U32)),
     ("--gid", Val::Num("GID", 0, U32)),
@@ -282,10 +276,7 @@ const COMMANDS: &[Cmd] = &[
     cmd(
         "tui",
         true,
-        &[
-            "--interval", "--style", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys",
-            "--scroll",
-        ],
+        &["--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll"],
         0,
     ),
     cmd("daemon", false, &["--interval", "--log"], 0),
@@ -313,9 +304,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("bench-agents", false, &["-n"], 0),
     cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
     cmd("bench-jobs", false, &["-n"], 0),
-    cmd("fuzz-chunks", false, &["--from", "--out", "-n", "--seed"], 0),
     cmd("chunk-stats", false, &[], 1),
-    cmd("recode", false, &[], 2),
 ];
 
 impl Cmd {
@@ -332,7 +321,6 @@ impl Cmd {
             out.push(match val {
                 Val::Flag => name.to_string(),
                 Val::Text(m) | Val::Num(m, ..) | Val::Interval(m) => format!("{name} {m}"),
-                Val::Word(w) => format!("{name} {}", w.join("|")),
             });
         }
         if out.is_empty() { "none".into() } else { out.join(", ") }
@@ -365,8 +353,6 @@ fn check_value(name: &str, val: Val, v: &str) -> Result<(), String> {
         },
         Val::Interval(_) if config::parse_interval(v).is_some() => Ok(()),
         Val::Interval(_) => Err(format!("{name} takes {}, not '{v}'", config::INTERVAL_TAKES)),
-        Val::Word(w) if w.contains(&v) => Ok(()),
-        Val::Word(w) => Err(format!("{name} takes {}, not '{v}'", w.join(" or "))),
     }
 }
 
@@ -549,13 +535,7 @@ fn main() {
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,
             });
-            let opts = tui::Opts {
-                style: args.opt("--style").map(str::to_string),
-                fleet: args.flag("--fleet"),
-                discover: args.flag("--discover"),
-                privacy: args.privacy(),
-                no_mouse: args.flag("--no-mouse"),
-            };
+            let opts = tui::Opts { fleet: args.flag("--fleet"), discover: args.flag("--discover"), privacy: args.privacy(), no_mouse: args.flag("--no-mouse") };
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
@@ -594,10 +574,6 @@ fn main() {
         "bench-sample" => status::bench_sample(&args),
         #[cfg(feature = "jobs")]
         "bench-jobs" => jobs::bench(&cfg, &args),
-        #[cfg(feature = "storage")]
-        "fuzz-chunks" => status::fuzz_chunks(&args),
-        #[cfg(feature = "storage")]
-        "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
         #[cfg(feature = "storage")]
@@ -660,7 +636,7 @@ mod tests {
         let pos = |line: &str| parse(line).unwrap().pos;
         assert_eq!(pos("--data D daemon"), v(&["daemon"]));
         assert_eq!(pos("--config=X status"), v(&["status"]));
-        assert_eq!(pos("recode --data D IN OUT"), v(&["recode", "IN", "OUT"]));
+        assert_eq!(pos("token --data D add nas"), v(&["token", "add", "nas"]));
         assert_eq!(pos("--data D chunk-stats F"), v(&["chunk-stats", "F"]));
         assert!(pos("--dump 80x24 --host h").is_empty());
         let a = parse("--host=h --dump 80x24 --fleet").unwrap();
@@ -671,7 +647,7 @@ mod tests {
     /// option a command takes.
     #[test]
     fn usage_names_every_command_and_option() {
-        const DEV: [&str; 6] = ["bench-agents", "bench-sample", "bench-jobs", "fuzz-chunks", "chunk-stats", "recode"];
+        const DEV: [&str; 4] = ["bench-agents", "bench-sample", "bench-jobs", "chunk-stats"];
         for c in COMMANDS.iter().filter(|c| !DEV.contains(&c.name)) {
             if c.name != "tui" {
                 assert!(super::USAGE.contains(&format!("bedside {}", c.name)), "--help lacks the command {}", c.name);
@@ -692,14 +668,11 @@ mod tests {
             "",
             "--host gpu-box",
             "--host box --token file:/k --config C",
-            "--style classic --privacy 2 --fleet --no-mouse",
+            "--privacy 2 --fleet --no-mouse",
             "--privacy 0",
-            // the removed classic style still parses (it falls back to btop)
-            "--privacy 2 --style classic",
             "--config C --data D --socket S --dump 100x30",
             "--dump 120x40 --zoom 4 --jobs --keys oo --scroll 3",
             "--dump-ansi 80x24 --agents --interval 2",
-            "--dump 80x24 --style btop",
             "tui --fleet",
             "daemon",
             "daemon --config C --data D --socket S",
@@ -746,9 +719,7 @@ mod tests {
             "bench-sample -n 20 --sleep-ms 100",
             "bench-agents -n 5",
             "bench-jobs -n 5",
-            "fuzz-chunks --from D --out O -n 1000 --seed 7",
             "chunk-stats F",
-            "recode IN OUT",
         ];
         for line in ok {
             if let Err(e) = parse(line) {
@@ -781,7 +752,7 @@ mod tests {
             ("bogus-cmd", "unknown command 'bogus-cmd'"),
             ("status extra", "bedside status: unexpected argument 'extra'"),
             ("service enable now", "unexpected argument 'now'"),
-            ("recode A B C", "unexpected argument 'C'"),
+            ("chunk-stats A B", "unexpected argument 'B'"),
             ("--fleet=1", "--fleet takes no value"),
         ];
         for (line, want) in bad {
@@ -810,14 +781,15 @@ mod tests {
             ("--privacy 3", "not '3'"),
             ("--privacy -1", "not '-1'"),
             ("agents --live --privacy 9", "--privacy takes"),
-            ("--dump 80x24 --style bogus", "--style takes btop or classic, not 'bogus'"),
+            ("--dump 80x24 --style btop", "unknown option --style"),
             ("--dump 80x24 --zoom 10", "--zoom takes a whole number from 0 to"),
             ("--dump 80x24 --zoom x", "--zoom takes"),
             ("--dump 80x24 --scroll -1", "--scroll takes"),
             ("macos-helper --gid staff", "--gid takes"),
             ("macos-helper --uid 99999999999", "--uid takes"),
             ("bench-sample --sleep-ms soon", "--sleep-ms takes"),
-            ("fuzz-chunks --seed x", "--seed takes a whole number from 0, not 'x'"),
+            ("fuzz-chunks", "unknown command 'fuzz-chunks'"),
+            ("recode A B", "unknown command 'recode'"),
         ];
         for (line, want) in bad {
             match parse(line) {

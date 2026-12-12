@@ -8,6 +8,7 @@
 //! `btop.conf` and theme, and follows changes to them while it runs.
 use super::graph::{Grad, Symbol};
 use super::term::{self, Ink};
+use crate::toml;
 use std::fmt::Write as _;
 use std::io;
 use std::path::PathBuf;
@@ -231,31 +232,19 @@ impl Auto {
     }
 }
 
-fn unquote(v: &str) -> &str {
-    v.trim().trim_matches(|c| c == '"' || c == '\'')
-}
-
 fn preset_name(v: &str) -> Option<&'static str> {
-    let v = unquote(v);
     PRESETS.iter().find(|(k, _)| k.eq_ignore_ascii_case(v)).map(|&(k, _)| k)
 }
 
-/// Auto mode from `[theme]` entries: `preset = "auto"`, no `[theme]`
-/// palette at all, or btop's default palette written out colour by colour
-/// with no preset (what saving did before presets existed). None for a
-/// fixed palette, `preset = "default"` included.
+/// Auto mode from `[theme]` entries: `preset = "auto"`, or no `[theme]`
+/// palette at all. None for a fixed palette, `preset = "default"` included.
 pub fn resolve_auto<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Option<Auto> {
-    let pre = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").map(|(_, v)| unquote(v.as_ref()));
+    let pre = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").map(|(_, v)| v.as_ref());
     let side_key = |k: &str| k == "dark" || k == "light";
     let colours = entries.iter().any(|(k, _)| k.as_ref() != "preset" && !side_key(k.as_ref()));
     let auto = match pre {
         Some(p) => p.eq_ignore_ascii_case("auto"),
-        None if !colours => true,
-        None => {
-            let mut t = DEFAULT_THEME;
-            apply_entries(&mut t, entries);
-            t == DEFAULT_THEME
-        }
+        None => !colours,
     };
     if !auto {
         return None;
@@ -269,14 +258,6 @@ pub fn resolve_auto<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Option<
             k => a.overrides.push((k.to_string(), v.as_ref().to_string())),
         }
     }
-    // btop's default palette written out whole (old saves, and the first
-    // auto saves that kept it) is no override: it would paint the light
-    // side in dark colours
-    let mut probe = LIGHT_THEME;
-    apply_entries(&mut probe, &a.overrides);
-    if probe == DEFAULT_THEME {
-        a.overrides.clear();
-    }
     Some(a)
 }
 
@@ -287,7 +268,7 @@ pub fn resolve_theme<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Theme 
     if let Some(a) = resolve_auto(entries) {
         return a.theme(false);
     }
-    let mut theme = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").and_then(|(_, v)| preset(unquote(v.as_ref()))).unwrap_or(DEFAULT_THEME);
+    let mut theme = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").and_then(|(_, v)| preset(v.as_ref())).unwrap_or(DEFAULT_THEME);
     apply_entries(&mut theme, entries);
     theme
 }
@@ -1055,6 +1036,27 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
     true
 }
 
+/// The `[btop]` options that are booleans (`follow_btop` also takes auto).
+pub const BOOL_OPTS: [&str; 20] = [
+    "theme_background", "rounded_corners", "cpu_single_graph", "cpu_invert_lower", "show_coretemp", "show_cpu_freq", "show_battery", "show_battery_watts",
+    "net_sync", "net_auto", "swap_disk", "zfs_arc_cached", "show_io_stat", "io_mode", "show_uptime", "force_tty", "low_color", "base_10_sizes", "vim_keys",
+    "proc_per_core",
+];
+
+/// Whether `key` is a `[btop]` option.
+pub fn is_opt_key(key: &str) -> bool {
+    apply_opt_text(&mut Opts::default(), &mut TextOpts::default(), key, "")
+}
+
+/// Whether `key` is a `[theme]` key: `preset`, `dark`, `light` or a colour.
+pub fn is_theme_key(key: &str) -> bool {
+    let mut t = DEFAULT_THEME;
+    apply_entries(&mut t, &[(key, "#010203")]);
+    ["preset", "dark", "light"].contains(&key)
+        || t != DEFAULT_THEME
+        || GRADS.iter().any(|g| key.strip_prefix(g).and_then(|p| p.strip_prefix('_')).is_some_and(|p| ["start", "mid", "end"].contains(&p)))
+}
+
 /// Apply one `[btop]` option key/value into both `Opts` and `TextOpts`.
 pub fn apply_opt_text(o: &mut Opts, t: &mut TextOpts, key: &str, val: &str) -> bool {
     if apply_opt(o, key, val) {
@@ -1079,11 +1081,13 @@ pub fn opts_from_entries(entries: &[(String, String)]) -> (Opts, TextOpts) {
     (o, t)
 }
 
+/// The gradients of a theme, `NAME_start`, `NAME_mid` and `NAME_end`.
+const GRADS: [&str; 9] = ["temp", "cpu", "free", "cached", "available", "used", "download", "upload", "process"];
+
 /// Apply `(key, value)` theme colour entries (from `[theme]` in `config.toml`
 /// or a btop `.theme` file) over `t`. Gradients follow btop: an unset mid
 /// makes a two-stop gradient, an unset end a flat colour.
 pub fn apply_entries<K: AsRef<str>, V: AsRef<str>>(t: &mut Theme, entries: &[(K, V)]) {
-    const GRADS: [&str; 9] = ["temp", "cpu", "free", "cached", "available", "used", "download", "upload", "process"];
     let mut stops: [[Option<Ink>; 3]; 9] = [[None; 3]; 9];
     let mut seen = [false; 9];
     for (rk, rv) in entries {
@@ -1180,10 +1184,6 @@ fn hex_str(ink: Ink) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-fn escape_toml(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 /// Format `[btop]` options and resolved `[theme]` colours as TOML sections.
 pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
     format_toml_auto(o, to, t, None)
@@ -1229,17 +1229,17 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
         let _ = writeln!(s, "net_upload = {}", o.net_upload_mbit);
     }
     if !to.net_iface.is_empty() {
-        let _ = writeln!(s, "net_iface = \"{}\"", escape_toml(&to.net_iface));
+        let _ = writeln!(s, "net_iface = \"{}\"", toml::escape(&to.net_iface));
     }
     let _ = writeln!(s, "swap_disk = {}", o.swap_disk);
     let _ = writeln!(s, "zfs_arc_cached = {}", o.zfs_arc_cached);
     let _ = writeln!(s, "show_io_stat = {}", o.io_stat);
     let _ = writeln!(s, "io_mode = {}", o.io_mode);
     if !to.disks_filter.is_empty() {
-        let _ = writeln!(s, "disks_filter = \"{}\"", escape_toml(&to.disks_filter));
+        let _ = writeln!(s, "disks_filter = \"{}\"", toml::escape(&to.disks_filter));
     }
     if !to.custom_cpu_name.is_empty() {
-        let _ = writeln!(s, "custom_cpu_name = \"{}\"", escape_toml(&to.custom_cpu_name));
+        let _ = writeln!(s, "custom_cpu_name = \"{}\"", toml::escape(&to.custom_cpu_name));
     }
     let _ = writeln!(s, "show_uptime = {}", o.uptime);
     match o.follow_btop {
@@ -1262,7 +1262,7 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
             let _ = writeln!(s, "light = \"{}\"", a.light);
         }
         for (k, v) in &a.overrides {
-            let _ = writeln!(s, "{k} = \"{}\"", escape_toml(unquote(v)));
+            let _ = writeln!(s, "{k} = \"{}\"", toml::escape(v));
         }
         return s;
     }
@@ -1310,16 +1310,14 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
 /// `imported`, preserving all other sections and comments.
 pub fn merge_config_toml(existing: &str, imported: &str) -> String {
     let mut out = String::with_capacity(existing.len() + imported.len() + 4);
-    let mut drop_sec = false;
-    for line in existing.split_inclusive('\n') {
-        let trim = line.trim();
-        if trim.starts_with('[') && !trim.starts_with("[[") {
-            let sec = trim.trim_matches(|c| c == ' ' || c == '[' || c == ']');
-            drop_sec = sec == "btop" || sec == "theme";
+    for line in toml::lines(existing) {
+        if line.section != "btop" && line.section != "theme" {
+            out.push_str(line.text);
+            out.push('\n');
         }
-        if !drop_sec {
-            out.push_str(line);
-        }
+    }
+    if !existing.ends_with('\n') {
+        out.pop();
     }
     while out.ends_with('\n') && out.len() >= 2 && out.as_bytes()[out.len() - 2] == b'\n' {
         out.pop();
@@ -1460,6 +1458,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bool_opts_are_the_boolean_options() {
+        for k in BOOL_OPTS {
+            let (mut a, mut b) = (Opts::default(), Opts::default());
+            assert!(apply_opt(&mut a, k, "true") && apply_opt(&mut b, k, "false"), "{k}");
+            assert!(format!("{a:?}") != format!("{b:?}"), "{k} is not a boolean");
+        }
+    }
+
+    #[test]
     fn theme_colours_hex_grey_decimal() {
         assert_eq!(parse_color("#2d353b"), Some(Ink::rgb(0x2d, 0x35, 0x3b)));
         assert_eq!(parse_color("#60"), Some(Ink::rgb(0x60, 0x60, 0x60)));
@@ -1570,7 +1577,7 @@ mod tests {
     fn preset_entries_resolve_and_colours_override() {
         let e = [("preset", "light")];
         assert_eq!(resolve_theme(&e), LIGHT_THEME);
-        let e = [("preset", "\"Dusk\""), ("cpu_box", "#112233")];
+        let e = [("preset", "Dusk"), ("cpu_box", "#112233")];
         let t = resolve_theme(&e);
         assert_eq!(t.cpu_box, Ink::rgb(0x11, 0x22, 0x33));
         assert_eq!(t.main_bg, DUSK_THEME.main_bg);
@@ -1626,34 +1633,23 @@ mod tests {
         assert_eq!(look.theme_name(), "auto (dark)");
     }
 
-    /// DEFAULT_THEME, but `format_toml` writes it colour by colour as the
-    /// old saves did (no preset matches a theme passed through this way).
-    const CUSTOM_DEFAULT: Theme = Theme { hi_fg: hex(0xb54041), ..DEFAULT_THEME };
-
     #[test]
     fn auto_follows_the_terminal_background() {
         // no palette configured, or preset = "auto": follow the terminal
         let none: [(&str, &str); 0] = [];
         assert_eq!(resolve_auto(&none), Some(Auto::default()));
-        assert!(resolve_auto(&[("preset", "\"Auto\"")]).is_some());
+        assert!(resolve_auto(&[("preset", "Auto")]).is_some());
         assert_eq!(resolve_auto(&[("preset", "dark")]), None);
         assert_eq!(resolve_auto(&[("main_bg", "#123456")]), None, "a custom palette stays fixed");
         assert_eq!(resolve_auto(&[("preset", "default")]), None);
-        // the default palette saved colour by colour (before presets) is auto
-        let old = format_toml(&Opts::default(), &TextOpts::default(), &CUSTOM_DEFAULT).replace("#b54041", "#b54040");
-        assert!(old.contains("main_bg = \"#000000\"") && !old.contains("preset"));
-        let cfg_dir = crate::store::TmpDir::new("theme-old-default");
+        // the default palette written out colour by colour is a fixed palette
+        let whole = format_toml(&Opts::default(), &TextOpts::default(), &Theme { hi_fg: hex(0xb54041), ..DEFAULT_THEME });
+        let cfg_dir = crate::store::TmpDir::new("theme-whole");
         let path = cfg_dir.0.join("config.toml");
-        std::fs::write(&path, &old).unwrap();
+        std::fs::write(&path, &whole).unwrap();
         let cfg = crate::config::load(Some(path.to_str().unwrap())).unwrap();
-        assert!(cfg.theme_entries.len() > 30);
-        assert!(resolve_auto(&cfg.theme_entries).unwrap().overrides.is_empty(), "a whole default palette is no override");
-        // the same palette saved next to preset = "auto" (the first auto saves)
-        let mut both = cfg.theme_entries.clone();
-        both.insert(0, ("preset".to_string(), "\"auto\"".to_string()));
-        let a = resolve_auto(&both).unwrap();
-        assert!(a.overrides.is_empty());
-        assert_eq!(a.drawn(true, true), LIGHT_THEME);
+        assert!(cfg.theme_entries.len() > 30 && cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert_eq!(resolve_auto(&cfg.theme_entries), None);
         let a = resolve_auto(&[("preset", "auto"), ("dark", "dusk"), ("light", "mono"), ("hi_fg", "#010203")]).unwrap();
         assert_eq!((a.dark, a.light), ("dusk", "mono"));
         assert_eq!(a.theme(false).cpu, DUSK_THEME.cpu);

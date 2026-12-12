@@ -4,9 +4,9 @@
 //! are also stored as series by the collectors (temperatures, fans and
 //! battery power; see docs/PROTOCOL.md). The text format is in
 //! docs/PROTOCOL.md (`n` / `N`).
-// Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
-// SMC on macOS) are unused on the other; their tests run everywhere.
-#![allow(dead_code)]
+// The Linux readers (procfs, hwmon) are compiled everywhere so their
+// tests run on any host; the few macOS-only items say so one by one.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use std::fmt::Write as _;
 
 /// Group order for display. Unknown groups sort last.
@@ -570,8 +570,6 @@ pub fn battery_from_uevent(raw: &[u8]) -> Option<Battery> {
 /// A power_supply battery's uevent, kept open and re-read with pread into
 /// a stack buffer (sysfs regenerates the text on every read at offset 0).
 pub struct BatteryFile {
-    /// the power_supply name (BAT0)
-    pub name: String,
     file: std::fs::File,
 }
 
@@ -586,7 +584,7 @@ impl BatteryFile {
     /// Open the uevent of power_supply `name` under `root`.
     pub fn open_at(root: &str, name: &str) -> Option<BatteryFile> {
         let file = std::fs::File::open(format!("{root}/{name}/uevent")).ok()?;
-        Some(BatteryFile { name: name.to_string(), file })
+        Some(BatteryFile { file })
     }
 
     /// The first power_supply of type Battery under `root` that reports a
@@ -613,6 +611,7 @@ impl BatteryFile {
 /// Group and descriptive label prefix of an Apple Silicon SMC key. Key
 /// meanings beyond these prefixes are model-specific and undocumented, so
 /// labels keep the raw key ("P-core Tp01").
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
     if key.len() != 4 {
         return None;
@@ -648,6 +647,7 @@ pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
 /// Menus reads them (its "CPU Performance/Efficiency Core" sensors, whose
 /// average is its CPU temperature). Their other `Tp` keys run 10-15 C
 /// hotter and are not cores.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const M1_CORE_KEYS: [(&[u8; 4], &str); 10] = [
     (b"Tp01", "P-core"),
     (b"Tp05", "P-core"),
@@ -662,12 +662,14 @@ pub const M1_CORE_KEYS: [(&[u8; 4], &str); 10] = [
 ];
 
 /// An M1-family chip, by its brand string ("Apple M1 Pro").
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn is_m1_family(cpu_name: &str) -> bool {
     cpu_name == "Apple M1" || cpu_name.starts_with("Apple M1 ")
 }
 
 /// `smc_group`, with the M1 family's core sensors named as cores and its
 /// other `Tp` keys as plain CPU sensors.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn smc_group_on(key: &[u8], m1: bool) -> Option<(&'static str, &'static str)> {
     let g = smc_group(key)?;
     if m1 && key[0] == b'T' && key[1] == b'p' {
@@ -677,6 +679,7 @@ pub fn smc_group_on(key: &[u8], m1: bool) -> Option<(&'static str, &'static str)
     Some(g)
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn smc_power_name(key: &[u8]) -> &'static str {
     const NAMES: [(&[u8], &str); 5] = [(b"PSTR", "System total"), (b"PDTR", "DC in"), (b"PPBR", "Battery"), (b"PDBR", "Display"), (b"PBwo", "Display")];
     NAMES.iter().find(|n| n.0 == key).map_or("", |n| n.1)
@@ -852,7 +855,6 @@ mod tests {
         put("BAT0/uevent", text);
         let r = root.0.to_string_lossy().into_owned();
         let (f, b) = BatteryFile::find_at(&r).unwrap();
-        assert_eq!(f.name, "BAT0");
         let want = parse_uevent(text);
         let again = f.read().unwrap();
         for got in [&b, &again] {

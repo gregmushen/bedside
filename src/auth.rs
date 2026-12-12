@@ -430,10 +430,11 @@ pub fn tokens_text(list: &[Token]) -> String {
 
 /// Replace the tokens file atomically (temporary file, fsync, rename), mode 0600.
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() && !dir.exists() {
-            sys::mkdirp(dir)?;
-        }
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+        && !dir.exists()
+    {
+        sys::mkdirp(dir)?;
     }
     let text = tokens_text(list);
     let tmp = path.with_extension("tmp");
