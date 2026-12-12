@@ -48,9 +48,9 @@ EOF
   buildenv="-e BEDSIDE_BUILD=release"
   if label=$(git -C "$here" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$here" rev-parse --short HEAD 2>/dev/null) \
     && ! git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qxF "v$version"; then
-    buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label"
+    buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label -e BEDSIDE_BUILD_SHA=$(git -C "$here" rev-parse --short HEAD) -e BEDSIDE_BUILD_TIME=$(git -C "$here" log -1 --format=%ct)"
   fi
-  # shellcheck disable=SC2086 # $buildenv is two or three words on purpose
+  # shellcheck disable=SC2086 # $buildenv is several words on purpose
   docker run --rm -v "$here:/src" -v bedside-cargo-registry:/usr/local/cargo/registry $buildenv \
     -w /src -e CARGO_TARGET_DIR=/src/target/docker -e CARGO_BUILD_BUILD_DIR=/src/target/docker/build "$image" \
     sh -c 'cargo build -q --locked --release --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu'
