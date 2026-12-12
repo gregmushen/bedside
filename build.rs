@@ -43,12 +43,23 @@ fn git_state(dir: &Path, version: &str) -> Option<GitState> {
     if let Some(b) = &branch {
         watch.push(format!("refs/heads/{b}"));
     }
+    let mut seen = Vec::new();
     for w in watch {
-        if let Some(p) = git(dir, &["rev-parse", "--git-path", &w]) {
-            let p = dir.join(p);
-            // a missing path would rerun this on every build
-            if p.exists() {
-                println!("cargo:rerun-if-changed={}", p.display());
+        // a missing path would rerun this on every build: for a ref that is
+        // only in packed-refs, watch the nearest directory of refs/ that
+        // exists, so a commit writing the ref out is seen
+        let mut name = w.as_str();
+        loop {
+            if let Some(p) = git(dir, &["rev-parse", "--git-path", name]).map(|p| dir.join(p)).filter(|p| p.exists()) {
+                if !seen.contains(&p) {
+                    println!("cargo:rerun-if-changed={}", p.display());
+                    seen.push(p);
+                }
+                break;
+            }
+            match name.rsplit_once('/') {
+                Some((parent, _)) if parent.starts_with("refs") => name = parent,
+                _ => break,
             }
         }
     }

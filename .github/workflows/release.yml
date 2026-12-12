@@ -208,7 +208,9 @@ jobs:
           if [[ "${run[*]-}" != skip ]]; then
             ver=$(${run[@]+"${run[@]}"} "$rel/bedside$exe" --version)
             echo "$ver"
-            [[ "$ver" == *"without agents, jobs, tui"* && "$ver" != *encrypt* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
+            # the first line: a development build puts its branch on the next
+            first=${ver%%$'\n'*}
+            [[ "$first" == *"without agents, jobs, tui"* && "$first" != *encrypt* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
             if [[ "$GITHUB_REF" == refs/tags/v* && "$ver" == *dev* ]]; then
               echo "::error::a tag build says it is a development build: $ver"
               exit 1
