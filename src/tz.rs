@@ -582,6 +582,7 @@ fn parse_posix(s: &str) -> Option<Posix> {
 
 /// The name of the zone a zoneinfo path names: the part after "zoneinfo/",
 /// without a "posix/" or "right/" prefix; None when it is not a valid name.
+#[cfg(unix)]
 fn name_of_path(p: &str) -> Option<String> {
     let n = &p[p.rfind("zoneinfo/")? + 9..];
     let n = n.strip_prefix("posix/").or_else(|| n.strip_prefix("right/")).unwrap_or(n);
