@@ -8,8 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io;
 
-// shared with the TUI and reports; re-exported so existing paths still work
-pub use crate::textfmt::{age, count, money, repo_label, short_model};
+use crate::textfmt::{age, count, money, repo_label, short_model};
 
 #[derive(Default)]
 struct Row {

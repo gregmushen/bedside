@@ -435,7 +435,7 @@ fn dot_git(p: &Path) -> Option<(String, String)> {
     Some((p.to_string_lossy().into_owned(), String::new()))
 }
 
-pub use crate::textfmt::base;
+use crate::textfmt::base;
 
 fn q(s: &str) -> String {
     json::quote(s)

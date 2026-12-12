@@ -400,8 +400,8 @@ pub fn chunk(data: &[u8]) {
     let mut d = Vec::with_capacity(data.len() + 4);
     d.extend_from_slice(data);
     d.extend_from_slice(&codec::crc32(data).to_le_bytes());
-    let (mut cols, mut u, mut ns) = (Vec::new(), Vec::new(), 0);
-    let _ = crate::status::check_chunk(&d, &mut cols, &mut u, &mut ns);
+    let (mut cols, mut u) = (Vec::new(), Vec::new());
+    let _ = crate::status::check_chunk(&d, &mut cols, &mut u);
     let Ok(mut cr) = ChunkReader::open(&d) else { return };
     let mut names: Vec<String> = Vec::new();
     while let Ok(Some(e)) = cr.next_entry() {
@@ -443,8 +443,8 @@ pub fn chunk(data: &[u8]) {
         for t in tiers.rollups() {
             if store::rollup_into(&mut sc, &root.0, &t, start, tiers.raw.interval, &raw).is_ok() {
                 let back = store::read_chunk(&store::tier_dir(&root.0, t.name), t.chunk_start(start)).expect("the rollup was written");
-                let checked = crate::status::check_chunk(&back, &mut cols, &mut u, &mut ns);
-                assert!(checked.is_some_and(|(_, ok)| ok), "{} tier: a rollup written does not read back", t.name);
+                let checked = crate::status::check_chunk(&back, &mut cols, &mut u);
+                assert!(checked.is_ok(), "{} tier: a rollup written does not read back: {checked:?}", t.name);
             }
         }
     }
@@ -1033,7 +1033,7 @@ mod seeds {
             br#"# bedside config
 price_per_kwh = 0.55   # USD
 baseline_watts = 25
-style = "btop"
+mouse = true
 [retention]
 raw = "14d"   # two weeks
 1m = 365

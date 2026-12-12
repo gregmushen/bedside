@@ -166,6 +166,52 @@ pub fn agent_price_entry(list: &mut Vec<(String, [f64; 5])>, key: &str, val: &st
     }
 }
 
+// ---------------------------------------------------------------- tui
+
+/// Whether `[btop] key` is an option the TUI reads (every key passes
+/// without the tui feature, which does not read them).
+pub fn btop_key(key: &str) -> bool {
+    #[cfg(feature = "tui")]
+    {
+        crate::tui::btheme::is_opt_key(key)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = key;
+        true
+    }
+}
+
+/// A `[btop]` value the TUI would misread: a boolean option takes only
+/// true or false (btop.conf's own True and False are for btop.conf).
+pub fn btop_check(key: &str, val: &str) -> Result<(), String> {
+    #[cfg(feature = "tui")]
+    {
+        let bool_opt = crate::tui::btheme::BOOL_OPTS.contains(&key);
+        if bool_opt && val != "true" && val != "false" {
+            return Err(format!("{key} = {val}: want true or false"));
+        }
+        if key == "follow_btop" && !["true", "false", "auto"].contains(&val) {
+            return Err(format!("{key} = {val}: want true, false or \"auto\""));
+        }
+    }
+    let _ = (key, val);
+    Ok(())
+}
+
+/// Whether `[theme] key` is a key the TUI reads (as [`btop_key`]).
+pub fn theme_key(key: &str) -> bool {
+    #[cfg(feature = "tui")]
+    {
+        crate::tui::btheme::is_theme_key(key)
+    }
+    #[cfg(not(feature = "tui"))]
+    {
+        let _ = key;
+        true
+    }
+}
+
 // ---------------------------------------------------------------- alerts
 
 /// An `[alerts.rules]` entry: Err when it does not parse (not checked

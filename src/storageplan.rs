@@ -312,8 +312,9 @@ impl Resolved {
 
     /// "raw 35 d, 1m 2.3 y (auto), …": each retention and whose it is.
     pub fn retention_text(&self) -> String {
-        let parts: Vec<String> =
-            (0..4).map(|c| format!("{} {}{}", NAMES[c], fmt_ret(self.st.retention[c]), if self.auto.retention[c] { " (auto)" } else { "" })).collect();
+        let parts: Vec<String> = (0..4)
+            .map(|c| format!("{} {}{}", NAMES[c], crate::textfmt::fmt_ret(self.st.retention[c]), if self.auto.retention[c] { " (auto)" } else { "" }))
+            .collect();
         parts.join(", ")
     }
 }
@@ -420,7 +421,7 @@ pub fn step_retention(c: usize, cur: Option<i64>, planned: i64, dir: i32) -> Opt
 /// for no limit, in between on a log scale between neighbouring notches.
 pub fn slider_pos(v: Option<f64>) -> f64 {
     let Some(v) = v else { return NO_LIMIT as f64 };
-    if !(v > NOTCHES[0] as f64) {
+    if v.is_nan() || v <= NOTCHES[0] as f64 {
         return 0.0;
     }
     for i in 0..NOTCHES.len() - 1 {
@@ -510,7 +511,7 @@ pub fn recommend(input: &Input) -> Rec {
 /// "data on / (1.8 TiB, 1.2 TiB free) → 500M; at default retention it
 /// needs ~400.0 MiB", with "; auto caps at 256M" when it is above that.
 pub fn rec_line(input: &Input, r: &Rec) -> String {
-    let h = sys::human_bytes;
+    let h = crate::textfmt::human_bytes;
     let to = budget::fmt_size(r.bytes());
     let need = format!("~{}{}", h(r.need), if r.estimated { ", estimated until growth is measured" } else { "" });
     let line = match &input.fs {
@@ -859,7 +860,7 @@ impl Plan {
         let parts: Vec<String> = (0..4)
             .filter(|&c| self.rows[c].pinned)
             .map(|c| match (choice.retention[c], choice.pinned[c]) {
-                (Some(r), _) => format!("{} {}", NAMES[c], fmt_ret(r)),
+                (Some(r), _) => format!("{} {}", NAMES[c], crate::textfmt::fmt_ret(r)),
                 (None, Some(Some(b))) => format!("{} {}", NAMES[c], budget::fmt_size(b)),
                 _ => NAMES[c].to_string(),
             })
@@ -884,7 +885,10 @@ impl Plan {
     pub fn below_minimum(&self) -> Option<String> {
         let t = self.total? as f64;
         (t < self.min_need).then(|| {
-            format!("below the minimum retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d), which needs ~{}: raw shrinks first", sys::human_bytes(self.min_need))
+            format!(
+                "below the minimum retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d), which needs ~{}: raw shrinks first",
+                crate::textfmt::human_bytes(self.min_need)
+            )
         })
     }
 }
@@ -948,27 +952,7 @@ pub fn deleted_line(d: &Deleted, now: i64) -> String {
     }
     let age = now.saturating_sub(d.before).max(0);
     let when = if age >= DAY { format!("{} d", age / DAY) } else { format!("{} h", (age / 3600).max(1)) };
-    format!("deletes {} older than {when}", sys::human_bytes(d.bytes as f64))
-}
-
-/// "12 d", "1.5 y", "6 h" for a history length in days.
-pub fn fmt_days(d: f64) -> String {
-    if d >= 365.0 {
-        format!("{:.1} y", d / 365.0).replace(".0 ", " ")
-    } else if d >= 1.0 {
-        format!("{} d", d.floor() as i64)
-    } else {
-        format!("{} h", (d * 24.0).floor().max(0.0) as i64)
-    }
-}
-
-/// "30 d", "2 y", "1.1 y", "90 m" for a retention in seconds.
-pub fn fmt_ret(secs: i64) -> String {
-    if secs % DAY != 0 {
-        return format!("{} m", secs / 60);
-    }
-    let d = secs / DAY;
-    if d >= 365 && d % 365 == 0 { format!("{} y", d / 365) } else { fmt_days(d as f64) }
+    format!("deletes {} older than {when}", crate::textfmt::human_bytes(d.bytes as f64))
 }
 
 /// The `u` request for writing `st` with the marks `auto`: every key, so
@@ -1082,10 +1066,19 @@ mod tests {
         assert_eq!((notch_of(Size(GB), 5), notch_of(Off, 5), notch_of(Size(3 * GB), 5), notch_of(Auto, 5)), (Some(7), Some(11), None, Some(5)));
         assert_eq!((size_label(Some(256 * MB)), size_label(None)), ("256M".to_string(), "no limit".to_string()));
         assert_eq!(
-            (fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)),
+            (
+                crate::textfmt::fmt_days(12.7),
+                crate::textfmt::fmt_days(0.5),
+                crate::textfmt::fmt_days(3650.0),
+                crate::textfmt::fmt_days(1095.0),
+                crate::textfmt::fmt_days(400.0)
+            ),
             ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
         );
-        assert_eq!((fmt_ret(30 * DAY), fmt_ret(730 * DAY), fmt_ret(5400), fmt_ret(400 * DAY)), ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into()));
+        assert_eq!(
+            (crate::textfmt::fmt_ret(30 * DAY), crate::textfmt::fmt_ret(730 * DAY), crate::textfmt::fmt_ret(5400), crate::textfmt::fmt_ret(400 * DAY)),
+            ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into())
+        );
     }
 
     /// need at default retention: 90 + 214 + 71 + 7 ≈ 382 MiB; 10% over it

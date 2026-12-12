@@ -73,8 +73,7 @@ where you are.
 
 The default view is modelled on [btop](https://github.com/aristocratos/btop).
 It keeps bedside's own panels and adds a process box and a sensors box. It is
-the only view: the classic view was removed, and `--style classic` or
-`style = "classic"` in the config show this one with a one-line warning.
+the only view.
 
 - **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
   Apple, or an APU's Radeon), the GPU total is mirrored below it; on other

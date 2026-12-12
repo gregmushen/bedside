@@ -18,9 +18,9 @@
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
 //!   only disk). No per-process network or energy.
-// Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
-// SMC on macOS) are unused on the other; their tests run everywhere.
-#![allow(dead_code)]
+// The Linux readers (procfs, hwmon) are compiled everywhere so their
+// tests run on any host; the few macOS-only items say so one by one.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::sensors::field;
 use crate::sys;
 use std::collections::HashMap;
@@ -120,27 +120,28 @@ impl Proc {
         self.name = no_controls(String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned(), '?');
     }
 
-    /// The value a sort key ranks by (higher first); -1 when unknown.
-    pub fn rank(&self, k: Key) -> f64 {
+    /// The value a sort key ranks by (higher first; None, unknown, last).
+    pub fn rank(&self, k: Key) -> Option<f64> {
         match k {
-            Key::Mem => self.mem.map_or(-1.0, |m| m as f64),
+            Key::Mem => self.mem.map(|m| m as f64),
             Key::Disk => sum2(self.rd, self.wr),
             Key::Net => sum2(self.rx, self.tx),
-            Key::Energy => self.watts.map_or(-1.0, f64::from),
-            Key::Cpu => self.cpu.map_or(-1.0, f64::from),
-            Key::Time => self.time_s.unwrap_or(-1.0),
+            Key::Energy => self.watts.map(f64::from),
+            Key::Cpu => self.cpu.map(f64::from),
+            Key::Time => self.time_s,
         }
     }
 }
 
-fn sum2(a: Option<f64>, b: Option<f64>) -> f64 {
-    if a.is_none() && b.is_none() { -1.0 } else { a.unwrap_or(0.0) + b.unwrap_or(0.0) }
+fn sum2(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if a.is_none() && b.is_none() { None } else { Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)) }
 }
 
 /// The order of an answer's rows: highest `k` first, then by pid.
 fn by_rank(list: &[Proc], k: Key, a: usize, b: usize) -> std::cmp::Ordering {
     let (ra, rb) = (list[a].rank(k), list[b].rank(k));
     if ra != rb {
+        // Some(x) > None: the unknown go last
         return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
     }
     list[a].pid.cmp(&list[b].pid)
@@ -179,8 +180,8 @@ pub struct StatFields<'a> {
     pub ppid: i32,
     /// process group
     pub pgrp: i32,
-    /// foreground process group of the controlling terminal (-1: none)
-    pub tpgid: i32,
+    /// foreground process group of the controlling terminal, if any
+    pub tpgid: Option<i32>,
     /// utime + stime
     pub ticks: u64,
     pub threads: u32,
@@ -255,7 +256,7 @@ pub fn parse_stat(text: &[u8]) -> Option<StatFields<'_>> {
         state: f[0].first().copied().unwrap_or(b'?'),
         ppid: parse_i32_bytes(f[1]).unwrap_or(0),
         pgrp: parse_i32_bytes(f[2]).unwrap_or(0),
-        tpgid: parse_i32_bytes(f[5]).unwrap_or(-1),
+        tpgid: parse_i32_bytes(f[5]).filter(|&g| g > 0),
         ticks: u(f[11]).saturating_add(u(f[12])),
         threads: u(f[17]).min(u32::MAX as u64) as u32,
         start: u(f[19]),
@@ -311,6 +312,7 @@ pub(crate) fn no_controls(s: String, with: char) -> String {
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
 /// Returns argc and the bytes from the first argument on.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
     if raw.len() < 4 {
         return None;
@@ -329,6 +331,7 @@ pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
 /// The environment block of a KERN_PROCARGS2 buffer: the `NAME=value`
 /// strings after the arguments (empty when the kernel left them out, as
 /// current macOS does for any process but the caller's own unless root).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn procargs2_env(raw: &[u8]) -> &[u8] {
     let Some((argc, mut rest)) = procargs2_split(raw) else { return &[] };
     for _ in 0..argc.max(0) {
@@ -364,6 +367,7 @@ pub(crate) fn mac_env(pid: i32, buf: &mut Vec<u8>, names: &[String]) -> Option<V
 
 /// The arguments of a KERN_PROCARGS2 buffer joined by spaces, at most
 /// `max` bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn proc_args2(raw: &[u8], max: usize) -> String {
     let Some((argc, raw)) = procargs2_split(raw) else { return String::new() };
     let mut i = 0;
@@ -635,7 +639,7 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
     } else {
         field(out, &p.sleep);
     }
-    for v in [p.start_ms.filter(|&v| v > 0), p.pgid.map(i64::from).filter(|&v| v > 0), p.tpgid.map(i64::from).filter(|&v| v > 0)] {
+    for v in [p.start_ms.filter(|&v| v > 0), p.pgid.map(i64::from).filter(|&v| v > 0), p.tpgid.map(i64::from)] {
         out.push('\t');
         match v {
             Some(v) => {
@@ -772,7 +776,9 @@ impl PowerMean {
 struct ProcMeta {
     start: u64,
     epoch: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ppid: i32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     state: char,
     name: String,
     user: String,
@@ -1058,18 +1064,15 @@ impl Scanner {
         }
     }
 
-    /// The process root's fd, for openat (-1 when it could not be opened).
+    /// The process root's fd, for openat (None when it could not be opened).
     #[cfg(target_os = "linux")]
-    fn proc_raw(&self) -> i32 {
-        self.proc_fd.as_ref().map_or(-1, |f| f.as_raw_fd())
+    fn proc_raw(&self) -> Option<i32> {
+        self.proc_fd.as_ref().map(|f| f.as_raw_fd())
     }
 
     #[cfg(target_os = "linux")]
     fn scan_linux(&mut self, dt: f64, cpu_w: Option<f64>) {
-        let pfd = self.proc_raw();
-        if pfd < 0 {
-            return;
-        }
+        let Some(pfd) = self.proc_raw() else { return };
         let Ok(croot) = std::ffi::CString::new(self.root.as_str()) else { return };
         let Some(dir) = sys::ProcDir::open(&croot) else { return };
         let mut total_dticks: u64 = 0;
@@ -1115,7 +1118,7 @@ impl Scanner {
             let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
             p.pgid = Some(st.pgrp);
-            p.tpgid = Some(st.tpgid);
+            p.tpgid = st.tpgid;
             p.start_ms = self.boot_ms.map(|b| b.saturating_add((st.start.saturating_mul(1000) / self.hz.max(1)).min(i64::MAX as u64) as i64));
             p.time_s = Some(st.ticks as f64 / 100.0);
             let same = old.as_ref().is_some_and(|o| o.start == st.start);
@@ -1418,7 +1421,7 @@ impl Scanner {
                 }
                 if p.start_ms.is_some() {
                     p.pgid = Some(k.pgid);
-                    p.tpgid = Some(k.tpgid);
+                    p.tpgid = k.tpgid;
                 }
             }
             if hit {
@@ -1461,14 +1464,14 @@ impl Scanner {
                 let mut pbuf = [0u8; 12];
                 let pbytes = fmt_pid_bytes(&mut pbuf, pid);
                 let mut sb = [0u8; 2048];
-                if let Some(k) = read_at_parts(self.proc_raw(), pbytes, b"/status", &mut sb)
+                if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/status", &mut sb))
                     && let Some(uid) = parse_status_uid(&sb[..k])
                 {
                     user = self.users.name(uid).to_string();
                 }
                 if o.args {
                     let mut cb = [0u8; 512];
-                    if let Some(k) = read_at_parts(self.proc_raw(), pbytes, b"/cmdline", &mut cb) {
+                    if let Some(k) = self.proc_raw().and_then(|fd| read_at_parts(fd, pbytes, b"/cmdline", &mut cb)) {
                         args = cmdline(&cb[..k], 512);
                     }
                 }
@@ -1795,8 +1798,8 @@ pub struct Kinfo {
     /// p_starttime, Unix ms
     pub start_ms: i64,
     pub pgid: i32,
-    /// the controlling terminal's foreground group (0: no terminal)
-    pub tpgid: i32,
+    /// the controlling terminal's foreground group, if any
+    pub tpgid: Option<i32>,
 }
 
 /// kinfo_proc of any user's process: p_starttime (timeval) at 0, p_flag at
@@ -1814,7 +1817,13 @@ pub fn kinfo(pid: i32) -> Option<Kinfo> {
     }
     let rd = |o: usize| i32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
     let sec = i64::from_ne_bytes(buf[0..8].try_into().unwrap_or_default());
-    Some(Kinfo { flag: rd(32), pid: rd(40), start_ms: sec.saturating_mul(1000).saturating_add(i64::from(rd(8)) / 1000), pgid: rd(564), tpgid: rd(576) })
+    Some(Kinfo {
+        flag: rd(32),
+        pid: rd(40),
+        start_ms: sec.saturating_mul(1000).saturating_add(i64::from(rd(8)) / 1000),
+        pgid: rd(564),
+        tpgid: Some(rd(576)).filter(|&g| g > 0),
+    })
 }
 
 /// (p_flag, p_pid) of any user's process, from sysctl kern.proc.pid.
@@ -1890,9 +1899,6 @@ pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> Option<Own
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
-    if dirfd < 0 {
-        return None;
-    }
     pread_all(open_at_parts(dirfd, pid, suffix)?.as_fd(), buf)
 }
 
@@ -2014,7 +2020,7 @@ mod tests {
         assert_eq!(st.comm, b"tmux: server (x) ");
         assert_eq!(st.state, b'S');
         assert_eq!(st.ppid, 1);
-        assert_eq!((st.pgrp, st.tpgid), (4242, -1));
+        assert_eq!((st.pgrp, st.tpgid), (4242, None));
         assert_eq!(st.ticks, 165);
         assert_eq!(st.threads, 3);
         assert_eq!(st.start, 99887766);
