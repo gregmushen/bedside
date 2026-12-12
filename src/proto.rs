@@ -77,6 +77,20 @@ pub fn open(addr: &str) -> io::Result<Conn> {
     bedside_client::auth::run(cn, bedside_client::auth::Handshake::with_key(None), ms(5000)).map_err(io::Error::from)
 }
 
+/// An error of [`open`] that says a daemon answered in another protocol
+/// version: one runs there, so this is not "no daemon".
+pub fn is_version_error(e: &io::Error) -> bool {
+    e.get_ref().and_then(|e| e.downcast_ref::<bedside_client::ConnError>()).is_some_and(|e| matches!(e, bedside_client::ConnError::Version { .. }))
+}
+
+#[cfg(test)]
+#[test]
+fn version_errors_are_told_from_absence() {
+    assert!(is_version_error(&io::Error::from(bedside_client::ConnError::Version { daemon: 3 })));
+    assert!(!is_version_error(&io::Error::from(bedside_client::ConnError::Closed)));
+    assert!(!is_version_error(&io::Error::from(io::ErrorKind::NotFound)));
+}
+
 /// `bedside connect --stdio`: carry the protocol between stdin/stdout and the
 /// daemon's local socket, so a client can reach a host's daemon over a
 /// transport it already has (`ssh HOST bedside connect --stdio`) with no TCP

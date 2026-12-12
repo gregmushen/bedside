@@ -1,6 +1,6 @@
 //! History query results as a daemon builds them: the buckets a query
 //! (`c`) asks for, filled from its store, before they are encoded as an
-//! answer (`R`, `C`; see [`crate::encode_result_compact`]). A client reads
+//! answer (`C`; see [`crate::encode_history`]). A client reads
 //! answers as [`crate::RFrame`].
 use crate::codec::MISSING;
 

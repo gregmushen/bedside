@@ -169,6 +169,12 @@ fn client_over_connect_stdio() {
     let s = scratch("stdio");
     let _d = start_daemon(&s.0);
     exercise(Client::over_command(stdio_command(&s.0)).unwrap());
+    // the hello's answer is read before the first answer, whichever
+    // request comes first (alerts: an answer or NoAlerts, not Corrupt)
+    let mut c = Client::over_command(stdio_command(&s.0)).unwrap();
+    let a = c.alerts();
+    assert!(a.is_ok() || matches!(a, Err(ConnError::Server(bedside_client::ServerError::NoAlerts))), "{a:?}");
+    assert!(c.info().unwrap().host().is_some());
 
     // a command that ends at once (no daemon on that socket): Exited,
     // with the status that says so

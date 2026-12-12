@@ -511,7 +511,7 @@ impl Client {
     pub fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::ALERTS);
-        let p = self.conn.request(&b, resp::ALERTS, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::ALERTS, self.timeout)?;
         Ok(proto::alerts::parse(&p))
     }
 
@@ -525,7 +525,7 @@ impl Client {
     pub fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::STORAGE);
-        let p = self.conn.request(&b, resp::STORAGE, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::STORAGE, self.timeout)?;
         Ok(proto::storage::parse(&p))
     }
 
@@ -538,7 +538,7 @@ impl Client {
     pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
         let mut b = Vec::with_capacity(64);
         proto::storage::encode_set(&mut b, s);
-        let p = self.conn.request(&b, resp::RELOADED, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::RELOADED, self.timeout)?;
         Ok(String::from_utf8_lossy(&p).into_owned())
     }
 

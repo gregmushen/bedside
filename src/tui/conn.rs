@@ -182,6 +182,11 @@ impl<'c> State<'c> {
         self.backoff_ms = 0;
         let name = self.host_name().into_owned();
         self.set_status(format_args!("{name}: {e} (r retries)"));
+        // sampling here while no daemon answered: one does now, so stop
+        // and say which to upgrade
+        if self.local.take().is_some() {
+            self.have_data = false;
+        }
         if !self.have_data {
             self.info.set(b"");
             self.dir.clear();
@@ -265,7 +270,7 @@ impl<'c> State<'c> {
         }
     }
 
-    fn start_local(&mut self) {
+    pub(super) fn start_local(&mut self) {
         if self.local.is_some() {
             return;
         }

@@ -561,7 +561,11 @@ mod imp {
 
     /// Quick one-shot check whether a helper responds on the configured socket.
     pub fn probe_path(path: &str) -> bool {
-        Client::new(path.to_string()).ping()
+        // a one-shot client: a helper of another version is logged by the
+        // daemon's own client, not at every probe
+        let mut c = Client::new(path.to_string());
+        c.version_logged = true;
+        c.ping()
     }
 
     pub fn probe_default() -> bool {

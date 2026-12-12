@@ -269,7 +269,7 @@ fn id(s: Option<&str>) -> Option<u32> {
 }
 
 /// Columns of a `P` row; a row with fewer is skipped.
-pub const COLUMNS: usize = 24;
+pub const COLUMNS: usize = 25;
 
 /// Parse a `P` payload. Unknown header keys and extra columns are
 /// ignored; rows without a pid or with fewer than [`COLUMNS`] columns are
@@ -384,7 +384,7 @@ mod tests {
     fn parses_every_column_and_skips_short_rows() {
         let text = "sort=disk\nkeys=cpu,mem,disk,energy,time,later\nenergy=est\nprocs=412\nunreadable=3\nwindow=2.00\ninterval=4\ne12span=3600\nfuture=1\n\n\
             7\troot\t12.5\t2048\t10\t20\t30\t40\t1.250\tsrv\tsrv -p 80\t1\tR\t4\t3.50\t100\t200\t300\t400\t5.5\t60\tsys,disp\t1797000000123\t7\t9\tnext\n\
-            8\t-\t-\t-\t-\t-\t-\t-\t-\tz\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
+            8\t-\t-\t-\t-\t-\t-\t-\t-\tz\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
             9\tme\t0.0\t1\n\
             x\tbad row\n";
         let p = parse(text.as_bytes()).unwrap();

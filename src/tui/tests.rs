@@ -1109,9 +1109,13 @@ fn a_daemon_of_another_protocol_says_to_upgrade_it() {
         std::io::Write::write_all(&mut s, &[2, 0, 0, 0, b'A', 0]).unwrap();
     });
     st.hosts[0].addr = path.clone();
+    // sampling here as before, while no daemon answered
+    st.start_local();
+    st.local_sample(false);
+    assert!(st.have_data);
     st.connect_host();
     t.join().unwrap();
-    assert!(st.conn.is_none() && st.local.is_none());
+    assert!(st.conn.is_none() && st.local.is_none() && !st.have_data);
     assert_eq!(st.version_err, Some(3));
     assert!(st.status.contains("protocol 3") && st.status.contains("upgrade bedside on the daemon's host"), "{}", st.status);
     assert_eq!(st.reconnect_at_ns, 0, "no retry on its own");

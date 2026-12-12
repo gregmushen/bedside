@@ -38,6 +38,9 @@ pub fn status(cfg: &Config) -> io::Result<()> {
             }
             daemon_info = Some(info);
         }
+        Err(e) if crate::proto::is_version_error(&e) => {
+            let _ = writeln!(o, "daemon     running ({}), but {e}", cfg.socket);
+        }
         Err(_) => {
             let _ = writeln!(o, "daemon     not running (no answer on {})", cfg.socket);
         }
@@ -127,7 +130,13 @@ fn storage_note(daemon_info: Option<&str>) -> Option<String> {
 /// `bedside reload`: the local daemon re-reads `[retention]` and `[budget]`
 /// (as SIGHUP does; the request is refused over TCP).
 pub fn reload(cfg: &Config) -> io::Result<()> {
-    let mut cn = crate::proto::open(&cfg.socket).map_err(|e| io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket)))?;
+    let mut cn = crate::proto::open(&cfg.socket).map_err(|e| {
+        if crate::proto::is_version_error(&e) {
+            io::Error::new(e.kind(), format!("{}: {e}", cfg.socket))
+        } else {
+            io::Error::new(e.kind(), format!("no daemon on {}: {e}", cfg.socket))
+        }
+    })?;
     let mut b = Vec::new();
     proto::simple(&mut b, proto::req::RELOAD);
     let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {}", crate::proto::conn_why(&e))))?;
@@ -149,7 +158,15 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     // the daemon's own figures and config file, when it serves them
     let mut daemon: Option<(crate::proto::Conn, bool)> = None;
     let mut input = None;
-    if let Ok(mut cn) = crate::proto::open(&cfg.socket) {
+    let opened = crate::proto::open(&cfg.socket);
+    // a daemon of another version runs there: neither ask it nor write
+    // its config file behind its back
+    if let Err(e) = &opened
+        && crate::proto::is_version_error(e)
+    {
+        return Err(io::Error::new(e.kind(), format!("{}: {e}", cfg.socket)));
+    }
+    if let Ok(mut cn) = opened {
         let mut b = Vec::new();
         proto::simple(&mut b, proto::req::INFO);
         let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();

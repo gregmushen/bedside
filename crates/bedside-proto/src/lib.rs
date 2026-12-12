@@ -93,8 +93,8 @@ pub fn sane_time(t: i64) -> bool {
 pub mod req {
     /// no payload: the daemon's info (answer `I`)
     pub const INFO: u8 = b'i';
-    /// u8 flags (none defined yet: 0): live samples (answer `D`, then `L`
-    /// every sample; see [`crate::encode_subscribe`])
+    /// no payload: live samples (answer `D`, then `L` every sample; see
+    /// [`crate::encode_subscribe`])
     pub const SUBSCRIBE: u8 = b's';
     /// history (answer `C`; see [`crate::encode_query`])
     pub const QUERY: u8 = b'c';
