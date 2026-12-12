@@ -210,7 +210,7 @@ Crates it depends on:
   feature).
 
 Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
-and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
+and the macOS framework bindings. [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md)
 explains why.
 
 Development uses the same commands as CI: `cargo fmt --all --check`,

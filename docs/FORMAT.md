@@ -545,7 +545,7 @@ rule still exists goes on (cleared if its series does not come back within
 
 ## Size
 
-Measured sizes are in [DEV-NOTES.md](DEV-NOTES.md#storage-size). The
+Measured sizes are in [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#storage-size). The
 reasoning behind the encoding was written with the original Zig
 implementation, in
 [testlangs/zig/docs/DEV-NOTES.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/zig/docs/DEV-NOTES.md#storage-size).
