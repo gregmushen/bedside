@@ -2518,7 +2518,7 @@ last 2 s sample (they are own counters only), processes that leave the
 tree (reparented to launchd), per-process GPU (IOAccelerator `AppUsage`
 is undocumented, 1.4 ms a read). Linux is unchanged.
 
-Daemon cost (docs/DEV-NOTES.md, "macOS job tracking cost"; M1 Pro, about
+Daemon cost (testlangs/rust/docs/DEV-NOTES.md, "macOS job tracking cost"; M1 Pro, about
 1,040 processes, 300 s side by side): jobs off 0.153% of a core, on with
 no leases 0.150%, with 3 or 10 leases 0.187% (+0.034 points; Linux's
 cgroup tracking costs about +0.04). The snapshot is 0.5 ms cold and is

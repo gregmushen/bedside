@@ -9,13 +9,33 @@ use crate::proto::{self, check_query, req, resp};
 use crate::{elog, procs, sys};
 use std::net::{IpAddr, Ipv4Addr};
 
-/// A `[api] proc_args` / `agent_details` setting: "all", "none", or
-/// "local" (the default: the Unix socket only, not TCP clients).
-fn disclose(setting: &str, tcp: bool) -> bool {
+/// What the `[api]` disclosure settings (`proc_args`, `proc_env`,
+/// `agent_details`) know of a connection: from the session it actually
+/// negotiated, not from the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Session {
+    /// the local socket or named pipe (the CLI, the TUI, `connect --stdio`)
+    pub(super) local: bool,
+    /// TCP, authenticated with a token (false: `auth = "off"`)
+    pub(super) authenticated: bool,
+    /// TCP, over an encrypted (Noise) session, which only a token sets up
+    pub(super) encrypted: bool,
+}
+
+/// Whether a disclosure setting gives the session `s` its details:
+/// "auto" (the default) to local clients and to authenticated, encrypted
+/// TCP clients; "local" to local clients; "all" to everyone; "none" to no
+/// one. `env` (`proc_env`): "all" still keeps environment variables from
+/// a client that has not authenticated, as they hold secrets more often
+/// than command lines do. An unknown value (the config refuses them) is
+/// "auto".
+pub(super) fn disclose(setting: &str, s: Session, env: bool) -> bool {
+    let Session { local, authenticated, encrypted } = s;
     match setting {
-        "all" => true,
+        "all" => local || authenticated || !env,
         "none" => false,
-        _ => !tcp,
+        "local" => local,
+        _ => local || (authenticated && encrypted),
     }
 }
 
@@ -114,11 +134,17 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
 /// `[api] encrypt` for auth mode `mode`. Encryption is keyed by the
 /// client tokens, so it needs auth = "required"; "required" in a build
 /// without the `encrypt` feature is an error, not a silent fallback to
-/// plain TCP (features::fit_config turned "on" off with a warning).
+/// plain TCP (features::fit_config turned "on" off, with a warning when
+/// it was written out). The default "on" is inert where it cannot work:
+/// off without tokens or the feature, never an error.
 pub fn encrypt_setup(cfg: &Config, mode: Mode) -> Result<auth::Encrypt, String> {
     let e = cfg.encrypt;
     if e == auth::Encrypt::Off {
         return Ok(e);
+    }
+    if !cfg.encrypt_set {
+        let can = cfg!(feature = "encrypt") && mode == Mode::Required;
+        return Ok(if can { e } else { auth::Encrypt::Off });
     }
     if !cfg!(feature = "encrypt") {
         return Err(format!("[api] encrypt = \"{}\": this bedside was built without the encrypt feature", e.name()));
@@ -155,7 +181,7 @@ impl Daemon<'_> {
     /// Answer a process request. A cold start (nobody asked in the last
     /// 10 s) scans once and answers without rates (window=0); clients ask
     /// again a second later. The daemon never sleeps for a client.
-    fn answer_procs(&mut self, tcp: bool, payload: &[u8], out: &mut Vec<u8>) {
+    fn answer_procs(&mut self, session: Session, payload: &[u8], out: &mut Vec<u8>) {
         let mut r = Reader::new(payload);
         let kraw = r.byte().unwrap_or(0);
         let n = r.u16le().unwrap_or(20);
@@ -177,7 +203,7 @@ impl Daemon<'_> {
             self.procs.scan(now, mean);
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
-        let args = disclose(&self.cfg.proc_args, tcp);
+        let args = disclose(&self.cfg.proc_args, session, false);
         text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write(s, procs::Opts { key, n: (n as usize).max(1), args }));
     }
 
@@ -412,7 +438,7 @@ impl Daemon<'_> {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let groups = r.byte().unwrap_or(0) & proto::JOBS_GROUPS != 0;
-                let details = disclose(&self.cfg.agent_details, self.clients[ci].tcp);
+                let details = disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
                 text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &mut self.jobs {
                     Some(j) => {
                         let links = crate::links::agents_for_jobs(self.agents.as_mut(), j, sys::now(), details);
@@ -431,15 +457,15 @@ impl Daemon<'_> {
                 proto::encode_result_compact(out, &j.series(key), None);
             }
             req::PROCS => {
-                let tcp = self.clients[ci].tcp;
-                self.answer_procs(tcp, payload, out);
+                let session = self.clients[ci].session();
+                self.answer_procs(session, payload, out);
             }
             req::AGENTS => {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let flags = r.byte().unwrap_or(0);
                 let days = r.u16le().unwrap_or(0);
-                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
+                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
                 let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
                 text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags, days));
@@ -452,11 +478,11 @@ impl Daemon<'_> {
                 });
             }
             req::LISTENING => {
-                let tcp = self.clients[ci].tcp;
-                let args = disclose(&self.cfg.proc_args, tcp);
+                let session = self.clients[ci].session();
+                let args = disclose(&self.cfg.proc_args, session, false);
                 let names = proto::listening::decode_request(payload).map_err(|_| "Corrupt")?;
-                // environments as command lines, but never over TCP
-                let env_ok = args && !tcp;
+                // only the variables asked for, where proc_env allows
+                let env_ok = disclose(&self.cfg.proc_env, session, true);
                 let got = self.listening.collect_with(args, if env_ok { &names } else { &[] });
                 let mut l = got.map_err(|e| {
                     elog!("listening sockets: {e}");
@@ -480,9 +506,30 @@ impl Daemon<'_> {
                 elog!("{m}");
                 text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
             }
+            // the host's files and its config file: never from the network
+            #[cfg(feature = "storage")]
+            req::STORAGE => {
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let f = self.storage_facts();
+                text_frame(&mut self.text_buf, out, resp::STORAGE, |s| proto::storage::write(s, &f));
+            }
+            #[cfg(feature = "storage")]
+            req::SET_STORAGE => {
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let set = proto::storage::decode_set(payload).map_err(|_| "Corrupt")?;
+                let m = self.set_storage(&set)?;
+                elog!("storage settings set: {m}");
+                text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
+            }
             req::ALERTS => {
                 let a = self.alerts.as_ref().ok_or(proto::err::NO_ALERTS)?;
-                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now()));
+                // waiting sessions' places and titles as agent details
+                let details = disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
+                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now(), details));
             }
             _ => return Err("UnknownRequest"),
         }
@@ -500,6 +547,48 @@ mod tests {
     use std::io::{Read, Write};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// The disclosure rule: "auto" gives the details to local clients and
+    /// to authenticated, encrypted TCP clients; "local", "all" and "none"
+    /// keep their meaning; environments never go to a client that has not
+    /// authenticated.
+    #[test]
+    fn disclosure_by_setting_and_session() {
+        let ses = |local, authenticated, encrypted| Session { local, authenticated, encrypted };
+        // local; TCP auth off; TCP token in the clear; TCP token encrypted
+        let sessions = [ses(true, false, false), ses(false, false, false), ses(false, true, false), ses(false, true, true)];
+        for (setting, details, env) in [
+            ("auto", [true, false, false, true], [true, false, false, true]),
+            ("local", [true, false, false, false], [true, false, false, false]),
+            ("all", [true, true, true, true], [true, false, true, true]),
+            ("none", [false; 4], [false; 4]),
+            // refused by the config; the safe reading if it got here
+            ("bogus", [true, false, false, true], [true, false, false, true]),
+        ] {
+            let got: Vec<bool> = sessions.iter().map(|&s| disclose(setting, s, false)).collect();
+            assert_eq!(got, details, "{setting}");
+            let got: Vec<bool> = sessions.iter().map(|&s| disclose(setting, s, true)).collect();
+            assert_eq!(got, env, "{setting} (proc_env)");
+        }
+    }
+
+    /// A connection's [`Session`] comes from what it negotiated: TCP
+    /// without a token, after the plain handshake (the encrypted one is
+    /// tested end to end, tests/disclosure_api.rs).
+    #[test]
+    fn session_follows_the_handshake() {
+        let ses = |local, authenticated, encrypted| Session { local, authenticated, encrypted };
+        let (_root, cfg) = test_cfg("dpeer");
+        let mut d = test_daemon(&cfg);
+        let _c = attach(&mut d);
+        assert_eq!(d.clients[0].session(), ses(true, false, false));
+        d.clients[0].tcp = true;
+        assert_eq!(d.clients[0].session(), ses(false, false, false));
+        d.clients[0].user = "laptop".into();
+        assert_eq!(d.clients[0].session(), ses(false, true, false));
+        d.clients[0].gate = Gate::Pending;
+        assert_eq!(d.clients[0].session(), ses(false, false, false), "not through the gate");
+    }
 
     /// `p` scans on demand (rates on a later request), falls back to cpu for
     /// an unknown key, sends command lines only where proc_args allows; `n`
@@ -581,7 +670,8 @@ mod tests {
             assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
             assert!(!me.name.is_empty());
             assert_eq!((ls.env, me.env.as_ref()), (proto::listening::EnvStatus::NotAsked, None));
-            // environment variables: as command lines, but never over TCP
+            // environment variables (proc_env = "auto"): local clients
+            // only here (the TCP client has not authenticated)
             let mut b = Vec::new();
             proto::listening::encode_request(&mut b, &["PATH"]);
             c.write_all(&b).unwrap();
@@ -590,7 +680,7 @@ mod tests {
             assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
             let ls = proto::listening::parse(&body).unwrap();
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
-            let want_env = want_args && !tcp;
+            let want_env = !tcp;
             use proto::listening::EnvStatus;
             let want = if !want_env {
                 EnvStatus::Withheld
@@ -1225,11 +1315,18 @@ mod tests {
 
     // ------------------------------------------------------ encryption
 
-    /// `[api] encrypt` needs auth and the feature; off is always fine.
+    /// `[api] encrypt` written out needs auth and the feature; off is
+    /// always fine, and so is the default "on", inert where it cannot work.
     #[test]
     #[cfg(feature = "net")]
     fn encrypt_setup_needs_auth_and_the_feature() {
         let (_root, mut cfg) = test_cfg("dencset");
+        assert_eq!((cfg.encrypt, cfg.encrypt_set), (auth::Encrypt::On, false), "the default");
+        assert_eq!(encrypt_setup(&cfg, Mode::Off), Ok(auth::Encrypt::Off));
+        let dflt = if cfg!(feature = "encrypt") { auth::Encrypt::On } else { auth::Encrypt::Off };
+        assert_eq!(encrypt_setup(&cfg, Mode::Required), Ok(dflt));
+        cfg.encrypt_set = true;
+        cfg.encrypt = auth::Encrypt::Off;
         assert_eq!(encrypt_setup(&cfg, Mode::Off), Ok(auth::Encrypt::Off));
         for e in [auth::Encrypt::On, auth::Encrypt::Required] {
             cfg.encrypt = e;
@@ -1243,6 +1340,7 @@ mod tests {
         // a daemon that would serve plain TCP against its config does not start
         let (_root, mut cfg) = auth_daemon("dencset2", "off");
         cfg.encrypt = auth::Encrypt::Required;
+        cfg.encrypt_set = true;
         assert!(Daemon::new(&cfg).is_err());
     }
 
@@ -1275,6 +1373,7 @@ mod tests {
         fn daemon(tag: &str, enc: Encrypt) -> (crate::store::TmpDir, Config) {
             let (root, mut cfg) = auth_daemon(tag, "required");
             cfg.encrypt = enc;
+            cfg.encrypt_set = true;
             (root, cfg)
         }
 
@@ -1336,7 +1435,7 @@ mod tests {
         /// What a client of bedside-client 0.3.0 (or bedside before the
         /// encrypt feature) sends: an `a` without caps, then `h`.
         fn old_client() -> Handshake {
-            Handshake::with_key(Some(key()))
+            Handshake::with_key(Some(key())).with_encrypt(Encrypt::Off)
         }
 
         /// Every pairing of old and new clients and daemons, and the three
@@ -1354,6 +1453,9 @@ mod tests {
                     Required => assert!(matches!(r, Err(ConnError::Auth(AuthError::EncryptRequired))), "{r:?}"),
                     _ => assert!(!r.unwrap()),
                 }
+                // a new client with no setting: encrypted where offered
+                let r = session(&mut d, &format!("100.64.8.{k}"), Handshake::with_key(Some(key())));
+                assert_eq!(r.unwrap(), denc != Off, "default client, daemon {denc:?}");
                 for (j, cenc) in [Off, On, Required].into_iter().enumerate() {
                     let ip = format!("100.64.{}.{}", 3 + k, j);
                     let r = session(&mut d, &ip, new_client(cenc));

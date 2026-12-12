@@ -1,0 +1,1326 @@
+//! The storage planner behind the TUI's storage page, `bedside storage`
+//! and the daemon's own settings: one total size per machine, split over
+//! the categories a budget trims (docs/STORAGE.md, "One total per
+//! machine"). Everything here is a pure function of [`Input`] (what the
+//! host's files and filesystem look like) and a [`Choice`] (the total and
+//! any row the user set by hand).
+//!
+//! - **Notches.** The total moves along [`NOTCHES`] (50M to 50G, then no
+//!   limit), with the recommended notch as "auto"; a row's own budget
+//!   along [`ROW_BUDGETS`], its retention along [`ret_notches`], each with
+//!   "auto" (the planner's) where the planner's value falls.
+//! - **Recommendation** ([`recommend`]): the size the history needs at
+//!   the default retention (`need`, from each category's growth per day),
+//!   and what the data directory's filesystem can spare (`cap`: 2% of its
+//!   size or 10% of its free space, whichever is less). The recommended
+//!   notch is the smallest that holds `need` plus 10%, or the largest at
+//!   most `cap` when that is smaller; never below the first notch. It is
+//!   the total when `[budget] total` is "auto" or absent (the default).
+//! - **Retention** ([`plan`]): with a total above what the default
+//!   retention needs, every retention the planner owns grows by one factor
+//!   (the same multiple of its default for each tier, up to
+//!   [`CEILING_DAYS`]) until the history settles at the total less 10%.
+//!   Below it the retention stays at the default and the budgets shorten
+//!   the history (the split).
+//! - **Split** ([`plan`]): rows set by hand keep their budget (scaled down
+//!   alike when together they exceed the total); the rest share what is
+//!   left. When it holds every category's steady size at its retention,
+//!   they get no budget of their own (the total is the only limit).
+//!   Otherwise each first gets a floor ([`FLOOR_DAYS`] of history), then
+//!   the rest goes in [`KEEP_ORDER`]: 15m, jobs, 1m, raw. So a smaller
+//!   total shortens raw history first, then 1m, then jobs, and 15m last:
+//!   the 1-second samples are the costliest per day and the 1-minute
+//!   rollups still cover the times they lose, while the 15-minute rollups
+//!   are the cheapest and the only record of the oldest times.
+//! - **Effect**: each row's history is its budget over its growth per day,
+//!   at most its retention; [`deletions`] says what the new settings would
+//!   delete at once (time retention, then the budgets, by the daemon's own
+//!   rule in [`crate::budget::plan`]).
+//! - **What the daemon applies** ([`resolve`]): the plan of its config's
+//!   settings, at start, on reload and daily. A retention of the
+//!   planner's under a total is not a time limit: its files go only when
+//!   the total needs the room (oldest past its retention first, by the
+//!   budget rule), or past the tier's ceiling. So a total that shrinks, or
+//!   growth that speeds up, deletes no more than the total requires.
+//!
+//! Growth not measured yet (a new install) is estimated from raw's
+//! ([`ESTIMATE_RATIO`]) or, without that, from [`TYPICAL_RAW_PER_DAY`].
+use crate::budget::{self, Budgets, Cat, DataFile, NAMES, Usage};
+use crate::config::{Storage, StorageAuto};
+use crate::proto::storage as wire;
+use crate::sys;
+use std::path::{Path, PathBuf};
+
+pub const DAY: i64 = 86400;
+const MB: u64 = 1 << 20;
+const GB: u64 = 1 << 30;
+
+/// The total's notches; index `NOTCHES.len()` is "no limit".
+pub const NOTCHES: [u64; 10] = [50 * MB, 100 * MB, 250 * MB, 500 * MB, GB, 2 * GB, 5 * GB, 10 * GB, 20 * GB, 50 * GB];
+/// The slider position of "no limit".
+pub const NO_LIMIT: usize = NOTCHES.len();
+/// A row's own budget; past the last is "off" (no budget of its own).
+pub const ROW_BUDGETS: [u64; 15] = [MB, 2 * MB, 5 * MB, 10 * MB, 25 * MB, 50 * MB, 100 * MB, 250 * MB, 500 * MB, GB, 2 * GB, 5 * GB, 10 * GB, 20 * GB, 50 * GB];
+/// Days of history each row keeps before the next row in [`KEEP_ORDER`]
+/// gets more (raw, 1m, 15m, jobs).
+pub const FLOOR_DAYS: [i64; 4] = [7, 90, 365, 30];
+/// The order the space past the floors goes in: 15m, jobs, 1m, raw. A
+/// total too small for everything cuts from the end: raw first.
+pub const KEEP_ORDER: [usize; 4] = [2, 3, 1, 0];
+/// The longest retention the planner gives each row (raw 1 y, 1m 10 y,
+/// 15m 50 y, jobs 5 y): past a year the 1-minute rollups say what raw
+/// would, and 50 years of 15-minute rollups is all of a machine's life.
+pub const CEILING_DAYS: [i64; 4] = [365, 3650, 18250, 1825];
+/// Headroom over the need at default retention the recommendation keeps,
+/// and under the total the planner's retention fills.
+pub const HEADROOM: f64 = 1.1;
+/// Raw growth per day assumed before any is measured: the Rust port's
+/// DEV-NOTES (bedside-testlangs, testlangs/rust/docs) has 1.3 MB
+/// (macOS, a sample every 2 s) to 3.1 MB (a Linux box with a GPU).
+pub const TYPICAL_RAW_PER_DAY: f64 = 3.0 * MB as f64;
+/// Growth per day of each category as a share of raw's, for those not
+/// measured yet (1m ≈ 316 KB/day against raw's 3.1 MB in the port's DEV-NOTES; 15m
+/// has a fifteenth of 1m's buckets). Jobs depend on the jobs run: none.
+pub const ESTIMATE_RATIO: [f64; 4] = [1.0, 0.1, 0.007, 0.0];
+
+/// Retention notches of a row, in days.
+pub fn ret_notches(c: usize) -> &'static [i64] {
+    match c {
+        0 => &[1, 3, 7, 14, 30, 90, 180, 365],
+        1 => &[7, 14, 30, 90, 180, 365, 730, 1825, 3650],
+        2 => &[30, 90, 180, 365, 730, 1825, 3650, 18250],
+        _ => &[7, 14, 30, 90, 180, 365, 730, 1825],
+    }
+}
+
+/// The default retentions (seconds): raw, 1m, 15m, jobs.
+pub fn default_retention() -> [i64; 4] {
+    Storage::of(&crate::config::Config::default()).retention
+}
+
+/// The data directory's filesystem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fs {
+    pub mount: String,
+    pub size: u64,
+    pub free: u64,
+}
+
+/// What the planner knows of a host.
+#[derive(Clone, Debug)]
+pub struct Input {
+    pub now: i64,
+    pub data_dir: String,
+    /// the config file a change is written to ("" unknown)
+    pub config: String,
+    pub fs: Option<Fs>,
+    /// raw, 1m, 15m, jobs, total: use, growth, and the settings in use
+    /// (the planner's resolved: the total and retention the daemon applies)
+    pub usage: [Usage; 5],
+    /// each category's files (None: not known, as over TCP)
+    pub cats: Option<[Cat; 4]>,
+    /// which settings are the planner's ([`StorageAuto`])
+    pub marks: StorageAuto,
+}
+
+impl Input {
+    /// The settings in use.
+    pub fn current(&self) -> Storage {
+        Storage {
+            retention: std::array::from_fn(|c| self.usage[c].retention),
+            budgets: Budgets { cat: std::array::from_fn(|c| self.usage[c].budget), total: self.usage[4].budget },
+        }
+    }
+
+    /// The retention the time pass applies to the settings in use
+    /// ([`time_retention`]).
+    pub fn current_time(&self) -> [i64; 4] {
+        time_retention(&self.current().retention, &self.marks.retention, self.usage[4].budget)
+    }
+
+    /// Measured here: the files under `data_dir`, its filesystem, and the
+    /// settings `st` (those in use) whose owners `marks` gives.
+    pub fn gather(data_dir: &Path, config: &Path, st: &Storage, marks: StorageAuto, now: i64) -> Input {
+        let mut tiers = crate::store::Tiers::default();
+        for (t, r) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
+            t.retention = r;
+        }
+        let cats = budget::scan(data_dir, &tiers, st.retention[3], now);
+        let usage = budget::usage_of(&cats, &st.budgets, now);
+        let fs = sys::fs_space(data_dir).map(|(mount, size, free)| Fs { mount, size, free });
+        Input { now, data_dir: data_dir.to_string_lossy().into_owned(), config: config.to_string_lossy().into_owned(), fs, usage, cats: Some(cats), marks }
+    }
+
+    /// From what a daemon's info says (`store.*`): no files, no
+    /// filesystem (a TCP client gets no more). `total_auto`: its
+    /// `store.limit` is "auto".
+    pub fn from_usage(usage: [Usage; 5], total_auto: bool, now: i64) -> Input {
+        // the marks are not known: a budget is the planner's (as a missing line is)
+        let marks = StorageAuto { total: total_auto, ..StorageAuto::default() };
+        Input { now, data_dir: String::new(), config: String::new(), fs: None, usage, cats: None, marks }
+    }
+
+    /// The settings in use set to `st` (the files' retention too).
+    fn set_current(&mut self, st: &Storage) {
+        for c in 0..4 {
+            self.usage[c].retention = st.retention[c];
+            self.usage[c].budget = st.budgets.cat[c];
+        }
+        self.usage[4].budget = st.budgets.total;
+        if let Some(cats) = &mut self.cats {
+            for (c, cat) in cats.iter_mut().enumerate() {
+                cat.retention = st.retention[c];
+            }
+        }
+    }
+
+    /// The `V` answer for this input.
+    pub fn to_facts(&self) -> wire::Facts {
+        let mut f = wire::Facts::default();
+        f.now = self.now;
+        f.data_dir.clone_from(&self.data_dir);
+        f.config.clone_from(&self.config);
+        if let Some(fs) = &self.fs {
+            f.mount.clone_from(&fs.mount);
+            f.fs_size = Some(fs.size);
+            f.fs_free = Some(fs.free);
+        }
+        let cat = |u: &Usage, total: bool| {
+            let mut c = wire::Category::default();
+            c.bytes = u.bytes;
+            c.per_day = u.per_day.map(|d| d.round() as u64);
+            c.retention = if total { 0 } else { u.retention };
+            c.budget = u.budget;
+            c.files = u.files as u64;
+            c
+        };
+        f.categories = std::array::from_fn(|i| cat(&self.usage[i], false));
+        f.total = cat(&self.usage[4], true);
+        f.auto = self.marks.budget;
+        f.retention_auto = self.marks.retention;
+        f.total_auto = self.marks.total;
+        if let Some(cats) = &self.cats {
+            for (i, c) in cats.iter().enumerate() {
+                for x in &c.files {
+                    let mut w = wire::File::default();
+                    w.category = i;
+                    w.start = x.start;
+                    w.end = x.end;
+                    w.size = x.size;
+                    w.keep = x.keep;
+                    f.files.push(w);
+                }
+            }
+        }
+        f
+    }
+
+    /// A `V` answer as an input.
+    pub fn from_facts(f: &wire::Facts) -> Input {
+        let u = |c: &wire::Category| Usage {
+            files: c.files as usize,
+            bytes: c.bytes,
+            oldest: 0,
+            per_day: c.per_day.map(|d| d as f64),
+            retention: c.retention,
+            budget: c.budget,
+        };
+        let mut usage: [Usage; 5] = std::array::from_fn(|i| u(f.categories.get(i).unwrap_or(&f.total)));
+        let spans = [3600, DAY, 7 * DAY, DAY];
+        let mut cats: [Cat; 4] =
+            std::array::from_fn(|i| Cat { name: NAMES[i], dir: PathBuf::new(), span: spans[i], retention: usage[i].retention, files: Vec::new() });
+        for x in &f.files {
+            if let Some(c) = cats.get_mut(x.category) {
+                c.files.push(DataFile { name: String::new(), start: x.start, end: x.end, size: x.size, keep: x.keep });
+            }
+        }
+        for c in &mut cats {
+            c.files.sort_by_key(|x| x.start);
+        }
+        for (i, c) in cats.iter().enumerate() {
+            usage[i].oldest = c.files.first().map_or(0, |x| x.start);
+        }
+        let fs = f.fs_size.map(|size| Fs { mount: f.mount.clone(), size, free: f.fs_free.unwrap_or(0) });
+        let marks = StorageAuto { total: f.total_auto, budget: f.auto, retention: f.retention_auto };
+        Input { now: f.now, data_dir: f.data_dir.clone(), config: f.config.clone(), fs, usage, cats: Some(cats), marks }
+    }
+
+    /// Growth per day of each row, and whether it is an estimate.
+    pub fn rates(&self) -> [(f64, bool); 4] {
+        let raw = self.usage[0].per_day;
+        std::array::from_fn(|c| match self.usage[c].per_day {
+            Some(d) => (d, false),
+            None => (raw.unwrap_or(TYPICAL_RAW_PER_DAY) * ESTIMATE_RATIO[c], ESTIMATE_RATIO[c] > 0.0),
+        })
+    }
+}
+
+/// The settings a daemon applies, from its config's `conf` and `marks`:
+/// the files under `data_dir` measured, the planner's settings planned
+/// ([`plan`]). The input comes back with them as the settings in use.
+pub fn resolve(data_dir: &Path, config: &Path, conf: &Storage, marks: StorageAuto, now: i64) -> (Input, Resolved) {
+    let mut input = Input::gather(data_dir, config, conf, marks, now);
+    let choice = Choice::configured(conf, marks);
+    let p = plan(&input, &choice);
+    let st = p.effective();
+    input.set_current(&st);
+    let r = Resolved { st, time: p.time(), auto: marks, rec: recommend(&input) };
+    (input, r)
+}
+
+/// What [`resolve`] gives a daemon.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Resolved {
+    /// the total, budgets and retention in use (the retention weighs
+    /// `total`, and queries pick a tier by it)
+    pub st: Storage,
+    /// the retention the time pass deletes by ([`time_retention`])
+    pub time: [i64; 4],
+    pub auto: StorageAuto,
+    pub rec: Rec,
+}
+
+impl Resolved {
+    /// "500M (auto)", "2G", "no limit" for logs and `status`.
+    pub fn total_text(&self) -> String {
+        let t = size_label(self.st.budgets.total);
+        if self.auto.total { format!("{t} (auto)") } else { t }
+    }
+
+    /// "raw 35 d, 1m 2.3 y (auto), …": each retention and whose it is.
+    pub fn retention_text(&self) -> String {
+        let parts: Vec<String> =
+            (0..4).map(|c| format!("{} {}{}", NAMES[c], fmt_ret(self.st.retention[c]), if self.auto.retention[c] { " (auto)" } else { "" })).collect();
+        parts.join(", ")
+    }
+}
+
+/// The retention the time pass deletes by: a retention of the planner's
+/// under a total is the tier's ceiling (the total decides, by the budget
+/// rule, weighing each tier by `retention`); others are as set.
+pub fn time_retention(retention: &[i64; 4], auto: &[bool; 4], total: Option<u64>) -> [i64; 4] {
+    std::array::from_fn(|c| if auto[c] && total.is_some() { retention[c].max(CEILING_DAYS[c] * DAY) } else { retention[c] })
+}
+
+// ---------------------------------------------------------------- notches
+
+/// The bytes "auto" stands for: the total the daemon applies when its
+/// total is auto (it re-evaluates daily), else the recommendation now.
+pub fn auto_total(input: &Input) -> u64 {
+    match input.usage[4].budget {
+        Some(b) if input.marks.total => b,
+        _ => recommend(input).bytes(),
+    }
+}
+
+/// The notch "auto" sits on: [`auto_total`]'s, or the recommended one
+/// when that is off the notches.
+pub fn auto_notch(input: &Input) -> usize {
+    let t = auto_total(input);
+    NOTCHES.iter().position(|&n| n == t).unwrap_or_else(|| recommend(input).notch)
+}
+
+/// The total: the planner's recommendation, no limit, or a size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Total {
+    Auto,
+    Off,
+    Size(u64),
+}
+
+impl Total {
+    /// The limit in bytes, the recommendation `rec` standing for auto.
+    pub fn bytes(self, rec: u64) -> Option<u64> {
+        match self {
+            Total::Auto => Some(rec),
+            Total::Off => None,
+            Total::Size(b) => Some(b),
+        }
+    }
+    fn of(v: Option<u64>) -> Total {
+        v.map_or(Total::Off, Total::Size)
+    }
+}
+
+/// The stop after (`dir > 0`) or before `cur` in `stops` (each with its
+/// place, `key`); `cur` when there is none. A value not among the stops
+/// steps to the nearest in that direction.
+fn step_stops<T: Copy + PartialEq>(stops: &[(f64, T)], cur: T, key: f64, dir: i32) -> T {
+    if let Some(i) = stops.iter().position(|s| s.1 == cur) {
+        let j = if dir > 0 { (i + 1).min(stops.len() - 1) } else { i.saturating_sub(1) };
+        return stops[j].1;
+    }
+    let found = if dir > 0 { stops.iter().find(|s| s.0 > key) } else { stops.iter().rev().find(|s| s.0 < key) };
+    found.map_or(cur, |s| s.1)
+}
+
+/// The total one stop up or down: the notches, the recommended one
+/// (`rec`) being "auto", then no limit.
+pub fn step_total(cur: Total, rec: usize, dir: i32) -> Total {
+    let mut stops: Vec<(f64, Total)> = NOTCHES.iter().enumerate().map(|(i, &n)| (n as f64, if i == rec { Total::Auto } else { Total::Size(n) })).collect();
+    stops.push((f64::INFINITY, Total::Off));
+    let key = match cur {
+        Total::Auto => NOTCHES[rec.min(NO_LIMIT - 1)] as f64,
+        Total::Off => f64::INFINITY,
+        Total::Size(v) => v as f64,
+    };
+    step_stops(&stops, cur, key, dir)
+}
+
+/// A row's own budget one stop up or down: [`ROW_BUDGETS`] up to `fit`
+/// (what the total leaves it), "auto" (None) where the planner's budget
+/// `planned` falls (in place of a size equal to it; past the sizes when
+/// it gives none), then "off" (Some(None): none of its own, by hand).
+pub fn step_row_budget(cur: Option<Option<u64>>, planned: Option<u64>, fit: Option<u64>, dir: i32) -> Option<Option<u64>> {
+    let akey = planned.map_or(f64::MAX, |p| p as f64 + 0.5);
+    let mut stops: Vec<(f64, Option<Option<u64>>)> =
+        ROW_BUDGETS.iter().filter(|&&b| fit.is_none_or(|f| b <= f) && Some(b) != planned).map(|&b| (b as f64, Some(Some(b)))).collect();
+    stops.push((akey, None));
+    stops.push((f64::INFINITY, Some(None)));
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let key = match cur {
+        None => akey,
+        Some(None) => f64::INFINITY,
+        Some(Some(v)) => v as f64,
+    };
+    step_stops(&stops, cur, key, dir)
+}
+
+/// A row's retention one stop up or down (seconds): its notches, with
+/// "auto" (None) where the planner's retention `planned` falls (in place
+/// of a notch equal to it).
+pub fn step_retention(c: usize, cur: Option<i64>, planned: i64, dir: i32) -> Option<i64> {
+    let akey = planned as f64 + 0.5;
+    let mut stops: Vec<(f64, Option<i64>)> = ret_notches(c).iter().filter(|&&d| d * DAY != planned).map(|d| ((d * DAY) as f64, Some(d * DAY))).collect();
+    stops.push((akey, None));
+    stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let key = cur.map_or(akey, |v| v as f64);
+    step_stops(&stops, cur, key, dir)
+}
+
+/// Where `v` bytes sit on the slider: 0 at the first notch, `NO_LIMIT`
+/// for no limit, in between on a log scale between neighbouring notches.
+pub fn slider_pos(v: Option<f64>) -> f64 {
+    let Some(v) = v else { return NO_LIMIT as f64 };
+    if !(v > NOTCHES[0] as f64) {
+        return 0.0;
+    }
+    for i in 0..NOTCHES.len() - 1 {
+        let (a, b) = (NOTCHES[i] as f64, NOTCHES[i + 1] as f64);
+        if v <= b {
+            return i as f64 + (v / a).ln() / (b / a).ln();
+        }
+    }
+    // past the last notch: towards "no limit", never on it
+    let last = NOTCHES[NO_LIMIT - 1] as f64;
+    (NO_LIMIT - 1) as f64 + ((v / last).ln() / 2.5f64.ln()).min(0.8)
+}
+
+/// The notch `total` is on, if it is on one (auto: the recommended).
+pub fn notch_of(total: Total, rec: usize) -> Option<usize> {
+    match total {
+        Total::Auto => Some(rec),
+        Total::Off => Some(NO_LIMIT),
+        Total::Size(t) => NOTCHES.iter().position(|&n| n == t),
+    }
+}
+
+/// The total on notch `i`: the recommended one is auto.
+pub fn total_at(i: usize, rec: usize) -> Total {
+    match NOTCHES.get(i) {
+        _ if i == rec => Total::Auto,
+        Some(&n) => Total::Size(n),
+        None => Total::Off,
+    }
+}
+
+/// "50M", "1G", or "no limit".
+pub fn size_label(v: Option<u64>) -> String {
+    v.map_or("no limit".into(), budget::fmt_size)
+}
+
+/// "auto 500M", "2G", "no limit".
+pub fn total_label(t: Total, rec: u64) -> String {
+    match t {
+        Total::Auto => format!("auto {}", budget::fmt_size(rec)),
+        Total::Off => "no limit".into(),
+        Total::Size(b) => budget::fmt_size(b),
+    }
+}
+
+// ---------------------------------------------------------------- recommendation
+
+/// The recommended total and why.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rec {
+    /// index into [`NOTCHES`]
+    pub notch: usize,
+    /// bytes at the default retention, at the growth measured (or estimated)
+    pub need: f64,
+    /// some growth is estimated
+    pub estimated: bool,
+    /// what the filesystem can spare (None: not known)
+    pub cap: Option<u64>,
+    /// the notch is the cap's, below what `need` wants
+    pub capped: bool,
+}
+
+impl Rec {
+    pub fn bytes(&self) -> u64 {
+        NOTCHES[self.notch]
+    }
+}
+
+/// The recommendation (module comment).
+pub fn recommend(input: &Input) -> Rec {
+    let def = default_retention();
+    let rates = input.rates();
+    let need: f64 = (0..4).map(|c| rates[c].0 * def[c] as f64 / DAY as f64).sum();
+    let estimated = rates.iter().any(|r| r.1);
+    let want = NOTCHES.iter().position(|&n| n as f64 >= need * HEADROOM).unwrap_or(NO_LIMIT - 1);
+    let cap = input.fs.as_ref().map(|fs| (fs.size / 50).min(fs.free / 10));
+    let cap_notch = cap.map_or(NO_LIMIT - 1, |c| NOTCHES.iter().rposition(|&n| n <= c).unwrap_or(0));
+    Rec { notch: want.min(cap_notch), need, estimated, cap, capped: cap_notch < want }
+}
+
+/// "data on / (1.8 TiB, 1.2 TiB free) → 500M; at default retention it
+/// needs ~400.0 MiB".
+pub fn rec_line(input: &Input, r: &Rec) -> String {
+    let h = sys::human_bytes;
+    let to = budget::fmt_size(r.bytes());
+    let need = format!("~{}{}", h(r.need), if r.estimated { ", estimated until growth is measured" } else { "" });
+    match &input.fs {
+        Some(fs) if r.capped => {
+            format!(
+                "data on {} ({}, {} free) → {to}, what it can spare (2% of it, 10% of free); default retention needs {need}",
+                fs.mount,
+                h(fs.size as f64),
+                h(fs.free as f64)
+            )
+        }
+        Some(fs) => format!("data on {} ({}, {} free) → {to}; at default retention it needs {need}", fs.mount, h(fs.size as f64), h(fs.free as f64)),
+        None => format!("{to}: at default retention it needs {need} (the disk is read on that host itself)"),
+    }
+}
+
+// ---------------------------------------------------------------- plan
+
+/// What the user chose: the total, and each row's retention and budget
+/// when set by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Choice {
+    pub total: Total,
+    /// seconds: raw, 1m, 15m, jobs; None: the planner's
+    pub retention: [Option<i64>; 4],
+    /// a row's own budget when set by hand (Some(None): none of its own);
+    /// None: the planner's
+    pub pinned: [Option<Option<u64>>; 4],
+}
+
+impl Choice {
+    /// The settings in use, the planner's left to it ([`StorageAuto`]).
+    pub fn current(input: &Input) -> Choice {
+        let st = input.current();
+        Choice::of(&st, input.marks)
+    }
+
+    /// The settings of a config file.
+    pub fn configured(st: &Storage, marks: StorageAuto) -> Choice {
+        Choice::of(st, marks)
+    }
+
+    fn of(st: &Storage, m: StorageAuto) -> Choice {
+        Choice {
+            total: if m.total { Total::Auto } else { Total::of(st.budgets.total) },
+            retention: std::array::from_fn(|c| (!m.retention[c]).then_some(st.retention[c])),
+            pinned: std::array::from_fn(|c| (!m.budget[c]).then_some(st.budgets.cat[c])),
+        }
+    }
+
+    /// The settings in use exactly, every value as it is (what a
+    /// read-only page shows).
+    pub fn literal(input: &Input) -> Choice {
+        let st = input.current();
+        Choice { total: Total::of(st.budgets.total), retention: st.retention.map(Some), pinned: st.budgets.cat.map(Some) }
+    }
+}
+
+/// One row of a plan.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Row {
+    /// bytes per day
+    pub rate: f64,
+    pub estimated: bool,
+    /// steady size at the row's retention
+    pub need: f64,
+    /// its own budget (None: none)
+    pub budget: Option<u64>,
+    /// its budget is the planner's
+    pub auto: bool,
+    /// its budget set by hand, when it was cut to fit the total
+    pub asked: Option<u64>,
+    /// its retention, seconds
+    pub retention: i64,
+    /// its retention is the planner's
+    pub ret_auto: bool,
+    /// days of history it keeps: its budget over its growth, at most its retention
+    pub days: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    pub total: Option<u64>,
+    pub total_auto: bool,
+    pub rows: [Row; 4],
+    /// the size it settles at
+    pub steady: f64,
+    /// rows set by hand took more than the total: they were cut to fit
+    pub over: bool,
+    /// the planner's retention is this many times the default
+    pub factor: f64,
+}
+
+/// The settings in use as a plan, unchanged: every value as it is now
+/// (not replanned for today's growth), marked the planner's or not as the
+/// config file says. What a change is compared against.
+pub fn plan_now(input: &Input) -> Plan {
+    let mut p = plan(input, &Choice::literal(input));
+    for (c, r) in p.rows.iter_mut().enumerate() {
+        r.auto = input.marks.budget[c];
+        r.ret_auto = input.marks.retention[c];
+    }
+    p.total_auto = input.marks.total;
+    p
+}
+
+/// Whether `choice` writes anything: whose each setting is, the total, or
+/// a value set by hand differ from those in use. (The planner's values
+/// are the daemon's to keep up to date.)
+pub fn changes(input: &Input, choice: &Choice) -> bool {
+    let p = plan(input, choice);
+    let (st, m) = p.storage(choice);
+    if m != input.marks || choice.total != Choice::current(input).total {
+        return true;
+    }
+    (0..4).any(|c| !m.budget[c] && st.budgets.cat[c] != input.usage[c].budget || !m.retention[c] && st.retention[c] != input.usage[c].retention)
+}
+
+impl Plan {
+    /// The settings to write, and whose each is.
+    pub fn storage(&self, choice: &Choice) -> (Storage, StorageAuto) {
+        let total = match choice.total {
+            Total::Size(b) => Some(b),
+            _ => None,
+        };
+        let st = Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget), total } };
+        (st, StorageAuto { total: choice.total == Total::Auto, budget: self.rows.map(|r| r.auto), retention: self.rows.map(|r| r.ret_auto) })
+    }
+
+    /// The settings it applies (the total in bytes).
+    pub fn effective(&self) -> Storage {
+        Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget), total: self.total } }
+    }
+
+    /// The retention the time pass applies ([`time_retention`]).
+    pub fn time(&self) -> [i64; 4] {
+        time_retention(&self.rows.map(|r| r.retention), &self.rows.map(|r| r.ret_auto), self.total)
+    }
+}
+
+/// Bytes a planned budget is rounded down to: whole MiB, or KiB under 10 MiB.
+fn round_budget(b: f64) -> u64 {
+    let b = b.max(0.0) as u64;
+    let unit = if b >= 10 * MB { MB } else { 1024 };
+    (b / unit * unit).max(1024)
+}
+
+/// The retention factor and split (module comment).
+pub fn plan(input: &Input, choice: &Choice) -> Plan {
+    let total = choice.total.bytes(auto_total(input));
+    let rates = input.rates();
+    let def = default_retention();
+    // budgets set by hand, cut alike when together they exceed the total
+    let mut pinned = choice.pinned;
+    let mut asked = [None; 4];
+    if let Some(t) = total {
+        let sum: u64 = pinned.iter().filter_map(|p| p.flatten()).sum();
+        if sum > t {
+            for c in 0..4 {
+                if let Some(Some(b)) = pinned[c] {
+                    asked[c] = Some(b);
+                    pinned[c] = Some(Some(round_budget(b as f64 * t as f64 / sum as f64).min(b)));
+                }
+            }
+        }
+    }
+    // the planner's retention: its default times `f`, at most the ceiling
+    let ret_at = |c: usize, f: f64| -> f64 {
+        match choice.retention[c] {
+            Some(r) => r as f64,
+            None => (def[c] as f64 * f).min((CEILING_DAYS[c] * DAY) as f64).max(def[c] as f64),
+        }
+    };
+    let cost = |f: f64| -> f64 {
+        (0..4)
+            .map(|c| {
+                let n = rates[c].0 * ret_at(c, f) / DAY as f64;
+                match pinned[c] {
+                    Some(Some(b)) => n.min(b as f64),
+                    _ => n,
+                }
+            })
+            .sum()
+    };
+    let mut factor = 1.0;
+    if let Some(t) = total {
+        let target = t as f64 / HEADROOM;
+        let fmax = (0..4).map(|c| (CEILING_DAYS[c] * DAY) as f64 / def[c].max(1) as f64).fold(1.0, f64::max);
+        if cost(fmax) <= target {
+            factor = fmax;
+        } else if cost(1.0) < target {
+            let (mut lo, mut hi) = (1.0, fmax);
+            for _ in 0..60 {
+                let mid = (lo + hi) / 2.0;
+                if cost(mid) <= target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            factor = lo;
+        }
+    }
+    let retention: [i64; 4] = std::array::from_fn(|c| match choice.retention[c] {
+        Some(r) => r,
+        None => (ret_at(c, factor) / DAY as f64).floor() as i64 * DAY,
+    });
+    let mut rows: [Row; 4] = std::array::from_fn(|c| {
+        let (rate, estimated) = rates[c];
+        Row {
+            rate,
+            estimated,
+            need: rate * retention[c] as f64 / DAY as f64,
+            budget: None,
+            auto: pinned[c].is_none(),
+            asked: asked[c],
+            retention: retention[c],
+            ret_auto: choice.retention[c].is_none(),
+            days: 0.0,
+        }
+    });
+    let over = asked.iter().any(Option::is_some);
+    // what the rows set by hand take from the total
+    let mut avail = total.map(|t| t as f64);
+    for (c, r) in rows.iter_mut().enumerate() {
+        if let Some(b) = pinned[c] {
+            r.budget = b;
+            if let Some(a) = avail.as_mut() {
+                *a -= b.map_or(r.need, |b| r.need.min(b as f64));
+            }
+        }
+    }
+    if let Some(a) = avail {
+        let auto: Vec<usize> = (0..4).filter(|&c| rows[c].auto).collect();
+        let want: f64 = auto.iter().map(|&c| rows[c].need).sum();
+        if want > a {
+            let a = a.max(0.0);
+            let floor: [f64; 4] = std::array::from_fn(|c| rows[c].rate * (FLOOR_DAYS[c] * DAY).min(retention[c]) as f64 / DAY as f64);
+            let floors: f64 = auto.iter().map(|&c| floor[c]).sum();
+            let mut give = [0.0f64; 4];
+            if floors >= a {
+                for &c in &auto {
+                    give[c] = if floors > 0.0 { floor[c] * a / floors } else { 0.0 };
+                }
+            } else {
+                let mut left = a - floors;
+                for &c in &auto {
+                    give[c] = floor[c];
+                }
+                for c in KEEP_ORDER.into_iter().filter(|c| rows[*c].auto) {
+                    let more = (rows[c].need - floor[c]).max(0.0).min(left);
+                    give[c] += more;
+                    left -= more;
+                }
+            }
+            for &c in &auto {
+                // a row that gets all it needs is limited by the total alone
+                if give[c] < rows[c].need {
+                    rows[c].budget = Some(round_budget(give[c]));
+                }
+            }
+        }
+    }
+    // under a total the planner's retention is no time limit: its files
+    // stay until the total needs the room, so the history grows to the
+    // total, or to the ceilings when they hold less
+    let time = time_retention(&retention, &rows.map(|r| r.ret_auto), total);
+    let mut steady = 0.0;
+    for (c, r) in rows.iter_mut().enumerate() {
+        let ret_days = r.retention as f64 / DAY as f64;
+        r.days = match r.budget {
+            Some(b) if r.rate > 0.0 => (b as f64 / r.rate).min(ret_days),
+            _ => ret_days,
+        };
+        let grows = r.rate * time[c] as f64 / DAY as f64;
+        steady += r.budget.map_or(grows, |b| grows.min(b as f64));
+    }
+    if let Some(t) = total {
+        steady = steady.min(t as f64);
+    }
+    Plan { total, total_auto: choice.total == Total::Auto, rows, steady, over, factor }
+}
+
+// ---------------------------------------------------------------- deletions
+
+/// What a category loses at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Deleted {
+    pub files: usize,
+    pub bytes: u64,
+    /// the end of the newest file deleted: everything older goes
+    pub before: i64,
+}
+
+/// What the plan `p` deletes at once on top of what the settings in use
+/// would: files past its time retention ([`Plan::time`]), then whole
+/// files by the budget rule (crate::budget::plan). None without the files.
+pub fn deletions(input: &Input, p: &Plan) -> Option<[Deleted; 4]> {
+    let now_del = run_deletions(input, &input.current(), &input.current_time())?;
+    let mut out = [Deleted::default(); 4];
+    // by file, not by count: a different file can go instead of one
+    for (c, f) in run_deletions(input, &p.effective(), &p.time())?.into_iter().filter(|g| !now_del.contains(g)) {
+        out[c].files += 1;
+        out[c].bytes += f.size;
+        out[c].before = out[c].before.max(f.end);
+    }
+    Some(out)
+}
+
+/// The files `st` deletes with time retention `time`: (category, file).
+fn run_deletions(input: &Input, st: &Storage, time: &[i64; 4]) -> Option<Vec<(usize, DataFile)>> {
+    let cats = input.cats.as_ref()?;
+    let now = input.now;
+    let mut out = Vec::new();
+    let gone = |out: &mut Vec<(usize, DataFile)>, c: usize, f: &DataFile| out.push((c, f.clone()));
+    let mut left: [Cat; 4] = cats.clone();
+    for (c, cat) in left.iter_mut().enumerate() {
+        cat.retention = st.retention[c];
+        let cutoff = now.saturating_sub(time[c]);
+        // the tiers drop a chunk whose end is at or before the cutoff,
+        // jobs a file whose end is before it (store::apply_retention, jobs)
+        let (old, keep): (Vec<DataFile>, Vec<DataFile>) = cat.files.drain(..).partition(|f| if c < 3 { f.end <= cutoff } else { f.end < cutoff });
+        for f in &old {
+            gone(&mut out, c, f);
+        }
+        cat.files = keep;
+    }
+    let mut del = Vec::new();
+    budget::plan(&left, &st.budgets, now, |c, f| del.push((c, f)));
+    for (c, f) in del {
+        gone(&mut out, c, &left[c].files[f]);
+    }
+    Some(out)
+}
+
+/// "deletes 4.2 MiB older than 12 d" (empty when nothing).
+pub fn deleted_line(d: &Deleted, now: i64) -> String {
+    if d.files == 0 {
+        return String::new();
+    }
+    let age = now.saturating_sub(d.before).max(0);
+    let when = if age >= DAY { format!("{} d", age / DAY) } else { format!("{} h", (age / 3600).max(1)) };
+    format!("deletes {} older than {when}", sys::human_bytes(d.bytes as f64))
+}
+
+/// "12 d", "1.5 y", "6 h" for a history length in days.
+pub fn fmt_days(d: f64) -> String {
+    if d >= 365.0 {
+        format!("{:.1} y", d / 365.0).replace(".0 ", " ")
+    } else if d >= 1.0 {
+        format!("{} d", d.floor() as i64)
+    } else {
+        format!("{} h", (d * 24.0).floor().max(0.0) as i64)
+    }
+}
+
+/// "30 d", "2 y", "1.1 y", "90 m" for a retention in seconds.
+pub fn fmt_ret(secs: i64) -> String {
+    if secs % DAY != 0 {
+        return format!("{} m", secs / 60);
+    }
+    let d = secs / DAY;
+    if d >= 365 && d % 365 == 0 { format!("{} y", d / 365) } else { fmt_days(d as f64) }
+}
+
+/// The `u` request for writing `st` with the marks `auto`: every key, so
+/// the file ends up as planned whatever it held.
+pub fn settings(st: &Storage, auto: StorageAuto) -> wire::Settings {
+    let mut s = wire::Settings::default();
+    s.retention = st.retention.map(Some);
+    s.budget = st.budgets.cat.map(Some);
+    s.total = Some(st.budgets.total);
+    s.total_auto = auto.total;
+    s.auto = auto.budget;
+    s.retention_auto = auto.retention;
+    s
+}
+
+/// Apply a `u` request to the settings `old`: what changes, and whose
+/// each setting is (as it was for those not set).
+pub fn apply_settings(old: &Storage, old_auto: StorageAuto, s: &wire::Settings) -> (Storage, StorageAuto) {
+    let mut st = *old;
+    let mut auto = old_auto;
+    for c in 0..4 {
+        if let Some(r) = s.retention[c] {
+            st.retention[c] = r;
+            auto.retention[c] = s.retention_auto[c];
+        }
+        if let Some(b) = s.budget[c] {
+            st.budgets.cat[c] = b;
+            auto.budget[c] = s.auto[c];
+        }
+    }
+    if s.total_auto {
+        st.budgets.total = None;
+        auto.total = true;
+    } else if let Some(t) = s.total {
+        st.budgets.total = t;
+        auto.total = false;
+    }
+    (st, auto)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_796_601_600;
+
+    fn usage(per_day: [Option<f64>; 4], ret_days: [i64; 4]) -> [Usage; 5] {
+        let mut u: [Usage; 5] = Default::default();
+        for c in 0..4 {
+            u[c] = Usage { files: 0, bytes: 0, oldest: 0, per_day: per_day[c], retention: ret_days[c] * DAY, budget: None };
+        }
+        u
+    }
+
+    /// gpu-box-like growth: raw 3 MiB, 1m 300 KiB, 15m 20 KiB, jobs 40 KiB a day
+    fn host(fs: Option<(u64, u64)>) -> Input {
+        let mut i =
+            Input::from_usage(usage([Some(3.0 * MB as f64), Some(300.0 * 1024.0), Some(20.0 * 1024.0), Some(40.0 * 1024.0)], [30, 730, 3650, 180]), false, NOW);
+        i.fs = fs.map(|(size, free)| Fs { mount: "/".into(), size, free });
+        i
+    }
+
+    #[test]
+    fn notches_step_and_stop() {
+        use Total::{Auto, Off, Size};
+        // the recommended notch (500M) is auto
+        assert_eq!(step_total(Size(GB), 3, 1), Size(2 * GB));
+        assert_eq!(step_total(Size(GB), 3, -1), Auto);
+        assert_eq!(step_total(Auto, 3, -1), Size(250 * MB));
+        assert_eq!(step_total(Auto, 3, 1), Size(GB));
+        assert_eq!(step_total(Size(500 * MB), 3, 1), Size(GB), "500M set by hand sits where auto does");
+        assert_eq!(step_total(Size(50 * MB), 3, -1), Size(50 * MB), "the first notch is the least");
+        assert_eq!(step_total(Size(50 * GB), 3, 1), Off, "then no limit");
+        assert_eq!(step_total(Off, 3, 1), Off);
+        assert_eq!(step_total(Off, 3, -1), Size(50 * GB));
+        assert_eq!(step_total(Size(3 * GB), 3, 1), Size(5 * GB), "off a notch: the next one");
+        assert_eq!(step_total(Size(3 * GB), 3, -1), Size(2 * GB));
+        assert_eq!(step_total(Size(80 * GB), 3, -1), Size(50 * GB));
+        assert_eq!((total_at(3, 3), total_at(4, 3), total_at(NO_LIMIT, 3)), (Auto, Size(GB), Off));
+        // a row's budget: auto where the planner's 21M falls, off past the
+        // last size, and no size past what the total leaves (100M)
+        let b = |cur, dir| step_row_budget(cur, Some(21 * MB), Some(100 * MB), dir);
+        assert_eq!(b(None, 1), Some(Some(25 * MB)));
+        assert_eq!(b(None, -1), Some(Some(10 * MB)));
+        assert_eq!(b(Some(Some(25 * MB)), -1), None, "back down to auto");
+        assert_eq!(b(Some(Some(100 * MB)), 1), Some(None), "100M is the most that fits: then off");
+        assert_eq!(b(Some(None), -1), Some(Some(100 * MB)));
+        assert_eq!(b(Some(None), 1), Some(None));
+        assert_eq!(b(Some(Some(MB)), -1), Some(Some(MB)));
+        assert_eq!(b(Some(Some(20 * GB)), -1), Some(Some(100 * MB)), "a size past the fit steps down into it");
+        // the planner gives it none: auto after the sizes, before off
+        assert_eq!(step_row_budget(None, None, None, 1), Some(None));
+        assert_eq!(step_row_budget(None, None, None, -1), Some(Some(50 * GB)));
+        assert_eq!(step_row_budget(Some(Some(50 * GB)), None, None, 1), None);
+        // retention: auto where the planner's 73 d falls
+        let r = |cur, dir| step_retention(0, cur, 73 * DAY, dir);
+        assert_eq!(r(None, 1), Some(90 * DAY));
+        assert_eq!(r(None, -1), Some(30 * DAY));
+        assert_eq!(r(Some(90 * DAY), -1), None);
+        assert_eq!(r(Some(60 * DAY), -1), Some(30 * DAY), "a retention off the notches steps onto them");
+        assert_eq!(r(Some(365 * DAY), 1), Some(365 * DAY));
+        assert_eq!(step_retention(2, Some(3650 * DAY), 3650 * DAY, 1), None, "auto sits after an equal notch");
+        assert_eq!(step_retention(2, None, 3650 * DAY, 1), Some(18250 * DAY));
+        assert_eq!(slider_pos(Some(50.0 * MB as f64)), 0.0);
+        assert_eq!(slider_pos(Some(GB as f64)), 4.0);
+        assert!((slider_pos(Some(700.0 * MB as f64)) - 3.47).abs() < 0.01);
+        assert_eq!(slider_pos(Some(1.0)), 0.0);
+        assert_eq!(slider_pos(None), 10.0);
+        assert!(slider_pos(Some(1e15)) < 10.0);
+        assert_eq!((notch_of(Size(GB), 3), notch_of(Off, 3), notch_of(Size(3 * GB), 3), notch_of(Auto, 3)), (Some(4), Some(10), None, Some(3)));
+        assert_eq!((size_label(Some(250 * MB)), size_label(None)), ("250M".to_string(), "no limit".to_string()));
+        assert_eq!((total_label(Auto, 500 * MB), total_label(Off, 0), total_label(Size(GB), 0)), ("auto 500M".into(), "no limit".into(), "1G".into()));
+        assert_eq!(
+            (fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)),
+            ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
+        );
+        assert_eq!((fmt_ret(30 * DAY), fmt_ret(730 * DAY), fmt_ret(5400), fmt_ret(400 * DAY)), ("30 d".into(), "2 y".into(), "90 m".into(), "1.1 y".into()));
+    }
+
+    /// need at default retention: 90 + 214 + 71 + 7 ≈ 382 MiB; 10% over it
+    /// is 420 MiB, so 500M, unless the disk is small or full.
+    #[test]
+    fn the_recommendation_follows_need_and_disk() {
+        let r = recommend(&host(Some((2 << 40, 1 << 40))));
+        assert!((r.need / MB as f64 - 382.3).abs() < 0.5, "{}", r.need / MB as f64);
+        assert_eq!((r.bytes(), r.capped, r.estimated), (500 * MB, false, false));
+        assert_eq!(rec_line(&host(Some((2 << 40, 1 << 40))), &r), "data on / (2.0 TiB, 1.0 TiB free) → 500M; at default retention it needs ~382.2 MiB");
+        // a 16 GiB card: 2% is 327 MiB
+        let small = host(Some((16 * GB, 12 * GB)));
+        let r = recommend(&small);
+        assert_eq!((r.bytes(), r.capped), (250 * MB, true));
+        assert!(rec_line(&small, &r).contains("→ 250M, what it can spare"), "{}", rec_line(&small, &r));
+        // nearly full: 10% of 1 GiB free
+        assert_eq!(recommend(&host(Some((2 << 40, GB)))).bytes(), 100 * MB);
+        // hopeless: never below the first notch
+        assert_eq!(recommend(&host(Some((GB, 0)))).bytes(), 50 * MB);
+        // no filesystem known (TCP): the need alone
+        let r = recommend(&host(None));
+        assert_eq!((r.bytes(), r.cap), (500 * MB, None));
+        assert!(rec_line(&host(None), &r).starts_with("500M: at default retention it needs ~382.2 MiB"));
+        // a new install: nothing measured, typical growth
+        let fresh = Input::from_usage(usage([None; 4], [30, 730, 3650, 180]), true, NOW);
+        let r = recommend(&fresh);
+        assert!(r.estimated && r.bytes() == 500 * MB, "{r:?}");
+        assert!(rec_line(&fresh, &r).contains("estimated until growth is measured"));
+        // only raw measured: the others scale from it
+        let half = Input::from_usage(usage([Some(MB as f64), None, None, None], [30, 730, 3650, 180]), true, NOW);
+        assert_eq!(half.rates()[1], (0.1 * MB as f64, true));
+        assert_eq!(half.rates()[3], (0.0, false));
+    }
+
+    /// Every row the planner's, at `total`.
+    fn auto(total: Total) -> Choice {
+        Choice { total, retention: [None; 4], pinned: [None; 4] }
+    }
+
+    fn days(p: &Plan) -> [i64; 4] {
+        p.rows.map(|r| r.retention / DAY)
+    }
+
+    /// Past what the default retention needs (382M), the planner's
+    /// retention grows by one factor until the history settles at the
+    /// total less 10%, each tier up to its ceiling; the rows get no
+    /// budgets of their own.
+    #[test]
+    fn spare_space_extends_retention() {
+        let i = host(None);
+        // no limit: the defaults
+        let p = plan(&i, &auto(Total::Off));
+        assert_eq!((days(&p), p.factor, p.total), ([30, 730, 3650, 180], 1.0, None));
+        // 1G: 931M to fill, 382M per default's worth: ×2.44
+        let p = plan(&i, &auto(Total::Size(GB)));
+        assert!((p.factor - 2.436).abs() < 0.01, "{}", p.factor);
+        assert_eq!(days(&p), [73, 1778, 8890, 438]);
+        assert!(p.rows.iter().all(|r| r.budget.is_none() && r.auto && r.ret_auto));
+        // the planned keeps fill the total less 10%; past them files stay
+        // until the total needs the room: the history grows to the total
+        assert!(!p.over && p.steady == GB as f64, "{}", p.steady / MB as f64);
+        assert_eq!(p.rows.map(|r| r.days.round() as i64), [73, 1778, 8890, 438], "history is the whole retention");
+        // auto at a 2 TiB disk: 500M, ×1.19
+        let p = plan(&i, &auto(Total::Auto));
+        assert_eq!((p.total, p.total_auto, days(&p)), (Some(500 * MB), true, [35, 868, 4341, 214]));
+        // 2G: 1m and 15m almost at their ceilings
+        assert_eq!(days(&plan(&i, &auto(Total::Size(2 * GB)))), [146, 3556, 17780, 876]);
+        // 5G: every tier at its ceiling, settling at 2.5G (the rest is unused: a limit, not reserved)
+        let p = plan(&i, &auto(Total::Size(5 * GB)));
+        assert_eq!(days(&p), CEILING_DAYS);
+        assert!((p.steady / MB as f64 - 2591.0).abs() < 2.0, "{}", p.steady / MB as f64);
+        // what to write: the retention marked the planner's, total as set
+        let (st, m) = p.storage(&auto(Total::Size(5 * GB)));
+        assert_eq!((st.budgets.total, m), (Some(5 * GB), StorageAuto { total: false, ..StorageAuto::default() }));
+        let (st, m) = plan(&i, &auto(Total::Auto)).storage(&auto(Total::Auto));
+        assert_eq!((st.budgets.total, m.total), (None, true), "auto is written as auto, not as its size");
+        // the time pass: the ceiling for the planner's under a total (the
+        // total decides), the retention as set otherwise
+        assert_eq!(p.time(), CEILING_DAYS.map(|d| d * DAY));
+        assert_eq!(plan(&i, &auto(Total::Auto)).time(), CEILING_DAYS.map(|d| d * DAY));
+        assert_eq!(plan(&i, &auto(Total::Off)).time(), [30, 730, 3650, 180].map(|d| d * DAY));
+    }
+
+    /// Rows set by hand keep their retention and budget; the others grow
+    /// into what is left.
+    #[test]
+    fn pinned_rows_stay_and_the_rest_grow() {
+        let i = host(None);
+        let mut ch = auto(Total::Size(GB));
+        ch.retention[0] = Some(7 * DAY);
+        let p = plan(&i, &ch);
+        assert_eq!((p.rows[0].retention, p.rows[0].ret_auto), (7 * DAY, false));
+        assert!(p.rows[1].retention > 1778 * DAY, "the others take raw's room: {}", p.rows[1].retention / DAY);
+        assert_eq!(p.time()[0], 7 * DAY, "set by hand: a time limit");
+        // a budget set by hand caps its row's cost
+        let mut ch = auto(Total::Size(GB));
+        ch.pinned[1] = Some(Some(100 * MB));
+        let p = plan(&i, &ch);
+        assert_eq!((p.rows[1].budget, p.rows[1].auto), (Some(100 * MB), false));
+        assert!(p.rows[0].retention > 73 * DAY, "{}", p.rows[0].retention / DAY);
+        // below the default need the retention stays and budgets cut raw first
+        let p = plan(&i, &auto(Total::Size(350 * MB)));
+        assert_eq!((days(&p), p.factor), ([30, 730, 3650, 180], 1.0));
+        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false, false]);
+    }
+
+    /// Hand-set budgets that together exceed the total are cut alike to
+    /// fit it, and the plan says so.
+    #[test]
+    fn pinned_budgets_are_clamped_to_the_total() {
+        let i = host(None);
+        let mut ch = auto(Total::Size(500 * MB));
+        ch.pinned[0] = Some(Some(20 * GB));
+        let p = plan(&i, &ch);
+        assert!(p.over);
+        assert_eq!((p.rows[0].budget, p.rows[0].asked), (Some(500 * MB), Some(20 * GB)));
+        ch.pinned[1] = Some(Some(500 * MB));
+        let p = plan(&i, &ch);
+        let sum = p.rows[0].budget.unwrap() + p.rows[1].budget.unwrap();
+        assert!(sum <= 500 * MB && p.rows[1].budget.unwrap() >= 11 * MB, "{sum}");
+        // they fit: nothing is cut
+        ch.pinned = [Some(Some(100 * MB)), None, None, None];
+        assert!(!plan(&i, &ch).over);
+    }
+
+    /// The daemon's view: the config's settings resolved against the
+    /// files, re-evaluated as growth and the disk change.
+    #[test]
+    fn resolving_follows_the_machine() {
+        let dir = crate::store::TmpDir::new("plan-resolve");
+        let hour = NOW - NOW % 3600;
+        let raw = dir.0.join("raw");
+        sys::mkdirp(&raw).unwrap();
+        // 3 MiB a day of raw
+        for h in 0..30 {
+            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 128 << 10]).unwrap();
+        }
+        let cfg = crate::config::Config::default();
+        let conf = Storage::of(&cfg);
+        let (input, r) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, cfg.storage_auto, NOW);
+        assert!(r.auto.total && r.st.budgets.total == Some(r.rec.bytes()));
+        assert_eq!(input.current(), r.st, "the input carries what it resolved");
+        assert!(r.st.retention[0] > 30 * DAY, "spare room extends raw: {}", r.st.retention[0] / DAY);
+        assert_eq!(r.time, CEILING_DAYS.map(|d| d * DAY));
+        assert!(r.total_text().ends_with(" (auto)") && r.retention_text().starts_with("raw "), "{}", r.retention_text());
+        // twice the growth: the same disk, a bigger total
+        for h in 0..30 {
+            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 512 << 10]).unwrap();
+        }
+        let (_, r2) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, cfg.storage_auto, NOW);
+        assert!(r2.rec.need > r.rec.need * 2.0 && r2.st.budgets.total >= r.st.budgets.total, "{:?} {:?}", r.rec, r2.rec);
+        // total "off" and the retention by hand: as written, time limits
+        let marks = StorageAuto { total: false, budget: [true; 4], retention: [false; 4] };
+        let (_, r3) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, marks, NOW);
+        assert_eq!((r3.st.budgets.total, r3.st.retention, r3.time), (None, conf.retention, conf.retention));
+    }
+
+    #[test]
+    fn a_smaller_total_cuts_raw_first_then_1m() {
+        let i = host(None);
+        let p = plan(&i, &auto(Total::Size(450 * MB)));
+        assert!(p.rows.iter().all(|r| r.budget.is_none()), "450M holds 382M");
+        let p = plan(&i, &auto(Total::Size(350 * MB)));
+        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false, false], "raw loses first");
+        assert!((p.rows[0].days - 19.0).abs() < 1.0, "{}", p.rows[0].days);
+        let p = plan(&i, &auto(Total::Size(250 * MB)));
+        assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, true, false, false]);
+        assert_eq!(p.rows[0].days.round(), 7.0, "raw at its floor");
+        assert!(p.rows[1].days > 90.0 && p.rows[1].days < 730.0, "{}", p.rows[1].days);
+        assert!(!p.over && p.steady <= 250.0 * MB as f64);
+        // far too small: every floor shrinks alike, nothing is over
+        let p = plan(&i, &auto(Total::Size(25 * MB)));
+        assert!(p.rows.iter().all(|r| r.budget.is_some()));
+        let sum: u64 = p.rows.iter().map(|r| r.budget.unwrap()).sum();
+        assert!(sum <= 25 * MB, "{sum}");
+        assert!((p.rows[0].days - p.rows[1].days / 90.0 * 7.0).abs() < 0.5);
+        // the settings to write: the planner's budgets are marked
+        let (st, m) = p.storage(&auto(Total::Size(25 * MB)));
+        assert_eq!((st.budgets.total, m.budget), (Some(25 * MB), [true; 4]));
+        assert!(st.budgets.cat.iter().all(|b| b.unwrap() % 1024 == 0));
+    }
+
+    #[test]
+    fn rows_set_by_hand_stay_and_the_rest_rebalance() {
+        let i = host(None);
+        let mut ch = auto(Total::Size(250 * MB));
+        ch.pinned[0] = Some(Some(100 * MB));
+        let p = plan(&i, &ch);
+        assert_eq!((p.rows[0].budget, p.rows[0].auto), (Some(100 * MB), false));
+        assert_eq!(p.rows[0].days.round(), 30.0, "100M holds raw's 30 d (90M)");
+        assert!(p.rows[1].budget.is_some() && p.rows[1].days < 500.0, "1m pays for it");
+        // a longer retention by hand needs more: 1m at 5 y
+        let mut ch = auto(Total::Size(GB));
+        ch.retention[1] = Some(1825 * DAY);
+        let p = plan(&i, &ch);
+        assert!(p.rows.iter().all(|r| r.budget.is_none()) && (p.rows[1].need / MB as f64 - 534.0).abs() < 1.0);
+        // the current settings: a hand-set budget is pinned, a marked one
+        // is not; the retention and the total likewise
+        let mut j = host(None);
+        j.usage[0].budget = Some(64 * MB);
+        j.usage[1].budget = Some(32 * MB);
+        j.usage[4].budget = Some(GB);
+        j.marks.budget[0] = false;
+        j.marks.retention = [true, false, true, true];
+        let c = Choice::current(&j);
+        assert_eq!((c.total, c.pinned), (Total::Size(GB), [Some(Some(64 * MB)), None, None, None]));
+        assert_eq!(c.retention, [None, Some(730 * DAY), None, None]);
+        j.marks.total = true;
+        assert_eq!(Choice::current(&j).total, Total::Auto);
+        // what changes: whose a setting is, or a value set by hand; not
+        // the planner's values (the daemon keeps them up to date)
+        assert!(!changes(&j, &Choice::current(&j)));
+        let mut ch = Choice::current(&j);
+        ch.retention[1] = None;
+        assert!(changes(&j, &ch));
+        let mut ch = Choice::current(&j);
+        ch.total = Total::Size(GB);
+        assert!(changes(&j, &ch));
+    }
+
+    fn file(start: i64, end: i64, size: u64) -> DataFile {
+        DataFile { name: String::new(), start, end, size, keep: false }
+    }
+
+    #[test]
+    fn deletions_count_retention_then_budgets() {
+        let mut i = host(None);
+        let del = |i: &Input, ch: &Choice| deletions(i, &plan(i, ch));
+        assert!(del(&i, &Choice::literal(&i)).is_none(), "no files: no preview");
+        let hour = NOW - NOW % 3600;
+        // raw: 20 days of hourly files of 1 MiB, the newest kept
+        let mut raw: Vec<DataFile> = (0..480).map(|h| file(hour - (480 - h) * 3600, hour - (479 - h) * 3600, MB)).collect();
+        raw.last_mut().unwrap().keep = true;
+        let cat = |name, span, retention, files| Cat { name, dir: PathBuf::new(), span, retention, files };
+        i.cats = Some([
+            cat("raw", 3600, 30 * DAY, raw),
+            cat("1m", DAY, 730 * DAY, vec![]),
+            cat("15m", 7 * DAY, 3650 * DAY, vec![]),
+            cat("jobs", DAY, 180 * DAY, vec![file(NOW - 100 * DAY, NOW - 99 * DAY, 10)]),
+        ]);
+        let mut ch = Choice::literal(&i);
+        assert_eq!(del(&i, &ch), Some([Deleted::default(); 4]), "nothing changes: nothing goes");
+        // raw kept 7 days: 13 days of files go by retention
+        ch.retention[0] = Some(7 * DAY);
+        let d = del(&i, &ch).unwrap();
+        assert_eq!((d[0].files, d[0].bytes), (13 * 24, 13 * 24 * MB));
+        assert_eq!(deleted_line(&d[0], NOW), "deletes 312.0 MiB older than 7 d");
+        // and a 100 MiB budget: the newest 100 hours stay
+        ch.pinned[0] = Some(Some(100 * MB));
+        let d = del(&i, &ch).unwrap();
+        assert_eq!(d[0].files, 380);
+        assert_eq!(deleted_line(&d[0], NOW), "deletes 380.0 MiB older than 4 d");
+        // jobs at 30 days: its old day goes
+        ch.retention[3] = Some(30 * DAY);
+        assert_eq!(del(&i, &ch).unwrap()[3].files, 1);
+        assert_eq!(deleted_line(&Deleted::default(), NOW), "");
+        // a different file going counts even when as many go: jobs' month
+        // file (oldest start) by a budget instead of a day file by retention
+        let mut month = file(NOW - 60 * DAY, NOW - 30 * DAY, 10);
+        month.name = "month".into();
+        let mut day = file(NOW - 50 * DAY, NOW - 49 * DAY, 10);
+        day.name = "day".into();
+        let mut newest = file(NOW - DAY, NOW, 1);
+        newest.keep = true;
+        let mut cats = i.cats.clone().unwrap();
+        cats[3] = cat("jobs", DAY, 45 * DAY, vec![month, day, newest]);
+        i.cats = Some(cats);
+        i.usage[3].retention = 45 * DAY;
+        let mut ch = Choice::literal(&i);
+        ch.retention[3] = Some(365 * DAY);
+        ch.pinned[3] = Some(Some(15));
+        let d = del(&i, &ch).unwrap();
+        assert_eq!((d[3].files, d[3].bytes, d[3].before), (1, 10, NOW - 30 * DAY));
+    }
+
+    /// The planner's retention under a total is no time limit: files past
+    /// it stay while the total has room, and a smaller total deletes only
+    /// what it needs, oldest past their retention first.
+    #[test]
+    fn a_smaller_total_deletes_no_more_than_it_needs() {
+        let mut i = host(None);
+        let hour = NOW - NOW % 3600;
+        // raw: 60 days of 1 MiB hours (1.4 GiB), now kept 365 d of auto 5G
+        let raw: Vec<DataFile> = (0..1440).map(|h| file(hour - (1440 - h) * 3600, hour - (1439 - h) * 3600, MB)).collect();
+        let cat = |name, span, retention, files| Cat { name, dir: PathBuf::new(), span, retention, files };
+        i.cats = Some([
+            cat("raw", 3600, 365 * DAY, raw),
+            cat("1m", DAY, 3650 * DAY, vec![]),
+            cat("15m", 7 * DAY, 18250 * DAY, vec![]),
+            cat("jobs", DAY, 1825 * DAY, vec![]),
+        ]);
+        i.usage[0].retention = 365 * DAY;
+        i.usage[0].bytes = 1440 * MB;
+        i.usage[4].budget = Some(5 * GB);
+        assert_eq!(i.current_time()[0], 365 * DAY);
+        // 1G: raw's plan is 73 d, but 60 d of it fit: nothing goes
+        let p = plan(&i, &auto(Total::Size(GB)));
+        assert_eq!(p.rows[0].retention, 73 * DAY);
+        assert_eq!(deletions(&i, &p).unwrap()[0].files, 1440 - 1024, "the total trims to 1G, no further");
+        // 250M: raw at a budget of its own (its 7-day floor, 21M)
+        let d = deletions(&i, &plan(&i, &auto(Total::Size(250 * MB)))).unwrap();
+        assert!((1415..=1420).contains(&d[0].files), "{:?}", d[0]);
+        // 2G holds all 1.4G: nothing goes
+        assert_eq!(deletions(&i, &plan(&i, &auto(Total::Size(2 * GB)))).unwrap()[0].files, 0);
+        // growth as fast as the files (24M a day): raw's plan at 2G is
+        // shorter than the 60 days there, but the total has room
+        let mut j = i.clone();
+        j.usage[0].per_day = Some(24.0 * MB as f64);
+        let p = plan(&j, &auto(Total::Size(2 * GB)));
+        assert!(p.rows[0].retention < 60 * DAY, "{}", p.rows[0].retention / DAY);
+        let i = j;
+        assert_eq!(deletions(&i, &p).unwrap()[0].files, 0, "the total has room: the files past raw's plan stay");
+    }
+
+    #[test]
+    fn facts_carry_the_input_both_ways() {
+        let dir = crate::store::TmpDir::new("plan-facts");
+        let hour = NOW - NOW % 3600;
+        let raw = dir.0.join("raw");
+        sys::mkdirp(&raw).unwrap();
+        for h in 0..30 {
+            std::fs::write(raw.join(crate::store::chunk_name(hour - (30 - h) * 3600)), vec![0u8; 1000]).unwrap();
+        }
+        let cfg = dir.0.join("config.toml");
+        std::fs::write(&cfg, "[budget]\nraw = \"5M\"   # auto\ntotal = \"1G\"\n").unwrap();
+        let mut st = Storage::of(&crate::config::Config::default());
+        st.budgets.cat[0] = Some(5 * MB);
+        st.budgets.total = Some(GB);
+        let marks = crate::config::storage_auto_marks(&std::fs::read_to_string(&cfg).unwrap());
+        let i = Input::gather(&dir.0, &cfg, &st, marks, NOW);
+        // raw is marked, the others have no line: all the planner's; the total is set
+        assert_eq!(i.marks, StorageAuto { total: false, ..StorageAuto::default() });
+        assert_eq!((i.usage[0].files, i.usage[0].bytes, i.usage[0].per_day), (30, 30_000, Some(24_000.0)));
+        assert!(i.fs.as_ref().is_some_and(|f| f.size > 0 && !f.mount.is_empty()), "{:?}", i.fs);
+        let mut text = String::new();
+        wire::write(&mut text, &i.to_facts());
+        let back = Input::from_facts(&wire::parse(text.as_bytes()));
+        assert_eq!((back.usage, back.marks, back.fs.clone(), back.now), (i.usage, i.marks, i.fs.clone(), NOW));
+        let files = |x: &Input| {
+            x.cats.as_ref().unwrap().iter().map(|c| c.files.iter().map(|f| (f.start, f.end, f.size, f.keep)).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        assert_eq!(files(&back), files(&i));
+        assert_eq!(back.current(), st);
+        // settings: every key, and applied onto other settings
+        let m = StorageAuto { total: false, budget: [true, false, false, false], retention: [false, true, true, true] };
+        let s = settings(&st, m);
+        let (got, auto) = apply_settings(&Storage::of(&crate::config::Config::default()), StorageAuto::default(), &s);
+        assert_eq!((got, auto), (st, m));
+        let mut only = wire::Settings::default();
+        only.retention[2] = Some(DAY);
+        let (got, auto) = apply_settings(&st, m, &only);
+        assert_eq!((got.retention[2], got.budgets, auto), (DAY, st.budgets, StorageAuto { retention: [false, true, false, true], ..m }));
+        // total auto
+        let (got, auto) = apply_settings(&st, m, &settings(&st, StorageAuto::default()));
+        assert_eq!((got.budgets.total, auto), (None, StorageAuto::default()));
+    }
+}

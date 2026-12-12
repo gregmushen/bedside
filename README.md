@@ -8,8 +8,9 @@ written in Rust. One binary of about 2.7–3.6 MB has three parts:
 - **`bedside daemon`** samples the machine every second (every 2 s on
   macOS) without spawning a process per sample, and keeps the samples in a
   compact columnar time-series store: raw data for 30 days, 1-minute
-  rollups for 2 years and 15-minute rollups for 10 years, under size
-  budgets if you set them. It serves a read-only API on a local socket and,
+  rollups for 2 years and 15-minute rollups for 10 years at least, under
+  a size limit it picks for the machine (a limit, not reserved; spare
+  room under it keeps history longer). It serves a read-only API on a local socket and,
   if you ask for it, over TCP with a token per client.
 - **`bedside`** is a terminal UI in the style of
   [btop](https://github.com/aristocratos/btop). It reads the local daemon
@@ -108,9 +109,9 @@ network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). Daemons and clients can also
-encrypt TCP connections, keyed by the same tokens (`encrypt = "required"`
-on both sides). See [docs/FLEET.md](docs/FLEET.md),
+history (`[collector]`). TCP connections with a token are encrypted
+by default where both sides can, keyed by the same tokens (`encrypt =
+"required"` on both sides keeps out an attacker on the path). See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and
 [docs/COLLECTOR.md](docs/COLLECTOR.md).
 
@@ -171,7 +172,7 @@ host's CPU, memory and power once a second.
 ## Footprint
 
 Measured on the machines it was developed on (details in
-[docs/DEV-NOTES.md](docs/DEV-NOTES.md#footprint-measured);
+[the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#footprint-measured);
 [docs/FEATURES.md](docs/FEATURES.md) has the binary sizes and memory of
 each feature set):
 
@@ -209,7 +210,7 @@ each feature set):
 - [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
   the on-disk format and the daemon's wire protocol.
 - [docs/FUZZING.md](docs/FUZZING.md): the fuzz targets.
-- [docs/DEV-NOTES.md](docs/DEV-NOTES.md): build times, code size, tests,
+- [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md): build times, code size, tests,
   footprint, storage size, dependencies and bugs.
 - [docs/SHOOTOUT.md](docs/SHOOTOUT.md),
   [docs/BENCHMARKS.md](docs/BENCHMARKS.md),

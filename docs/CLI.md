@@ -13,6 +13,8 @@ bedside daemon [--interval SECONDS] [--log FILE]  collector + read-only API; --l
                                                   FILE (kept under 1 MiB), not stderr
 bedside status                                    daemon, storage use per tier, projection
 bedside reload                                    daemon re-reads [retention], [budget], [alerts] (or SIGHUP)
+bedside storage [--target SIZE|auto|off] [--dry-run]
+                                                  one total size for this machine's history (below)
 bedside show [-n 30]                              the latest samples, one line each
 bedside tail [-n 10]                              the same, then follow new samples
 bedside summary --since 7d [--json]               avg/p5/p50/p95/max, time above thresholds,
@@ -90,6 +92,41 @@ is the plug, the whole Mac, or the CPU package; the GPU is the first one.
 `export --wall` adds a `wall_w` column, the estimated power at the wall.
 `--step` averages the samples into buckets of that size.
 
+## storage
+
+`bedside storage` shows how this machine's history is kept: where the
+data directory is and how big its filesystem is, the recommended total and
+why, the total in use (`auto` by default: the recommended one, followed
+as the disk and growth change), and per store (raw, 1m, 15m, jobs) its
+use, growth per day, budget, retention and the history that leaves.
+`--target` sets the total the way the TUI's storage page does
+(docs/STORAGE.md, "One total per machine"): `auto`, a size (500M, 2G) or
+`off` (no limit); the planner's budgets and retention are planned for it
+and rows set by hand stay as they are. It prints what changes and what
+would be deleted at once, then has the local daemon write its config file
+and reload; `--dry-run` stops before that.
+
+```
+$ bedside storage --target 5G --dry-run
+data         /home/me/.local/state/bedside (on /: 1.8 TiB, 354.7 GiB free)
+config       /home/me/.config/bedside/config.toml
+recommended  data on / (1.8 TiB, 354.7 GiB free) → 500M; at default retention it needs ~387.3 MiB
+total        auto 500M → 5G, settles at ~2.6 GiB (a limit, not reserved)
+store         used      per day             budget                 keep      history  now
+raw       60.0 MiB      3.0 MiB               auto  auto 35 d → auto 1 y          1 y
+1m        17.6 MiB    300.0 KiB               auto auto 2.3 y → auto 10 y        10 y
+15m        1.5 MiB     21.4 KiB               auto auto 11.7 y → auto 50 y        50 y
+jobs       1.6 MiB     40.0 KiB               auto auto 211 d → auto 5 y          5 y
+agents/, jobs/live.state and the open hour (the WAL) are outside the budgets
+
+dry run: nothing written
+```
+
+It works on the machine it runs on: over ssh, `ssh HOST bedside storage
+--target 1G`. With no daemon running it writes the config file for the
+daemon's next start; with a daemon older than this command, it writes the
+file and runs `bedside reload`.
+
 ## For agents
 
 When diagnosing slowness, crashes, thermal or memory pressure or power use
@@ -122,7 +159,9 @@ in a loop:
   the output says how many it could not read. `--env NAME,NAME` adds
   those environment variables of each process (an `ENV` column, `-`
   where they could not be read; values percent-encode `%`, spaces and
-  control characters): from a local daemon only, never over TCP; on
+  control characters): from a local daemon, or over TCP from one whose
+  `[api] proc_env` allows it (by default: with a token over an encrypted
+  session; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs,
   and then for its user's processes; not on Windows.
 - `bedside agents-backfill --since 30d`: compare the stored token series

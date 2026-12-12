@@ -31,8 +31,11 @@ each with its start time, and `align` widens a range to whole steps.
 millisecond, and `decode_live_time` reads them (`LiveTime`) from an `L`
 frame, or whole seconds from a daemon that does not send them.
 The text answers have parsers and writers too: `alerts` (`w` → `W`:
-`alerts::parse`, `alerts::write_line`) and `listening` (`t` → `T`, the
-listening sockets: `listening::parse`, `listening::write`).
+`alerts::parse`, `alerts::write_line`), `listening` (`t` → `T`, the
+listening sockets: `listening::parse`, `listening::write`) and `storage`
+(`v` → `V`, the storage facts: `storage::parse`, `storage::write`; the
+`u` request that sets `[retention]` and `[budget]`: `storage::encode_set`,
+`storage::decode_set`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):

@@ -45,7 +45,10 @@ pub struct Source<'a> {
 /// name, else an address with none), or the local socket.
 fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str, crate::auth::Encrypt) {
     match host {
-        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, "", crate::auth::Encrypt::Off), |x| (x.addr.as_str(), x.token.as_str(), x.encrypt)),
+        // a bare address: as a [hosts] entry's default
+        Some(h) => {
+            cfg.hosts.iter().find(|x| x.name == h).map_or((h, "", crate::config::Host::default().encrypt), |x| (x.addr.as_str(), x.token.as_str(), x.encrypt))
+        }
         None => (cfg.socket.as_str(), "", crate::auth::Encrypt::Off),
     }
 }

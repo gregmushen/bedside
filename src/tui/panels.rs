@@ -890,7 +890,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
     }
     let hdr = pv.hdr;
     let has = |k: Key| hdr.keys[k as usize];
-    // command lines come only over the Unix socket (proc_args = "local")
+    // command lines come only where the daemon's proc_args allows
     let any_args = pv.rows.iter().any(|r| !r.args.is_empty());
     let net_data = pv.rows.iter().any(|r| r.rx.is_some() || r.tx.is_some());
     // columns (right to left priority: what is dropped first when narrow)

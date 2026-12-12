@@ -378,7 +378,7 @@ fn encrypted_sessions_over_tcp() {
     std::fs::write(
         dir.join("config.toml"),
         format!(
-            "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\nencrypt = \"required\"\ntokens = \"{}\"\n[hosts]\nenc = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"on\" }}\nmust = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"required\" }}\nplain = {{ addr = \"{addr}\", token = \"file:{k}\" }}\nenc6 = {{ addr = \"{addr6}\", token = \"file:{k}\", encrypt = \"required\" }}\n",
+            "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\nencrypt = \"required\"\ntokens = \"{}\"\n[hosts]\nenc = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"on\" }}\nmust = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"required\" }}\nplain = {{ addr = \"{addr}\", token = \"file:{k}\", encrypt = \"off\" }}\nenc6 = {{ addr = \"{addr6}\", token = \"file:{k}\", encrypt = \"required\" }}\n",
             tokens.display(),
             k = key.display()
         ),

@@ -60,7 +60,11 @@ periods, rates without some kinds of tokens) and returns the JSON text.
 `Client::alerts()` returns the daemon's active and recently cleared alerts
 parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
 (`Info::serves_alerts()`); one without alert rules answers
-`ServerError::NoAlerts`. Processes, sensors and jobs have no method: build
+`ServerError::NoAlerts`. `Client::storage()` and `Client::set_storage()`
+read what a planner of `[retention]` and `[budget]` needs and set them
+(the daemon writes its own config file and reloads), on the local socket
+only, from daemons whose info has `storage_cfg=1`
+(`Info::serves_storage_cfg()`). Processes, sensors and jobs have no method: build
 the frame with `proto` and send it with `request(frame, want)`.
 
 A program that looks on its own schedule (a UI on a timer) calls
@@ -121,7 +125,8 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   `bedside token add NAME` on that host and put the line it prints in a
   file of mode 0600 (`file:PATH`) or a variable (`env:VAR`). The token
   proves itself with HMAC-SHA256 over a fresh nonce; no secret crosses the
-  wire. The data itself is not encrypted: use a tailnet or another
+  wire. The data itself is encrypted only with the `encrypt` feature
+  (below) and a daemon that offers it; otherwise use a tailnet or another
   encrypted link, or SSH (below).
 - **A command:** `Client::over_command(Command)` runs a command that
   carries the protocol on its stdin and stdout, such as
@@ -181,7 +186,10 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
   where the daemon offers it) or `Encrypt::Required` (fail with
   `AuthError::NotEncrypted` where it does not), or
   `auth::Handshake::with_encrypt` in an event loop (call `finish` after it
-  is done). Without a setting, nothing changes: the same bytes as 0.3.0.
+  is done). Without a setting, a build with the feature asks for
+  encryption and gets it from a daemon that offers it (bedside after
+  0.3.0 does by default), and goes on plain with one that does not;
+  `Encrypt::Off` sends the same bytes as 0.3.0.
   docs/PROTOCOL.md, "Encryption", has the wire format.
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:

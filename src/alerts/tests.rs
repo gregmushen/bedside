@@ -79,7 +79,7 @@ fn fires_after_its_duration_and_clears_with_hysteresis() {
     assert!(h.msg.starts_with("cpu 97.5 > 90 for 5s; cpu back to 70 after 13s (worst 99)"), "{}", h.msg);
     // the answer: time, then the cleared alert
     let mut s = String::new();
-    e.write_answer(&mut s, t0 + 30);
+    e.write_answer(&mut s, t0 + 30, true);
     let w = wire::parse(s.as_bytes());
     assert_eq!((w.t, w.list.len(), w.list[0].state), (t0 + 30, 1, State::Cleared));
 }
@@ -386,6 +386,16 @@ fn agents_waiting_for_input() {
         "claude session in bedside/wt1 (fix the flaky test) waiting for input for 2m; agents.claude.01234567 no longer waiting after 80s"
     );
     assert!(e.rules[0].targets.is_empty());
+    // the answer to a client without agent details: no id, place or title
+    let mut s = String::new();
+    e.write_answer(&mut s, t0 + 200, false);
+    let w = wire::parse(s.as_bytes());
+    assert_eq!(w.list[0].subject, "agents.claude");
+    assert_eq!(w.list[0].msg, "claude session waiting for input for 2m; agents.claude no longer waiting after 80s");
+    assert!(!s.contains("01234567") && !s.contains("wt1") && !s.contains("flaky"), "{s}");
+    let mut s = String::new();
+    e.write_answer(&mut s, t0 + 200, true);
+    assert!(s.contains("agents.claude.01234567") && s.contains("fix the flaky test"), "{s}");
     // without agent tracking: nothing
     e.set_waiting(None);
     run(&mut e, &mut f, t0 + 300, &[]);
@@ -523,4 +533,17 @@ fn alerts_off_ends_running_hooks() {
     e.stop();
     assert_eq!(e.notifier.running(), 0);
     assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+/// A title that holds the words the message is cut at is left out too.
+#[test]
+fn waiting_alerts_without_details_hide_a_title_that_mimics_the_message() {
+    let a = Alert {
+        subject: "agents.claude.01234567".into(),
+        msg: "claude session in x (debug waiting for input for TOP_SECRET) waiting for input for 2m; agents.claude.01234567 no longer waiting after 80s".into(),
+        ..Alert::default()
+    };
+    let r = without_details(&a).expect("a waiting alert");
+    assert_eq!((r.subject.as_str(), r.msg.as_str()), ("agents.claude", "claude session waiting for input for 2m; agents.claude no longer waiting after 80s"));
+    assert!(without_details(&Alert { subject: "agents.cost.today".into(), msg: "agents.cost.today $30 > $25".into(), ..Alert::default() }).is_none());
 }

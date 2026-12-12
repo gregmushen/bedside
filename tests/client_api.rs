@@ -284,3 +284,96 @@ fn requests_while_subscribed() {
     let mut c = Client::open(&sock(&s.0), None).unwrap();
     assert!(c.listening().unwrap().iter().any(|r| r.port == port && r.proto == bedside_client::Proto::Tcp));
 }
+
+/// The storage settings requests against a scratch daemon: the planner's
+/// figures and a change over the local socket (the daemon writes its own
+/// config file and reloads), `bedside storage` planning and setting the
+/// total, and both requests refused over TCP.
+#[test]
+fn storage_settings_over_the_socket_not_tcp() {
+    use std::io::{Read, Write};
+    let s = scratch("storage");
+    let file = s.0.join("config.toml");
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    if cfg!(feature = "net") {
+        std::fs::write(&file, format!("# scratch\nagents = false\njobs = false\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
+    }
+    let before = std::fs::read_to_string(&file).unwrap();
+    let _d = start_daemon(&s.0);
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    let info = c.info().unwrap();
+    if !cfg!(feature = "storage") {
+        assert!(!info.serves_storage_cfg());
+        assert!(matches!(c.storage(), Err(ConnError::Server(ServerError::UnknownRequest))));
+        return;
+    }
+    assert!(info.serves_storage_cfg(), "{info:?}");
+    let f = c.storage().unwrap();
+    assert_eq!(f.config, file.to_str().unwrap());
+    // no [budget]: the auto total (a recommended notch) and the planner's
+    // retention, at least the default
+    assert!(f.fs_size.is_some_and(|n| n > 0) && f.categories[0].retention >= 30 * 86400, "{f:?}");
+    assert!(f.total_auto && f.total.budget.is_some_and(|b| b >= 50 << 20) && f.retention_auto == [true; 4], "{f:?}");
+    assert_eq!(info.get("store.limit"), Some("auto"));
+    // bedside storage: the plan, a dry run, then the total set
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(bin());
+        cmd.arg("storage").args(args);
+        scratch_args(&mut cmd, &s.0);
+        let o = cmd.output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    let o = run(&[]);
+    assert!(o.contains("\ntotal        auto ") && o.contains("(a limit, not reserved)") && o.contains("--target auto|SIZE|off"), "{o}");
+    // 5G: every keep of the planner's grows to its ceiling
+    let o = run(&["--target", "5G", "--dry-run"]);
+    assert!(o.contains("\ntotal        auto ") && o.contains(" → 5G, settles at") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
+    assert!(o.ends_with("\ndry run: nothing written\n") && std::fs::read_to_string(&file).unwrap() == before, "{o}");
+    let mut set = proto::storage::Settings::default();
+    set.retention[0] = Some(7 * 86400);
+    set.total = Some(Some(1 << 30));
+    let m = c.set_storage(&set).unwrap();
+    assert!(m.contains("retention raw 7 d") && m.contains("total 1G"), "{m}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}\n[retention]\nraw = 7\n\n[budget]\ntotal = \"1G\"\n"));
+    let info = c.info().unwrap();
+    assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
+    let o = run(&[]);
+    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, settles at") && o.contains("bedside storage --target "), "{o}");
+    let o = run(&["--target", "250M", "--dry-run"]);
+    assert!(o.contains("\ntotal        1G → 250M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"1G\""));
+    let o = run(&["--target", "250M"]);
+    assert!(o.contains("\nset 250M: reloaded "), "{o}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"250M\""));
+    let o = run(&["--target", "250M"]);
+    assert!(o.ends_with("\nnothing to change\n"), "{o}");
+    // a --dump of the page through this daemon writes nothing, even asked to
+    if cfg!(feature = "tui") {
+        let applied = std::fs::read_to_string(&file).unwrap();
+        let mut cmd = Command::new(bin());
+        cmd.args(["--dump", "100x24", "--keys", "?Sh\ry"]);
+        scratch_args(&mut cmd, &s.0);
+        let o = cmd.output().unwrap();
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && out.contains("nothing written (--dump)"), "{out}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), applied);
+    }
+    // over TCP: refused, whatever the request
+    if !cfg!(feature = "net") {
+        return;
+    }
+    let mut t = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    t.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut put = Vec::new();
+    proto::storage::encode_set(&mut put, &set);
+    for frame in [vec![1, 0, 0, 0, req::STORAGE], put] {
+        t.write_all(&frame).unwrap();
+        let mut len = [0u8; 4];
+        t.read_exact(&mut len).unwrap();
+        let mut b = vec![0u8; u32::from_le_bytes(len) as usize];
+        t.read_exact(&mut b).unwrap();
+        assert_eq!((b[0], &b[1..]), (resp::ERR, &b"LocalOnly"[..]));
+    }
+    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"250M\""), "unchanged");
+}

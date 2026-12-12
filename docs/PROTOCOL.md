@@ -17,7 +17,8 @@ version `N`:
 - ignores info keys, series, fields and lines it does not know, and treats
   an `E` name it does not know as a generic error;
 - checks the info before a request that came later (`listening=1`,
-  `job_groups=1`, `procs=`, `sensors=1`, `agents=`, `alerts=1`), or treats `E`
+  `job_groups=1`, `procs=`, `sensors=1`, `agents=`, `alerts=1`,
+  `storage_cfg=1`), or treats `E`
   `UnknownRequest` as "not served here";
 - treats a series missing from the directory (or a `NONE` value) as not
   measured on that host, and a missing info key as unknown.
@@ -196,12 +197,13 @@ would only run into the rate limit.
 ## Encryption
 
 A daemon and a client built with the `encrypt` Cargo feature can run the
-TCP connection as an encrypted session, keyed by the same token. It is
-off unless configured: `[api] encrypt` on the daemon, a host's `encrypt`
-on the client, each `"off"` (the default), `"on"` (encrypt when the other
-side can) or `"required"` (never in the clear). Encryption needs `auth =
-"required"`: a daemon with `encrypt` set and auth off does not start. The
-Unix socket is never encrypted.
+TCP connection as an encrypted session, keyed by the same token: `[api]
+encrypt` on the daemon, a host's `encrypt` on the client, each `"on"`
+(the default: encrypt when the other side can), `"required"` (never in
+the clear) or `"off"`. bedside-client asks for it by default too (after
+0.3.0). Encryption needs `auth = "required"`: the default is inert
+without it, and a daemon with `encrypt` written out and auth off does
+not start. The Unix socket is never encrypted.
 
 **Negotiation.** It is part of the authentication handshake and only adds
 to it, so clients and daemons that know nothing of it work as before:
@@ -337,6 +339,8 @@ authentication) are those above.
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 | `t`  | listening sockets | none, or u16 n, n × str16 environment variable name (see "Listening sockets") | `T` (daemons with `listening=1` in their info) |
+| `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
+| `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
@@ -347,10 +351,56 @@ process, sensors or agents box otherwise.
 `[alerts.rules]`) from its config file, as SIGHUP does (`bedside reload`
 sends it); the tiers and budgets apply from the next retention pass (the
 hourly seal), jobs' retention from its next daily pass, the alert rules
-from the next sample (the info's `alerts=1` comes or goes at once). It is the only request that changes anything, so it is
+from the next sample (the info's `alerts=1` comes or goes at once). It and
+`u` are the only requests that change anything, so they are
 served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 (authenticated or not). A config file the daemon cannot parse is answered
 `E` `ReloadFailed` and the settings stay as they were.
+
+### Storage settings (`v` → `V`, `u` → `O`)
+
+A daemon with `storage_cfg=1` in its info (bedside after 0.3.0, built with
+storage) answers two requests for a planner of `[retention]` and
+`[budget]`, such as the TUI's storage page and `bedside storage`
+(docs/STORAGE.md, "One total per machine"). Both are served on the local
+socket or pipe only (`bedside connect --stdio` over ssh counts as local):
+they reveal the host's paths and files and change what it deletes, so a TCP
+client gets `E` `LocalOnly`, authenticated or not. bedside-proto's
+`storage` module has the codecs; bedside-client has `Client::storage()` and
+`Client::set_storage()`.
+
+`v` (no payload) is answered `V`, text, `key=value` lines; unknown keys are
+ignored and later versions may append fields:
+
+| key | example | meaning |
+|-----|---------|---------|
+| `now` | `1800000000` | the daemon's time |
+| `data` | `/home/u/.local/state/bedside` | the data directory |
+| `config` | `/home/u/.config/bedside/config.toml` | the config file `u` writes |
+| `fs.mount` | `/` | mount point of the filesystem holding the data directory (absent when unknown) |
+| `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
+| `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
+| `auto` | `auto=raw,1m` | the budgets a planner owns: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand |
+| `auto.retention` | `auto.retention=1m,15m,jobs` | the retentions a planner owns, the same way (`[retention]` lines) |
+| `auto.total` | `auto.total=1` | `[budget] total` is `"auto"` or absent: the `store.total` budget is the daemon's recommendation for its machine |
+| `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
+
+`u` carries text lines, each optional:
+
+| line | meaning |
+|------|---------|
+| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (0 or more, as the config file takes) |
+| `budget.<c>=<bytes>` or `budget.<c>=off` | that `[budget]` key, or none |
+| `budget.total=<bytes>`, `budget.total=off` or `budget.total=auto` | `[budget] total` |
+| `auto=<c>,<c>` | these budgets set in this request are a planner's: marked `# auto` (after any comment there), or with no line when `off`; the other budgets set in it lose the mark, and one set `off` is written `"off"` |
+| `auto.retention=<c>,<c>` | these retentions set in this request are a planner's: marked `# auto` (no line added at the default); the others set in it lose the mark |
+
+The daemon writes the keys that differ from its config file into it,
+changing nothing else there (comments, other sections and key spellings
+stay), then reloads as for `l` and
+answers `O`. A payload with an unknown key, a bad value or over 4096 bytes
+is `E` `Corrupt`; a file it cannot read or write, or one that would not
+load afterwards, `E` `SaveFailed`, and nothing changed.
 
 ### Alerts (`w` → `W`)
 
@@ -366,7 +416,7 @@ or newlines:
 |-----|---------|
 | `state` | `active` or `cleared` |
 | `rule` | the rule's name (`[alerts.rules]`) |
-| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`), a job that ended (`jobs.<lease>`) |
+| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`; `agents.<kind>` to a client that does not get agent details, see below), a job that ended (`jobs.<lease>`) |
 | `since` | when it fired, Unix seconds (a job's: when the job started) |
 | `until` | when it cleared (cleared alerts only; a job's: when it ended) |
 | `value` | the value that fired it (a waiting session's: seconds waited; a job's: its run time in seconds) |
@@ -374,6 +424,12 @@ or newlines:
 | `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`); neither for a job |
 | `msg` | one line describing it |
 | `notified` | `1` when its firing was notified (desktop or command); absent: not |
+
+A waiting session's message names its place and title ("claude session
+in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
+client that `[api] agent_details` keeps the details from (as for `g`,
+below) the subject is `agents.<kind>` and the message "claude session
+waiting for input for 2m".
 
 ```
 t=1797069060
@@ -467,9 +523,15 @@ A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `mem` is resident memory (Linux `statm` resident pages; macOS
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
-and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
-(`"none"` never sends it): command lines can carry secrets, and a TCP client
-may be unauthenticated (auth off). More columns may be appended; clients must ignore
+and is sent where `[api] proc_args` allows: by default (`"auto"`) to
+local clients and to TCP clients that authenticated with a token over an
+encrypted session ([Encryption](#encryption)), and to no other TCP
+client; `"local"`, `"all"` and `"none"` as their names say
+(docs/CONFIG.md has the table). Command lines can carry secrets, so they
+do not cross a network in the clear or go to a client that has not
+authenticated unless the owner chose `"all"`. What counts is the session
+the connection set up: a plain client of an `encrypt = "on"` daemon is
+not encrypted. More columns may be appended; clients must ignore
 them.
 
 ### Listening sockets (`t` → `T`)
@@ -499,8 +561,8 @@ unreadable=0          processes whose sockets could not be listed
 more=12               rows left out past the limit (only then)
 source=procfs         procfs (Linux), libproc (macOS, the daemon's user), helper (macOS,
                       every user, through the root helper), iphlpapi (Windows)
-env=sent              only when the request named variables: sent, withheld (a TCP
-                      client, or proc_args = "none"), unsupported (Windows)
+env=sent              only when the request named variables: sent, withheld (not to
+                      this client: [api] proc_env), unsupported (Windows)
 
 proto  addr  port  pid  ppid  uid  name  args  env
 ```
@@ -513,16 +575,16 @@ proto  addr  port  pid  ppid  uid  name  args  env
   `-` when not known. A socket several processes share (inherited across
   `fork`) is one row per process.
 - `args`: the command line, at most 512 bytes; the same rule as for `p`
-  (`[api] proc_args`): sent to local clients only by default, `-` when
-  withheld.
+  (`[api] proc_args`), `-` when withheld.
 - `env`: only in answers with `env=sent`: the named variables the process
   has, in the order asked, as `NAME=value` separated by spaces; in each
   value `%`, spaces and ASCII control characters are `%XX` (hex), and a
   value is at most 1024 bytes (cut on a character boundary; bytes that
   are not UTF-8 become U+FFFD). Empty: none of them set; `-`: the
-  environment could not be read. Environments are sent to local clients
-  under the same `[api] proc_args` rule as command lines, but never to
-  TCP clients, whatever it says. Linux reads `/proc/<pid>/environ`
+  environment could not be read. Environments are sent where `[api]
+  proc_env` allows, which has the values of `proc_args` and the same
+  default (local clients, and authenticated encrypted TCP clients), except
+  that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
   helper only the daemon's own row has one; the helper (its `E` query)
@@ -620,9 +682,10 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules |
+| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules (to `l` and `u`) |
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
+| `V`  | storage facts | text (see "Storage settings") |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2, u8 caps if the `a` had them and the daemon encrypts |
 | `K`  | authenticated | text, the client's token name |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
@@ -719,8 +782,9 @@ as a generic error:
 | `UnknownRequest` | a request type the daemon does not know |
 | `NoJobs` | `k` to a daemon with job tracking off |
 | `NoAgents` | `g` to a daemon with coding-agent tracking off |
-| `LocalOnly` | `l` over TCP |
-| `ReloadFailed` | `l` when the config file could not be applied |
+| `LocalOnly` | `l`, `v` or `u` over TCP |
+| `ReloadFailed` | `l` or `u` when the config file could not be applied |
+| `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
 | `NoAlerts` | `w` to a daemon without alert rules |
 | `Sys` | `a` when the daemon could not draw a nonce; `t` when it could read no socket table |
 
@@ -802,8 +866,10 @@ included), `kinds` (agents with logs on the host), and:
   (its agents files are a newer build's format, FORMAT.md); it counts
   from scratch in memory.
 
-Details are sent to Unix-socket clients and withheld from TCP clients
-unless `[api] agent_details = "all"`; `"none"` withholds them from both.
+Details are sent where `[api] agent_details` allows (the values and
+default of `proc_args`, above: local clients, and TCP clients that
+authenticated over an encrypted session); `"none"` withholds them from
+every client. The same rule covers the agents `j` links onto jobs.
 Flag 1 withholds them for this request (the TUI's privacy levels).
 A daemon with tracking off answers `E` `NoAgents`.
 
@@ -846,10 +912,12 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
 | `listening` | `1` | the daemon answers `t` (absent from older daemons) |
+| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (bedside after 0.3.0; absent from older daemons and from those built without storage) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
-| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
+| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), the total limit in use, files |
+| `store.limit` | `auto`, `set` or `off` | whose the total is: the daemon's recommendation (`[budget] total` "auto" or absent), a size in the config, or none. The `store.*` retention and budgets are those in use: the planner's settings planned (docs/STORAGE.md) |
 
 Unknown keys must be ignored.
 
