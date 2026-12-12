@@ -8,8 +8,9 @@ written in Rust. One binary of about 2.7–3.6 MB has three parts:
 - **`bedside daemon`** samples the machine every second (every 2 s on
   macOS) without spawning a process per sample, and keeps the samples in a
   compact columnar time-series store: raw data for 30 days, 1-minute
-  rollups for 2 years and 15-minute rollups for 10 years, under size
-  budgets if you set them. It serves a read-only API on a local socket and,
+  rollups for 2 years and 15-minute rollups for 10 years at least, under
+  a size limit it picks for the machine (a limit, not reserved; spare
+  room under it keeps history longer). It serves a read-only API on a local socket and,
   if you ask for it, over TCP with a token per client.
 - **`bedside`** is a terminal UI in the style of
   [btop](https://github.com/aristocratos/btop). It reads the local daemon

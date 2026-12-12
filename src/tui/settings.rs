@@ -146,7 +146,6 @@ impl<'c> State<'c> {
 
     /// Where the page's figures come from and where a change goes.
     fn storage_source(&self, v: &mut storageview::View) {
-        use crate::storageplan::Input;
         use storageview::Src;
         let sock = match self.hosts.get(self.host_i) {
             _ if self.local.is_some() => None,
@@ -161,7 +160,7 @@ impl<'c> State<'c> {
             let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
             match r {
                 Ok(t) => {
-                    v.input = Some(Input::from_facts(&proto::storage::parse(&t)));
+                    v.input = Some(crate::storageplan::Input::from_facts(&proto::storage::parse(&t)));
                     // --dump writes nothing, not even through the daemon
                     v.src = if self.persist_cfg.is_some() { Src::Daemon(addr) } else { Src::File(None) };
                 }
@@ -175,18 +174,18 @@ impl<'c> State<'c> {
         // this machine, measured here
         let path = self.storage_cfg_path();
         let file = path.clone().unwrap_or_else(|| self.cfg.config_path.clone());
-        let st = match path.as_ref().filter(|p| p.exists()) {
+        let (st, marks) = match path.as_ref() {
             Some(p) => match crate::config::load_storage(p) {
-                Ok(st) => st,
+                Ok(x) => x,
                 Err(e) => {
                     v.msg = format!("cannot edit: {e}");
                     return;
                 }
             },
-            None if path.is_some() => crate::config::Storage::of(&Config::default()),
-            None => crate::config::Storage::of(self.cfg),
+            None => (crate::config::Storage::of(self.cfg), self.cfg.storage_auto),
         };
-        v.input = Some(Input::gather(&self.cfg.data_dir, &file, &st, sys::now()));
+        // what the daemon applies: the planner's settings planned
+        v.input = Some(crate::storageplan::resolve(&self.cfg.data_dir, &file, &st, marks, sys::now()).0);
         v.src = Src::File(path);
     }
 
@@ -263,11 +262,7 @@ impl<'c> State<'c> {
                 }
             }
             Src::File(Some(path)) => {
-                let old = match path.exists() {
-                    true => crate::config::load_storage(&path),
-                    false => Ok(crate::config::Storage::of(&Config::default())),
-                };
-                if let Err(e) = old.and_then(|old| crate::config::save_storage_marked(&path, &old, &st, Some(auto))) {
+                if let Err(e) = crate::config::load_storage(&path).and_then(|(old, _)| crate::config::save_storage_marked(&path, &old, &st, Some(auto))) {
                     self.storage.msg = format!("save failed: {e}");
                     return;
                 }
