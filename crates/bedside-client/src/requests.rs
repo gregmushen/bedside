@@ -190,7 +190,69 @@ fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
     b
 }
 
+/// A `p` request frame for `pids`; more than
+/// [`proto::procs::MAX_PIDS`] is refused before anything is sent.
+fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
+    let mut b = Vec::with_capacity(12 + 4 * pids.len());
+    // at most MAX_PIDS (256) rows: n fits
+    let n = pids.len().min(proto::procs::MAX_PIDS) as u16;
+    proto::procs::encode_request_pids(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
+        let m = format!("{} pids asked for; at most {}", pids.len(), proto::procs::MAX_PIDS);
+        ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, m))
+    })?;
+    Ok(b)
+}
+
+/// A `P` answer to a pid list: one from a daemon that ignored the list
+/// (bedside 0.3.0 and older) is refused, its rows being other processes.
+fn decode_procs_by_pid(p: &[u8]) -> Result<Processes, ConnError> {
+    let p = decode_procs(p)?;
+    if !p.by_pid {
+        return Err(ServerError::UnknownRequest.into());
+    }
+    Ok(p)
+}
+
+/// The answer to an empty pid list, which is not sent.
+fn no_pids() -> Processes {
+    let mut p = Processes::default();
+    p.by_pid = true;
+    p
+}
+
 impl Client {
+    /// The processes whose pid is in `pids` (`p` with a pid list;
+    /// docs/PROTOCOL.md, "Processes"), by CPU: the same rows as
+    /// [`Client::processes`], with the same rule for command lines. A pid
+    /// that has exited, or whose counters the daemon cannot read, has no
+    /// row. At most [`proto::procs::MAX_PIDS`] pids: more is an
+    /// [`ConnError::Io`] of kind `InvalidInput`, before anything is sent; none asks
+    /// nothing and returns none. A daemon that takes no pid list (bedside
+    /// 0.3.0 and older) is [`ServerError::UnknownRequest`];
+    /// [`crate::Info::serves_procs_by_pid`] tells beforehand. As for
+    /// [`Client::processes`], the first answer after a pause has no rates.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// for p in c.processes_by_pid(&[1, 4242])? {
+    ///     println!("{} {} {:?} {:?}", p.pid, p.name, p.cpu, p.mem);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
+        Ok(self.processes_by_pid_report(pids)?.processes)
+    }
+
+    /// [`Client::processes_by_pid`] with the answer's header.
+    pub fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
+        if pids.is_empty() {
+            return Ok(no_pids());
+        }
+        decode_procs_by_pid(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
+    }
+
     /// The host's top `n` processes by `key` (`p`; docs/PROTOCOL.md,
     /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
     /// come to local clients only unless the daemon's `[api] proc_args` is
@@ -243,6 +305,20 @@ impl Client {
 }
 
 impl Subscription {
+    /// The processes of `pids`, as [`Client::processes_by_pid`], on the
+    /// subscribed connection.
+    pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
+        Ok(self.processes_by_pid_report(pids)?.processes)
+    }
+
+    /// [`Client::processes_by_pid_report`] on the subscribed connection.
+    pub fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
+        if pids.is_empty() {
+            return Ok(no_pids());
+        }
+        decode_procs_by_pid(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
+    }
+
     /// The top processes, as [`Client::processes`], on the subscribed
     /// connection.
     pub fn processes(&mut self, key: SortKey, n: u16) -> Result<Vec<Process>, ConnError> {
@@ -334,6 +410,36 @@ mod tests {
         d.frame(resp::LISTENING, b"t=7\nenv=withheld\n\n").unwrap();
         assert_eq!(s.processes(SortKey::Cpu, 1).unwrap()[0].pid, 1);
         assert_eq!(s.listening_with(&ListeningRequest::new().env(["A"])).unwrap().env, proto::listening::EnvStatus::Withheld);
+    }
+
+    /// processes_by_pid sends the list, takes an answer that says
+    /// `pids=`, refuses one that does not (a daemon that ignored the
+    /// list), and sends nothing for no pids or too many.
+    #[test]
+    fn processes_by_pid() {
+        use crate::testing::FakeDaemon;
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        d.frame(resp::PROCS, b"sort=cpu\npids=2\n\n42\tme\t1.0\t4096\n").unwrap();
+        d.frame(resp::PROCS, b"sort=cpu\n\n7\troot\t9.0\t1\n").unwrap();
+        let p = c.processes_by_pid(&[42, 43]).unwrap();
+        assert_eq!((p.len(), p[0].pid, p[0].mem), (1, 42, Some(4096)));
+        let mut want = Vec::new();
+        proto::procs::encode_request_pids(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
+        assert_eq!(d.request().unwrap(), (proto::req::PROCS, want[5..].to_vec()));
+        let e = c.processes_by_pid(&[7]).unwrap_err();
+        assert!(matches!(e, ConnError::Server(ServerError::UnknownRequest)), "{e:?}");
+        d.request().unwrap();
+        assert!(c.processes_by_pid(&[]).unwrap().is_empty());
+        let many: Vec<u32> = (0..=proto::procs::MAX_PIDS as u32).collect();
+        let e = c.processes_by_pid(&many).unwrap_err();
+        assert!(matches!(&e, ConnError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput), "{e:?}");
+        // on a subscription
+        d.directory(&[("cpu", 10)]).unwrap();
+        let mut s = c.subscribe().unwrap();
+        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
+        d.frame(resp::PROCS, b"sort=cpu\npids=1\n\n1\troot\n").unwrap();
+        assert_eq!(s.processes_by_pid(&[1]).unwrap()[0].pid, 1);
+        assert!(s.processes_by_pid_report(&[]).unwrap().by_pid);
     }
 
     #[test]

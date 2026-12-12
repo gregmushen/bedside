@@ -137,24 +137,36 @@ fn sum2(a: Option<f64>, b: Option<f64>) -> f64 {
     if a.is_none() && b.is_none() { -1.0 } else { a.unwrap_or(0.0) + b.unwrap_or(0.0) }
 }
 
+/// The order of an answer's rows: highest `k` first, then by pid.
+fn by_rank(list: &[Proc], k: Key, a: usize, b: usize) -> std::cmp::Ordering {
+    let (ra, rb) = (list[a].rank(k), list[b].rank(k));
+    if ra != rb {
+        return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
+    }
+    list[a].pid.cmp(&list[b].pid)
+}
+
 /// Indices of the `n` highest-ranked processes for `k` (ties: lower pid).
 pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
     if n == 0 || list.is_empty() {
         return Vec::new();
     }
     let mut idx: Vec<usize> = (0..list.len()).collect();
-    let cmp = |&a: &usize, &b: &usize| {
-        let (ra, rb) = (list[a].rank(k), list[b].rank(k));
-        if ra != rb {
-            return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
-        }
-        list[a].pid.cmp(&list[b].pid)
-    };
+    let cmp = |&a: &usize, &b: &usize| by_rank(list, k, a, b);
     if n < idx.len() {
         idx.select_nth_unstable_by(n, cmp);
         idx.truncate(n);
     }
     idx.sort_by(cmp);
+    idx
+}
+
+/// [`top_n`] among the processes whose pid is in `pids`.
+pub fn top_of(list: &[Proc], k: Key, n: usize, pids: &[u32]) -> Vec<usize> {
+    let want: std::collections::HashSet<u32, sys::FastBuildHasher> = pids.iter().copied().collect();
+    let mut idx: Vec<usize> = (0..list.len()).filter(|&i| u32::try_from(list[i].pid).is_ok_and(|p| want.contains(&p))).collect();
+    idx.sort_by(|&a, &b| by_rank(list, k, a, b));
+    idx.truncate(n);
     idx
 }
 
@@ -1353,6 +1365,14 @@ impl Scanner {
 
     /// Answer: header, then the top `o.n` rows for `o.key`.
     pub fn write(&mut self, out: &mut String, o: Opts) {
+        self.write_pids(out, o, &[]);
+    }
+
+    /// [`Scanner::write`] for the processes in `pids` only (none: every
+    /// process), still sorted by `o.key` and at most `o.n`; the header
+    /// says `pids=` how many were asked for. A pid the scan did not see
+    /// (gone, or not readable) has no row.
+    pub fn write_pids(&mut self, out: &mut String, o: Opts, pids: &[u32]) {
         let _ = write!(
             out,
             "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n\n",
@@ -1370,7 +1390,11 @@ impl Scanner {
             out.pop();
             let _ = write!(out, "e12span={}\n\n", self.apps.ledger.span_s(sys::mono_ns()));
         }
-        let top = top_n(&self.list, o.key, o.n.min(500));
+        if !pids.is_empty() {
+            out.pop();
+            let _ = write!(out, "pids={}\n\n", pids.len());
+        }
+        let top = if pids.is_empty() { top_n(&self.list, o.key, o.n.min(500)) } else { top_of(&self.list, o.key, o.n.min(500), pids) };
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
             let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args).1).map(|&i| self.list[i].pid).collect();

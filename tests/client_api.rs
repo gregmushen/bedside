@@ -84,6 +84,16 @@ fn exercise(mut c: Client) {
     assert!(info.host().is_some(), "{info:?}");
     assert_eq!(info.proto(), Some(proto::VERSION));
 
+    // processes by pid: this test's own process (the daemon sees it: same
+    // user), with its command line on the local socket; a pid nobody has
+    // has no row
+    assert!(info.serves_procs_by_pid(), "{info:?}");
+    let me = std::process::id();
+    let p = c.processes_by_pid_report(&[me, u32::MAX - 1]).unwrap();
+    assert!(p.by_pid);
+    assert_eq!(p.processes.iter().map(|r| r.pid).collect::<Vec<_>>(), [me], "{p:?}");
+    assert!(p.processes[0].args.is_some() && p.processes[0].mem.is_some(), "{p:?}");
+
     // the daemon's errors, typed
     let mut b = Vec::new();
     proto::encode_agents(&mut b, 0, 0);

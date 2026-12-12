@@ -147,10 +147,10 @@ impl Daemon<'_> {
     /// Answer a process request. A cold start (nobody asked in the last
     /// 10 s) scans once and answers without rates (window=0); clients ask
     /// again a second later. The daemon never sleeps for a client.
-    fn answer_procs(&mut self, tcp: bool, payload: &[u8], out: &mut Vec<u8>) {
-        let mut r = Reader::new(payload);
-        let kraw = r.byte().unwrap_or(0);
-        let n = r.u16le().unwrap_or(20);
+    /// A pid list (bedside after 0.3.0) answers only those processes;
+    /// Err: the list is malformed or too long.
+    fn answer_procs(&mut self, tcp: bool, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        let (kraw, n, pids) = proto::procs::decode_request(payload).map_err(|_| "Corrupt")?;
         let key = match procs::Key::from_u8(kraw) {
             Some(k) if self.procs.keys()[k as usize] => k,
             _ => procs::Key::Cpu,
@@ -170,7 +170,8 @@ impl Daemon<'_> {
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
         let args = disclose(&self.cfg.proc_args, tcp);
-        text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write(s, procs::Opts { key, n: (n as usize).max(1), args }));
+        text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write_pids(s, procs::Opts { key, n: (n as usize).max(1), args }, &pids));
+        Ok(())
     }
 
     /// The authentication requests (`a`, `h`), and the gate in front of
@@ -417,7 +418,7 @@ impl Daemon<'_> {
             }
             req::PROCS => {
                 let tcp = self.clients[ci].tcp;
-                self.answer_procs(tcp, payload, out);
+                self.answer_procs(tcp, payload, out)?;
             }
             req::AGENTS => {
                 let mut r = Reader::new(payload);
@@ -527,6 +528,32 @@ mod tests {
             assert_eq!(hdr.sort, procs::Key::Mem);
             let me = rows.iter().find(|r| r.pid == std::process::id() as i32).expect("own process");
             assert_eq!(!me.args.is_empty(), want_args, "{proc_args} tcp={tcp}");
+            // a pid list: only those processes (a pid nobody has: no row),
+            // command lines by the same rule
+            assert!(String::from_utf8_lossy(&d.info).contains("\nproc_pids=1\n"));
+            let me = std::process::id();
+            let mut b = Vec::new();
+            proto::procs::encode_request_pids(&mut b, proto::procs::SortKey::Cpu, 3, &[me, 1, u32::MAX - 1]).unwrap();
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!(ty, resp::PROCS);
+            let p = proto::procs::parse(&body).unwrap();
+            assert!(p.by_pid && String::from_utf8_lossy(&body).contains("\npids=3\n"));
+            assert!(p.processes.iter().all(|r| r.pid == me || r.pid == 1), "{:?}", p.processes);
+            let mine = p.processes.iter().find(|r| r.pid == me).expect("own process");
+            assert_eq!(mine.args.is_some(), want_args, "{proc_args} tcp={tcp}");
+            // more than MAX_PIDS, or a list cut short: Corrupt
+            for payload in [[&[0u8, 1, 0][..], &257u16.to_le_bytes(), &[0; 257 * 4]].concat(), vec![0, 1, 0, 2, 0, 1, 0, 0, 0]] {
+                let mut b = Vec::new();
+                let at = proto::begin(&mut b, req::PROCS);
+                b.extend_from_slice(&payload);
+                proto::end(&mut b, at);
+                c.write_all(&b).unwrap();
+                d.read_client(0);
+                let (ty, body) = read_answer(&mut d, &mut c);
+                assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
+            }
         }
         let mut d = test_daemon(&cfg);
         let mut c = attach(&mut d);

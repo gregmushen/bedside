@@ -95,6 +95,69 @@ pub fn encode_request(b: &mut Vec<u8>, key: SortKey, n: u16) {
     crate::end(b, at);
 }
 
+/// Most pids a `p` request may list ([`encode_request_pids`]); a daemon
+/// answers a longer list `E` `Corrupt`.
+pub const MAX_PIDS: usize = 256;
+
+/// A `p` request frame for the processes in `pids` only (bedside after
+/// 0.3.0; [`crate::info::Info::serves_procs_by_pid`]): the `key` and `n`
+/// of [`encode_request`], then u16 count and count × u32 pid. The answer
+/// has a row for each of them the daemon sees (a pid that has exited, or
+/// whose counters it cannot read, has none), sorted by `key`, at most `n`,
+/// and says `pids=` in its header ([`Processes::by_pid`]). An older daemon
+/// ignores the list and answers its top `n`. None: more than
+/// [`MAX_PIDS`] pids. No pids is the plain request.
+///
+/// ```
+/// use bedside_proto::procs::{self, SortKey};
+///
+/// let mut b = Vec::new();
+/// procs::encode_request_pids(&mut b, SortKey::Cpu, 2, &[7, 300]).unwrap();
+/// assert_eq!(&b[4..], &[b'p', 0, 2, 0, 2, 0, 7, 0, 0, 0, 0x2c, 1, 0, 0]);
+/// assert_eq!(procs::decode_request(&b[5..]).unwrap(), (0, 2, vec![7, 300]));
+/// ```
+pub fn encode_request_pids(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) -> Option<()> {
+    use crate::codec::Put as _;
+    if pids.len() > MAX_PIDS {
+        return None;
+    }
+    let at = crate::begin(b, crate::req::PROCS);
+    b.push(key.as_u8());
+    b.u16le(n);
+    if !pids.is_empty() {
+        b.u16le(pids.len() as u16);
+        for &p in pids {
+            b.u32le(p);
+        }
+    }
+    crate::end(b, at);
+    Some(())
+}
+
+/// A `p` request's payload: the key byte (as sent; it may be one this
+/// version does not know), n (20 when absent) and the pids (empty: every
+/// process). Bytes after the list are ignored, for fields a later
+/// version may add. Corrupt: a pid list that is cut short or longer than
+/// [`MAX_PIDS`].
+pub fn decode_request(payload: &[u8]) -> Result<(u8, u16, Vec<u32>), Corrupt> {
+    let mut r = crate::codec::Reader::new(payload);
+    let key = r.byte().unwrap_or(0);
+    // a short n, as before the pid list: 20, the rest ignored
+    let Ok(n) = r.u16le() else { return Ok((key, 20, Vec::new())) };
+    let mut pids = Vec::new();
+    if r.rest() > 0 {
+        let count = r.u16le()? as usize;
+        if count > MAX_PIDS {
+            return Err(Corrupt);
+        }
+        pids.reserve(count);
+        for _ in 0..count {
+            pids.push(r.u32le()?);
+        }
+    }
+    Ok((key, n, pids))
+}
+
 /// One process of a `P` answer.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
@@ -195,6 +258,11 @@ pub struct Processes {
     /// how long the 12-hour energy column covers so far (macOS; zero:
     /// not offered)
     pub energy_span: Duration,
+    /// the answer holds only the pids the request listed (`pids=` in the
+    /// header; [`encode_request_pids`]). False from a daemon that ignored
+    /// the list (bedside 0.3.0 and older), whose rows are its top
+    /// processes.
+    pub by_pid: bool,
     /// the processes, by the sort key, highest first
     pub processes: Vec<Process>,
 }
@@ -238,6 +306,7 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
             "window" => p.window = secs(v),
             "interval" => p.interval = secs(v),
             "e12span" => p.energy_span = secs(v),
+            "pids" => p.by_pid = true,
             _ => {}
         }
     }
@@ -295,6 +364,31 @@ mod tests {
         let mut b = Vec::new();
         encode_request(&mut b, SortKey::Time, 500);
         assert_eq!(b, [4, 0, 0, 0, b'p', 5, 0xf4, 1]);
+    }
+
+    #[test]
+    fn pid_lists() {
+        let mut b = Vec::new();
+        encode_request_pids(&mut b, SortKey::Mem, 5, &[]).unwrap();
+        let mut plain = Vec::new();
+        encode_request(&mut plain, SortKey::Mem, 5);
+        assert_eq!(b, plain, "no pids: the plain request");
+        assert_eq!(decode_request(&b[5..]).unwrap(), (1, 5, vec![]));
+        let many: Vec<u32> = (1..=MAX_PIDS as u32).collect();
+        let mut b = Vec::new();
+        encode_request_pids(&mut b, SortKey::Cpu, 9, &many).unwrap();
+        assert_eq!(decode_request(&b[5..]).unwrap(), (0, 9, many.clone()));
+        assert_eq!(encode_request_pids(&mut Vec::new(), SortKey::Cpu, 9, &[many, vec![1]].concat()), None);
+        // what bedside 0.3.0 accepted still reads the same
+        assert_eq!(decode_request(b"").unwrap(), (0, 20, vec![]));
+        assert_eq!(decode_request(&[3, 7]).unwrap(), (3, 20, vec![]));
+        // a list cut short or too long; bytes after a list are ignored
+        assert_eq!(decode_request(&[0, 1, 0, 2, 0, 1, 0, 0, 0]), Err(Corrupt));
+        assert_eq!(decode_request(&[0, 1, 0, 1]), Err(Corrupt));
+        assert_eq!(decode_request(&[&[0u8, 1, 0][..], &257u16.to_le_bytes(), &[0; 257 * 4]].concat()), Err(Corrupt));
+        assert_eq!(decode_request(&[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff]).unwrap(), (0, 1, vec![9]));
+        assert!(parse(b"sort=cpu\npids=2\n\n").unwrap().by_pid);
+        assert!(!parse(b"sort=cpu\n\n").unwrap().by_pid);
     }
 
     #[test]
