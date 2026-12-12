@@ -380,6 +380,8 @@ ignored and later versions may append fields:
 | `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
 | `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
 | `auto` | `auto=raw,1m` | the budgets a planner owns: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand |
+| `auto.retention` | `auto.retention=1m,15m,jobs` | the retentions a planner owns, the same way (`[retention]` lines) |
+| `auto.total` | `auto.total=1` | `[budget] total` is `"auto"` or absent: the `store.total` budget is the daemon's recommendation for its machine |
 | `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
 
 `u` carries text lines, each optional:
@@ -388,8 +390,9 @@ ignored and later versions may append fields:
 |------|---------|
 | `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (0 or more, as the config file takes) |
 | `budget.<c>=<bytes>` or `budget.<c>=off` | that `[budget]` key, or none |
-| `budget.total=<bytes>` or `budget.total=off` | `[budget] total` |
+| `budget.total=<bytes>`, `budget.total=off` or `budget.total=auto` | `[budget] total` |
 | `auto=<c>,<c>` | these budgets set in this request are a planner's: marked `# auto` (after any comment there), or with no line when `off`; the other budgets set in it lose the mark, and one set `off` is written `"off"` |
+| `auto.retention=<c>,<c>` | these retentions set in this request are a planner's: marked `# auto` (no line added at the default); the others set in it lose the mark |
 
 The daemon writes the keys that differ from its config file into it,
 changing nothing else there (comments, other sections and key spellings
@@ -897,7 +900,8 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
-| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
+| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), the total limit in use, files |
+| `store.limit` | `auto`, `set` or `off` | whose the total is: the daemon's recommendation (`[budget] total` "auto" or absent), a size in the config, or none. The `store.*` retention and budgets are those in use: the planner's settings planned (docs/STORAGE.md) |
 
 Unknown keys must be ignored.
 

@@ -40,6 +40,10 @@ pub struct Db {
     /// retention they weigh `total` with (crate::budget)
     pub budgets: crate::budget::Budgets,
     pub jobs_retention: i64,
+    /// the retention the time pass deletes raw, 1m and 15m files by, when
+    /// not the tiers' own (the storage planner's under a total:
+    /// crate::storageplan::time_retention)
+    pub time_retention: Option<[i64; 3]>,
     /// Sealed hours not yet stored (a full disk), oldest first: stored in
     /// that order, so that a later seal of the same hour wins
     pending: VecDeque<Pending>,
@@ -107,6 +111,7 @@ impl Db {
             quiet: false,
             budgets: crate::budget::Budgets::default(),
             jobs_retention: 180 * 86400,
+            time_retention: None,
             pending: VecDeque::new(),
             next_pending: 0,
             last_retry_ns: 0,
@@ -647,7 +652,10 @@ impl Db {
     /// jobs/). Returns what the budgets deleted.
     pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
         let mut removed = 0;
-        for t in self.tiers.all() {
+        for (i, mut t) in self.tiers.all().into_iter().enumerate() {
+            if let Some(r) = self.time_retention {
+                t.retention = r[i];
+            }
             removed += store::apply_retention(&self.root, &t, now);
         }
         let t = crate::budget::enforce(&self.root, &self.tiers, self.jobs_retention, &self.budgets, now);

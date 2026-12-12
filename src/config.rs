@@ -222,8 +222,12 @@ pub struct Config {
     pub psu_efficiency: f64,
     pub tiers: Tiers,
     pub jobs_retention: i64,
-    /// [budget]: size limits on top of the retention (crate::budget)
+    /// [budget]: size limits on top of the retention (crate::budget), as
+    /// written; `total` is None for "auto" too ([`StorageAuto`])
     pub budgets: crate::budget::Budgets,
+    /// which `[retention]` and `[budget]` settings are the storage
+    /// planner's, to be replanned by the daemon (crate::storageplan)
+    pub storage_auto: StorageAuto,
     pub listen: Vec<String>,
     pub hosts: Vec<Host>,
     pub plug: Plug,
@@ -301,6 +305,7 @@ impl Default for Config {
             tiers: Tiers::default(),
             jobs_retention: 180 * 86400,
             budgets: crate::budget::Budgets::default(),
+            storage_auto: StorageAuto::default(),
             listen: Vec::new(),
             hosts: Vec::new(),
             plug: Plug::default(),
@@ -592,6 +597,10 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         let val = unquote(val_raw);
         apply_kv(cfg, &section, key, val, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?;
     }
+    // the lines there are say whose they are; a missing line stays as it was
+    for (section, marks) in [("budget", &mut cfg.storage_auto.budget), ("retention", &mut cfg.storage_auto.retention)] {
+        each_line(text, section, |c, _, comment| marks[c] = has_auto_mark(comment));
+    }
     crate::features::fit_config(cfg);
     Ok(())
 }
@@ -631,6 +640,14 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             }
         }
         "budget" => {
+            if key == "total" {
+                // "auto" (the default): the daemon's recommendation for this machine
+                cfg.storage_auto.total = val.eq_ignore_ascii_case("auto");
+                if cfg.storage_auto.total {
+                    cfg.budgets.total = None;
+                    return Ok(());
+                }
+            }
             let b = crate::budget::parse_size(val)?;
             match cfg.budgets.slot(key) {
                 Some(slot) => *slot = b,
@@ -903,6 +920,25 @@ impl Storage {
     }
 }
 
+/// Which storage settings are the planner's (docs/STORAGE.md, "One total
+/// per machine"): the daemon replans them from the disk and the growth
+/// it measures. Set by hand: `[budget] total` with a size or "off", and a
+/// raw, 1m, 15m or jobs line of `[retention]` or `[budget]` without the
+/// [`AUTO_MARK`] comment. A missing line is the planner's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageAuto {
+    /// `[budget] total = "auto"` (or no `total` line)
+    pub total: bool,
+    pub budget: [bool; 4],
+    pub retention: [bool; 4],
+}
+
+impl Default for StorageAuto {
+    fn default() -> StorageAuto {
+        StorageAuto { total: true, budget: [true; 4], retention: [true; 4] }
+    }
+}
+
 /// Write the settings of `st` that differ from `old` into the config file
 /// at `path` (created when missing), changing only those `[retention]` and
 /// `[budget]` keys. A budget set to unlimited loses its line.
@@ -920,10 +956,22 @@ pub const AUTO_MARK: &str = "# auto";
 /// those whose `[budget]` line ends its comment with [`AUTO_MARK`], and
 /// those without a line. A line without the mark (`"off"` included) was
 /// set by hand.
+#[cfg(test)]
 pub fn budget_auto_marks(text: &str) -> [bool; 4] {
     let mut out = [true; 4];
-    each_budget_line(text, |c, _code, comment| out[c] = has_auto_mark(comment));
+    each_line(text, "budget", |c, _code, comment| out[c] = has_auto_mark(comment));
     out
+}
+
+/// The planner's settings in config text `text` ([`StorageAuto`]); a
+/// text that does not parse gives the defaults (every setting the
+/// planner's).
+pub fn storage_auto_marks(text: &str) -> StorageAuto {
+    let mut cfg = Config::default();
+    match apply(&mut cfg, text) {
+        Ok(()) => cfg.storage_auto,
+        Err(_) => StorageAuto::default(),
+    }
 }
 
 /// Whether a line's comment ends with [`AUTO_MARK`] (`# auto`, or a
@@ -934,8 +982,8 @@ fn has_auto_mark(comment: &str) -> bool {
 }
 
 /// Calls `f(category, code, comment)` for each raw, 1m, 15m or jobs line
-/// under `[budget]` (any of its sections).
-fn each_budget_line(text: &str, mut f: impl FnMut(usize, &str, &str)) {
+/// under `[section]` (any of its sections).
+fn each_line(text: &str, section: &str, mut f: impl FnMut(usize, &str, &str)) {
     let mut cur = String::new();
     for line in text.split('\n') {
         let code = strip_comment(line);
@@ -944,7 +992,7 @@ fn each_budget_line(text: &str, mut f: impl FnMut(usize, &str, &str)) {
             cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
             continue;
         }
-        if cur != "budget" {
+        if cur != section {
             continue;
         }
         if let Some(eq) = t.find('=')
@@ -955,10 +1003,10 @@ fn each_budget_line(text: &str, mut f: impl FnMut(usize, &str, &str)) {
     }
 }
 
-/// `text` with [`AUTO_MARK`] on the `[budget]` lines of the categories in
+/// `text` with [`AUTO_MARK`] on the `[section]` lines of the categories in
 /// `auto` (after a comment already there) and taken off the others; other
 /// comments stay.
-fn mark_auto(text: &str, auto: [bool; 4]) -> String {
+fn mark_auto(text: &str, section: &str, auto: [bool; 4]) -> String {
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     for line in text.split('\n') {
@@ -967,7 +1015,7 @@ fn mark_auto(text: &str, auto: [bool; 4]) -> String {
         if t.starts_with('[') {
             cur = t.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
         }
-        let cat = t.find('=').filter(|_| cur == "budget").and_then(|eq| crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim())));
+        let cat = t.find('=').filter(|_| cur == section).and_then(|eq| crate::budget::NAMES.iter().position(|n| *n == unquote(t[..eq].trim())));
         let Some(c) = cat else {
             lines.push(line.to_string());
             continue;
@@ -990,42 +1038,67 @@ fn mark_auto(text: &str, auto: [bool; 4]) -> String {
     lines.join("\n")
 }
 
-/// [`save_storage`], and with `auto` the budget lines marked as a
-/// planner's ([`AUTO_MARK`]) or not.
-pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, auto: Option<[bool; 4]>) -> io::Result<()> {
+/// [`save_storage`], and with `auto` whose each setting is: the
+/// planner's lines carry [`AUTO_MARK`] (a retention or budget of the
+/// planner's with no line keeps having none; `total` "auto" is written
+/// only over a line already there), the others lose it.
+pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, auto: Option<StorageAuto>) -> io::Result<()> {
     let text = match sys::read_file(path, 1 << 20) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
     let names = crate::budget::NAMES;
-    let ret: Vec<(&str, Option<String>)> =
-        (0..4).filter(|&i| st.retention[i] != old.retention[i]).map(|i| (names[i], Some(fmt_retention(st.retention[i])))).collect();
+    let old_auto = storage_auto_marks(&text);
+    let mut line = [[false; 4]; 2];
+    for (k, section) in ["budget", "retention"].into_iter().enumerate() {
+        each_line(&text, section, |c, _, _| line[k][c] = true);
+    }
+    let (bline, rline) = (line[0], line[1]);
+    let def = Storage::of(&Config::default());
+    let mut ret: Vec<(&str, Option<String>)> = Vec::new();
+    for i in 0..4 {
+        let changed = st.retention[i] != old.retention[i];
+        let write = match auto {
+            // the planner's at the default with no line: still no line
+            Some(a) if a.retention[i] => changed && (rline[i] || st.retention[i] != def.retention[i]) || rline[i] && !old_auto.retention[i],
+            Some(_) => changed || !rline[i] || old_auto.retention[i],
+            None => changed,
+        };
+        if write {
+            ret.push((names[i], Some(fmt_retention(st.retention[i]))));
+        }
+    }
     let size = |b: Option<u64>| b.map(|b| format!("\"{}\"", crate::budget::fmt_size(b)));
     let mut bud: Vec<(&str, Option<String>)> =
         (0..4).filter(|&i| st.budgets.cat[i] != old.budgets.cat[i]).map(|i| (names[i], size(st.budgets.cat[i]))).collect();
     if let Some(a) = auto {
         // no budget: no line when it is the planner's, `"off"` when set by
         // hand (a missing line reads as the planner's)
-        let mut line = [false; 4];
-        each_budget_line(&text, |c, _, _| line[c] = true);
         for i in (0..4).filter(|&i| st.budgets.cat[i].is_none()) {
             bud.retain(|(n, _)| *n != names[i]);
-            if a[i] && line[i] {
+            if a.budget[i] && bline[i] {
                 bud.push((names[i], None));
-            } else if !a[i] && (!line[i] || old.budgets.cat[i].is_some()) {
+            } else if !a.budget[i] && (!bline[i] || old.budgets.cat[i].is_some()) {
                 bud.push((names[i], Some("\"off\"".into())));
             }
         }
     }
-    if st.budgets.total != old.budgets.total {
-        bud.push(("total", size(st.budgets.total)));
+    let total_auto = auto.map(|a| a.total);
+    match total_auto {
+        Some(true) if !old_auto.total => bud.push(("total", Some("\"auto\"".into()))),
+        Some(true) => {}
+        Some(false) if old_auto.total || st.budgets.total != old.budgets.total => {
+            bud.push(("total", Some(size(st.budgets.total).unwrap_or_else(|| "\"off\"".into()))));
+        }
+        _ if st.budgets.total != old.budgets.total => bud.push(("total", size(st.budgets.total))),
+        _ => {}
     }
     let before = text.clone();
     let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
     let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
     let text = match auto {
-        Some(a) => mark_auto(&text, a),
+        Some(a) => mark_auto(&mark_auto(&text, "budget", a.budget), "retention", a.retention),
         None => text,
     };
     if text == before && path.exists() {
@@ -1040,11 +1113,15 @@ pub fn save_storage_marked(path: &std::path::Path, old: &Storage, st: &Storage, 
     sys::write_atomic(dir, file, text.as_bytes())
 }
 
-/// Re-read only `[retention]` and `[budget]` from the config file at `path`.
-pub fn load_storage(path: &std::path::Path) -> io::Result<Storage> {
+/// Re-read only `[retention]` and `[budget]` from the config file at
+/// `path`, with whose each setting is; a missing file is the defaults.
+pub fn load_storage(path: &std::path::Path) -> io::Result<(Storage, StorageAuto)> {
+    if !path.exists() {
+        return Ok((Storage::of(&Config::default()), StorageAuto::default()));
+    }
     let mut cfg = load(Some(&path.to_string_lossy()))?;
     finish(&mut cfg);
-    Ok(Storage::of(&cfg))
+    Ok((Storage::of(&cfg), cfg.storage_auto))
 }
 
 #[cfg(test)]
@@ -1273,37 +1350,84 @@ url = "http://192.0.2.10"
         std::fs::write(&p, "[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\njobs = \"1M\"\n[x]\nraw = 1\n").unwrap();
         // 1m has no line: the planner's
         assert_eq!(budget_auto_marks(&std::fs::read_to_string(&p).unwrap()), [true, true, false, false]);
-        let old = load_storage(&p).unwrap();
+        let old = load_storage(&p).unwrap().0;
+        let m = |b: [bool; 4]| Some(StorageAuto { total: false, budget: b, retention: [true; 4] });
         let mut st = old;
         st.budgets.cat[1] = Some(3 << 20);
         st.budgets.total = Some(1 << 30);
-        save_storage_marked(&p, &old, &st, Some([false, true, true, true])).unwrap();
+        save_storage_marked(&p, &old, &st, m([false, true, true, true])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         // a comment of the user's stays, the mark goes after it
         assert_eq!(out, "[budget]\nraw = \"5M\"\n15m = \"9M\"  # mine # auto\njobs = \"1M\"   # auto\n1m = \"3M\"   # auto\ntotal = \"1G\"\n[x]\nraw = 1\n");
         assert_eq!(budget_auto_marks(&out), [false, true, true, true]);
         // only the marks change: still written; nothing changes: untouched
-        save_storage_marked(&p, &st, &st, Some([true, true, false, true])).unwrap();
+        save_storage_marked(&p, &st, &st, m([true, true, false, true])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         assert!(out.starts_with("[budget]\nraw = \"5M\"   # auto\n15m = \"9M\"  # mine\n"), "{out}");
         let before = std::fs::metadata(&p).unwrap().modified().unwrap();
-        save_storage_marked(&p, &st, &st, Some([true, true, false, true])).unwrap();
+        save_storage_marked(&p, &st, &st, m([true, true, false, true])).unwrap();
         assert_eq!(std::fs::metadata(&p).unwrap().modified().unwrap(), before);
         // no budget set by hand stays "off"; the planner's has no line
         let mut off = st;
         off.budgets.cat = [None, None, Some(9 << 20), None];
-        save_storage_marked(&p, &st, &off, Some([false, true, false, false])).unwrap();
+        save_storage_marked(&p, &st, &off, m([false, true, false, false])).unwrap();
         let out = std::fs::read_to_string(&p).unwrap();
         assert_eq!(out, "[budget]\nraw = \"off\"\n15m = \"9M\"  # mine\njobs = \"off\"\ntotal = \"1G\"\n[x]\nraw = 1\n");
         assert_eq!(budget_auto_marks(&out), [false, true, false, false]);
-        assert_eq!(load_storage(&p).unwrap().budgets.cat, off.budgets.cat);
-        save_storage_marked(&p, &off, &off, Some([true, true, false, true])).unwrap();
+        assert_eq!(load_storage(&p).unwrap().0.budgets.cat, off.budgets.cat);
+        save_storage_marked(&p, &off, &off, m([true, true, false, true])).unwrap();
         assert!(std::fs::read_to_string(&p).unwrap().starts_with("[budget]\n15m = \"9M\"  # mine\ntotal"));
         // retention in seconds survives
         let mut sec = off;
         sec.retention = [61, 120, 0, 86400];
         save_storage_marked(&p, &off, &sec, None).unwrap();
-        assert_eq!(load_storage(&p).unwrap().retention, sec.retention);
+        assert_eq!(load_storage(&p).unwrap().0.retention, sec.retention);
+    }
+
+    /// `[budget] total`: absent or "auto" is the planner's, "off" no
+    /// limit; `[retention]` lines carry `# auto` as budgets do. A config
+    /// #171 wrote (a size total, marked budgets, unmarked retention) still
+    /// loads, with its total and retention set by hand.
+    #[test]
+    fn total_auto_and_retention_marks() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.storage_auto, StorageAuto::default());
+        apply(&mut cfg, "[budget]\ntotal = \"auto\"\n").unwrap();
+        assert!(cfg.storage_auto.total && cfg.budgets.total.is_none());
+        apply(&mut cfg, "[budget]\ntotal = \"off\"\n").unwrap();
+        assert!(!cfg.storage_auto.total && cfg.budgets.total.is_none());
+        let old = "[retention]\nraw = 7\n\n[budget]\nraw = \"20M\"   # auto\ntotal = \"250M\"\n";
+        let mut cfg = Config::default();
+        apply(&mut cfg, old).unwrap();
+        assert_eq!(cfg.storage_auto, StorageAuto { total: false, budget: [true; 4], retention: [false, true, true, true] });
+        assert_eq!((cfg.budgets.total, cfg.tiers.raw.retention), (Some(250 << 20), 7 * 86400));
+        let dir = crate::store::TmpDir::new("cfg-total-auto");
+        let p = dir.0.join("config.toml");
+        std::fs::write(&p, old).unwrap();
+        let (st, marks) = load_storage(&p).unwrap();
+        assert_eq!(marks, cfg.storage_auto);
+        // everything back to the planner's: total "auto", raw's retention
+        // marked (it has a line), no line added for the others
+        let mut new = st;
+        new.retention[0] = 400 * 86400;
+        new.budgets.cat[0] = None;
+        new.budgets.total = None;
+        save_storage_marked(&p, &st, &new, Some(StorageAuto::default())).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out, "[retention]\nraw = 400   # auto\n\n[budget]\ntotal = \"auto\"\n");
+        assert_eq!(storage_auto_marks(&out), StorageAuto::default());
+        // an auto retention away from the default gets a marked line; one
+        // set by hand loses the mark; "off" is written for no limit
+        let mut hand = new;
+        hand.retention[1] = 365 * 86400;
+        hand.retention[3] = 5 * 365 * 86400;
+        let marks = StorageAuto { total: false, budget: [true; 4], retention: [true, false, true, true] };
+        save_storage_marked(&p, &new, &hand, Some(marks)).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(out, "[retention]\nraw = 400   # auto\n1m = 365\njobs = 1825   # auto\n\n[budget]\ntotal = \"off\"\n");
+        assert_eq!(load_storage(&p).unwrap(), (hand, marks));
+        // no file: the defaults, all the planner's
+        assert_eq!(load_storage(&dir.0.join("none.toml")).unwrap(), (Storage::of(&Config::default()), StorageAuto::default()));
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub fn status(cfg: &Config) -> io::Result<()> {
         Some(note) => {
             let _ = writeln!(o, "storage    {note}");
         }
-        None => storage(&mut o, cfg, now),
+        None => storage(&mut o, cfg, now, daemon_info.as_deref()),
     }
     #[cfg(feature = "collector")]
     if cfg.collector.on() {
@@ -137,13 +137,14 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
 /// `bedside storage [--target SIZE|auto|off] [--dry-run]`: the storage
 /// planner of the TUI's storage page for this machine (crate::storageplan).
 /// Without `--target` it shows the settings in use and the recommended
-/// total; with it, every row's budget is the planner's for that total and
-/// the retention stays. The local daemon applies them (`u`, or the file
+/// total; with it, the total becomes that ("auto": the recommendation,
+/// re-evaluated by the daemon), and the planner's rows are planned for it
+/// (rows set by hand stay as they are). The local daemon applies them (`u`, or the file
 /// written here and `l` for a daemon without `storage_cfg=1`); with no
 /// daemon running the config file is written for its next start.
 #[cfg(feature = "storage")]
 pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Result<()> {
-    use crate::storageplan::{self as sp, Choice, Input};
+    use crate::storageplan::{self as sp, Choice, Input, Total};
     let now = sys::now();
     // the daemon's own figures and config file, when it serves them
     let mut daemon: Option<(crate::proto::Conn, bool)> = None;
@@ -162,27 +163,31 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         }
         daemon = Some((cn, serves));
     }
-    let file_st = || -> io::Result<crate::config::Storage> {
-        if cfg.config_path.exists() { crate::config::load_storage(&cfg.config_path) } else { Ok(crate::config::Storage::of(&Config::default())) }
-    };
+    let file_st = || crate::config::load_storage(&cfg.config_path);
     let input = match input {
         Some(i) => i,
-        None => Input::gather(&cfg.data_dir, &cfg.config_path, &file_st()?, now),
+        None => {
+            let (st, marks) = file_st()?;
+            sp::resolve(&cfg.data_dir, &cfg.config_path, &st, marks, now).0
+        }
     };
     let rec = sp::recommend(&input);
     let total = match target {
         None => None,
-        Some("auto") => Some(Some(rec.bytes())),
-        Some(t) => Some(budget::parse_size(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("--target: {e}")))?),
+        Some(t) if t.eq_ignore_ascii_case("auto") => Some(Total::Auto),
+        Some(t) => Some(match budget::parse_size(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("--target: {e} (or auto)")))? {
+            Some(b) => Total::Size(b),
+            None => Total::Off,
+        }),
     };
     let base = Choice::current(&input);
-    let choice = total.map(|t| Choice::auto(&input, t));
+    let choice = total.map(|t| Choice { total: t, ..base });
     let mut o = storage_report(&input, &base, choice.as_ref());
     let Some(t) = total else {
         let _ = writeln!(
             o,
             "
-bedside storage --target {} sets the recommended total (--dry-run first shows what it does)",
+bedside storage --target auto|SIZE|off sets the total; auto is the recommendation ({}), followed as the disk and growth change (--dry-run first shows what it does)",
             budget::fmt_size(rec.bytes())
         );
         return print(&o);
@@ -212,7 +217,7 @@ dry run: nothing written
                 o,
                 "
 set {}: {}",
-                sp::size_label(t),
+                sp::total_label(t, rec.bytes()),
                 String::from_utf8_lossy(&m)
             );
         }
@@ -220,7 +225,7 @@ set {}: {}",
             if cfg.config_path.as_os_str().is_empty() {
                 return Err(io::Error::other("no config file to write"));
             }
-            crate::config::save_storage_marked(&cfg.config_path, &file_st()?, &st, Some(auto))?;
+            crate::config::save_storage_marked(&cfg.config_path, &file_st()?.0, &st, Some(auto))?;
             let _ = write!(
                 o,
                 "
@@ -273,14 +278,14 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let old = sp::plan_now(input);
     let p = ch.map_or(old, |c| sp::plan(input, c));
     let ch = ch.unwrap_or(base);
+    let lab = |t| sp::total_label(t, rec.bytes());
     if ch.total == base.total {
-        let _ = writeln!(o, "total        {}, settles at ~{}", sp::size_label(ch.total), h(p.steady));
+        let _ = writeln!(o, "total        {}, settles at ~{} (a limit, not reserved)", lab(ch.total), h(p.steady));
     } else {
-        let _ = writeln!(o, "total        {} → {}, settles at ~{}", sp::size_label(base.total), sp::size_label(ch.total), h(p.steady));
+        let _ = writeln!(o, "total        {} → {}, settles at ~{} (a limit, not reserved)", lab(base.total), lab(ch.total), h(p.steady));
     }
-    let (st, _) = p.storage(ch);
-    let del = sp::deletions(input, &st);
-    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>7} {:>12}  now", "store", "used", "per day", "budget", "keep", "history");
+    let del = sp::deletions(input, &p);
+    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>20} {:>12}  now", "store", "used", "per day", "budget", "keep", "history");
     let btxt = |p: &sp::Plan, c: usize| {
         let r = &p.rows[c];
         match (r.auto, r.budget) {
@@ -297,42 +302,68 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
         if btxt(&old, c) != b || old.rows[c].budget != r.budget {
             b = format!("{} → {b}", btxt(&old, c));
         }
-        let keep = if base.retention[c] != ch.retention[c] {
-            format!("{} → {}", sp::fmt_ret(base.retention[c]), sp::fmt_ret(ch.retention[c]))
-        } else {
-            sp::fmt_ret(ch.retention[c])
-        };
-        let hist = if r.days + 0.5 < ch.retention[c] as f64 / sp::DAY as f64 { format!("≈ {}", sp::fmt_days(r.days)) } else { sp::fmt_days(r.days) };
+        let ktxt = |r: &sp::Row| if r.ret_auto { format!("auto {}", sp::fmt_ret(r.retention)) } else { sp::fmt_ret(r.retention) };
+        let keep = if ktxt(&old.rows[c]) != ktxt(r) { format!("{} → {}", ktxt(&old.rows[c]), ktxt(r)) } else { ktxt(r) };
+        let hist = if r.days + 0.5 < r.retention as f64 / sp::DAY as f64 { format!("≈ {}", sp::fmt_days(r.days)) } else { sp::fmt_days(r.days) };
         let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
-        let line = format!("{:<6} {:>11} {:>12} {:>18} {:>7} {:>12}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist);
+        let line = format!("{:<6} {:>11} {:>12} {:>18} {:>20} {:>12}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist);
         let _ = writeln!(o, "{}", line.trim_end());
     }
     if p.over {
-        o.push_str("rows set by hand take more than the total: the total trims every row\n");
+        o.push_str("budgets set by hand take more than the total: cut to fit it\n");
     }
     o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the budgets\n");
     o
 }
 
-/// Disk use per category (tiers and jobs), the budgets, and the steady
-/// size each retention leads to at the recent growth (stat only).
-fn storage(o: &mut String, cfg: &Config, now: i64) {
-    let u = budget::usage(&cfg.data_dir, &cfg.tiers, cfg.jobs_retention, &cfg.budgets, now);
-    storage_table(o, &u);
+/// The total, disk use per category (tiers and jobs), the budgets, and
+/// the steady size each retention leads to at the recent growth (stat
+/// only). The settings are those in use: the daemon's when it reports
+/// them (`store.*`), else the config's as the daemon would plan them.
+fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
+    let (_, r) = crate::storageplan::resolve(&cfg.data_dir, &cfg.config_path, &crate::config::Storage::of(cfg), cfg.storage_auto, now);
+    let mut st = r.st;
+    let get = |k: &str| daemon_info?.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    let mut auto = r.auto;
+    for (i, name) in budget::NAMES.iter().chain(&["total"]).enumerate() {
+        let Some(u) = get(&format!("store.{name}")).and_then(budget::parse_info) else { continue };
+        if i == 4 {
+            st.budgets.total = u.budget;
+        } else {
+            st.retention[i] = u.retention;
+            st.budgets.cat[i] = u.budget;
+        }
+    }
+    if let Some(l) = get("store.limit") {
+        auto.total = l == "auto";
+    }
+    let limit = match st.budgets.total {
+        Some(t) if auto.total => format!("{} for all history (auto: what this machine's disk and growth suggest; a limit, not reserved)", budget::fmt_size(t)),
+        Some(t) => format!("{} for all history ([budget] total; a limit, not reserved)", budget::fmt_size(t)),
+        None => "none ([budget] total = \"off\")".to_string(),
+    };
+    let _ = writeln!(o, "limit      {limit}");
+    let mut tiers = cfg.tiers;
+    for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
+        t.retention = ret;
+    }
+    let u = budget::usage(&cfg.data_dir, &tiers, st.retention[3], &st.budgets, now);
+    storage_table(o, &u, &auto.retention);
 }
 
-fn storage_table(o: &mut String, u: &[budget::Usage; 5]) {
+fn storage_table(o: &mut String, u: &[budget::Usage; 5], auto: &[bool; 4]) {
     let _ = writeln!(o, "{:<6} {:>6} {:>11} {:>12} {:>17}  retention", "store", "files", "size", "per day", "oldest");
     for (i, x) in u[..4].iter().enumerate() {
         let _ = writeln!(
             o,
-            "{:<6} {:>6} {:>11} {:>12} {:>17}  {}d",
+            "{:<6} {:>6} {:>11} {:>12} {:>17}  {}d{}",
             budget::NAMES[i],
             x.files,
             sys::human_bytes(x.bytes as f64),
             x.per_day.map_or("-".into(), sys::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
-            x.retention.div_euclid(86400)
+            x.retention.div_euclid(86400),
+            if auto[i] { " (auto)" } else { "" }
         );
     }
     let st = budget::total_steady(u);
@@ -685,11 +716,11 @@ mod tests {
         let total =
             budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
         let mut o = String::new();
-        storage_table(&mut o, &[raw, m1, m1, jobs, total]);
+        storage_table(&mut o, &[raw, m1, m1, jobs, total], &[false, true, true, false]);
         let lines: Vec<&str> = o.lines().collect();
         assert_eq!(lines[0], "store   files        size      per day            oldest  retention");
         assert!(lines[1].starts_with("raw        73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d"), "{}", lines[1]);
-        assert!(lines[2].starts_with("1m          0         0 B            -                 -  730d"), "{}", lines[2]);
+        assert!(lines[2].starts_with("1m          0         0 B            -                 -  730d (auto)"), "{}", lines[2]);
         assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
         assert_eq!(lines[7], "  1m    0 B, 730 d retention (no complete files yet); no budget");
         assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
