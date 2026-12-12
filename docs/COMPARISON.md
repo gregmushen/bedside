@@ -77,7 +77,7 @@ design decisions had already been made.
 
 | check | result |
 |---|---|
-| Rust `recode` of every Zig chunk on mac (raw, 1m, 15m) | byte-identical |
+| Rust `recode` (a development command, since removed) of every Zig chunk on mac (raw, 1m, 15m) | byte-identical |
 | `import-host-telemetry` of the same synthetic archives (raw CSV + 1m `.htz`) by both | all 8 chunk files byte-identical (raw, rollups, merged buckets) |
 | `vitals-zig fsck` on Rust-written data | all OK |
 | `summary`, `summary --json`, `export --wall`, `jobs` from files, Zig vs Rust on the same data | identical output |

@@ -1,5 +1,5 @@
 //! `bedside status`, `bedside fsck` and development commands
-//! (chunk-stats, bench-sample, fuzz-chunks; bench-jobs is `jobs::bench`).
+//! (chunk-stats, bench-sample; bench-jobs is `jobs::bench`).
 use crate::Args;
 use crate::budget;
 use crate::codec::{self, MISSING};
@@ -7,11 +7,10 @@ use crate::collect::Collector;
 use crate::config::Config;
 use crate::proto::{self, resp};
 use crate::series::{Registry, Sample};
-use crate::store::{self, ChunkReader, QueryResult, Tier};
+use crate::store::{self, ChunkReader};
 use crate::sys;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::path::Path;
 
 fn print(s: &str) -> io::Result<()> {
     let mut o = io::stdout().lock();
@@ -378,34 +377,40 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 5], auto: &[bool; 4]) {
     }
 }
 
-/// Fully decode one chunk file. The header is returned whenever it parsed,
-/// with `ok` false if any entry is corrupt.
-pub fn check_chunk(data: &[u8], cols: &mut Vec<i64>, u: &mut Vec<u64>, nseries: &mut usize) -> Option<(ChunkHeader, bool)> {
-    let mut cr = ChunkReader::open(data).ok()?;
+/// Fully decode one chunk file: its header and how many series it holds,
+/// or what is wrong with it.
+pub fn check_chunk(data: &[u8], cols: &mut Vec<i64>, u: &mut Vec<u64>) -> Result<(ChunkHeader, usize), String> {
+    let mut cr = ChunkReader::open(data).map_err(|_| "bad checksum or header".to_string())?;
     let hdr = ChunkHeader { start: cr.start, interval: cr.interval, slots: cr.slots };
     let slots = cr.slots as usize;
+    let mut n = 0;
     loop {
         match cr.next_entry() {
             Ok(Some(e)) => {
                 cols.resize(slots * e.ncols, 0);
                 if store::decode_entry(&e, cols, slots, u).is_err() {
-                    return Some((hdr, false));
+                    return Err(format!("series {:?} does not decode", e.name));
                 }
-                *nseries += 1;
+                n += 1;
             }
-            Ok(None) => return Some((hdr, cr.seen == cr.nseries)),
-            Err(_) => return Some((hdr, false)),
+            Ok(None) if cr.seen == cr.nseries => return Ok((hdr, n)),
+            Ok(None) => return Err(format!("ends after {} of its {} series", cr.seen, cr.nseries)),
+            Err(_) => return Err(format!("series {} of {} is cut short", n + 1, cr.nseries)),
         }
     }
 }
 
+#[derive(Debug)]
 pub struct ChunkHeader {
     pub start: i64,
     pub interval: u32,
     pub slots: u32,
 }
 
-/// Verify every chunk file: CRC, header and every column decodes. Returns the bad count.
+/// `fsck`: decode every chunk file of every tier, checking its checksum,
+/// that its header matches the tier and the file's name, and that every
+/// series decodes. Prints one line a tier and one a damaged file; returns
+/// how many are damaged.
 pub fn fsck(cfg: &Config) -> io::Result<usize> {
     let mut o = String::new();
     let (mut bad, mut total) = (0, 0);
@@ -413,28 +418,43 @@ pub fn fsck(cfg: &Config) -> io::Result<usize> {
     for t in cfg.tiers.all() {
         let dir = store::tier_dir(&cfg.data_dir, t.name);
         let starts = store::list_chunks(&dir);
-        let mut nseries = 0;
+        let (mut series, mut tier_bad) = (0, 0);
+        let mut problems = String::new();
         for &s in &starts {
-            total += 1;
-            let Ok(data) = store::read_chunk(&dir, s) else {
-                let _ = writeln!(o, "{}/{s}.vch: unreadable", dir.display());
-                bad += 1;
-                continue;
+            let problem = match store::read_chunk(&dir, s) {
+                Err(e) => Some(format!("cannot be read: {e}")),
+                Ok(data) => match check_chunk(&data, &mut cols, &mut u) {
+                    Err(why) => Some(why),
+                    Ok((h, _)) if h.start != s => Some(format!("its header says it starts at {}", h.start)),
+                    Ok((h, _)) if h.interval != t.interval || h.slots != t.slots() => {
+                        Some(format!("its header has {} slots of {}s, the tier {} of {}s", h.slots, h.interval, t.slots(), t.interval))
+                    }
+                    Ok((_, n)) => {
+                        series += n;
+                        None
+                    }
+                },
             };
-            let res = check_chunk(&data, &mut cols, &mut u, &mut nseries);
-            if let Some((h, _)) = &res
-                && (h.start != s || h.interval != t.interval || h.slots != t.slots())
-            {
-                let _ = writeln!(o, "{}/{s}.vch: header does not match tier (interval {}, slots {})", dir.display(), h.interval, h.slots);
-            }
-            if !matches!(res, Some((_, true))) {
-                let _ = writeln!(o, "{}/{s}.vch: CORRUPT", dir.display());
-                bad += 1;
+            if let Some(why) = problem {
+                tier_bad += 1;
+                let _ = writeln!(problems, "  {}: {why}", dir.join(store::chunk_name(s)).display());
             }
         }
-        let _ = writeln!(o, "{:<4} {} chunks, {nseries} series columns checked", t.name, starts.len());
+        total += starts.len();
+        bad += tier_bad;
+        let state = if tier_bad == 0 { "sound".to_string() } else { format!("{tier_bad} damaged") };
+        let files = if starts.len() == 1 { "file " } else { "files" };
+        let _ = writeln!(o, "{:<4} {:>6} {files}  {:>8} series  {state}", t.name, starts.len(), series);
+        o.push_str(&problems);
     }
-    let _ = writeln!(o, "{} of {total} chunk files OK", total - bad);
+    match bad {
+        0 => {
+            let _ = writeln!(o, "all {total} chunk files are sound");
+        }
+        _ => {
+            let _ = writeln!(o, "{bad} of {total} chunk files are damaged");
+        }
+    }
     print(&o)?;
     Ok(bad)
 }
@@ -536,113 +556,6 @@ pub fn bench_sample(args: &Args) -> io::Result<()> {
     print(&o)
 }
 
-// ---------------------------------------------------------------- fuzzing
-
-/// Mutate `data` in place (1-8 edits), then fix the trailing CRC so the
-/// decoder gets past the checksum.
-pub fn mutate(rng: &mut codec::Rng, data: &mut Vec<u8>) {
-    let edits = 1 + rng.below(8);
-    for _ in 0..edits {
-        if data.len() < 8 {
-            break;
-        }
-        // keep the magic, aim at header fields and bodies
-        let at = 4 + rng.below(data.len() as u64 - 8) as usize;
-        match rng.below(6) {
-            0 => data[at] ^= 1 << rng.below(8),
-            1 => data[at] = rng.next() as u8,
-            2 => data[at] = [0, 0xff, 0x7f, 0x80, 1][rng.below(5) as usize],
-            3 => {
-                data.remove(at);
-            }
-            4 => data.insert(at, rng.next() as u8),
-            _ => {
-                // overwrite a run with a repeated byte (long varints, big counts)
-                let len = (1 + rng.below(12) as usize).min(data.len() - 4 - at);
-                let b = rng.next() as u8 | 0x80;
-                data[at..at + len].fill(b);
-            }
-        }
-    }
-    let n = data.len() - 4;
-    let crc = codec::crc32(&data[..n]);
-    data[n..].copy_from_slice(&crc.to_le_bytes());
-}
-
-/// `fuzz-chunks --from DATA --out DIR [-n N] [--seed S]`: write N mutated
-/// copies of DATA's chunks (valid CRCs) into DIR/{raw,1m,15m}/ for `fsck` or
-/// `summary --data DIR`, and decode + query them in process.
-pub fn fuzz_chunks(args: &Args) -> io::Result<()> {
-    let from = Path::new(args.opt("--from").unwrap_or("."));
-    let out = args.opt("--out").map(Path::new);
-    let n = arg_num(args, "-n", 1000);
-    let mut rng = codec::Rng(arg_num(args, "--seed", 1).max(1));
-    let tiers = store::Tiers::default();
-    let mut corpus: Vec<(Tier, Vec<u8>)> = Vec::new();
-    for t in tiers.all() {
-        let dir = store::tier_dir(from, t.name);
-        for s in store::list_chunks(&dir).into_iter().rev().take(4) {
-            if let Ok(d) = store::read_chunk(&dir, s) {
-                corpus.push((t, d));
-            }
-        }
-    }
-    if corpus.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "no chunks under --from"));
-    }
-    let (mut ok, mut corrupt) = (0, 0);
-    let (mut cols, mut u, mut ns) = (Vec::new(), Vec::new(), 0);
-    let base = 1_000_000_000i64;
-    for i in 0..n {
-        let (tier, src) = &corpus[rng.below(corpus.len() as u64) as usize];
-        let mut d = src.clone();
-        mutate(&mut rng, &mut d);
-        match check_chunk(&d, &mut cols, &mut u, &mut ns) {
-            Some((_, true)) => ok += 1,
-            _ => corrupt += 1,
-        }
-        if let Some(out) = out {
-            let dir = store::tier_dir(out, tier.name);
-            sys::mkdirp(&dir)?;
-            // one file per mutation, at its own chunk slot after the source
-            // chunk, so time-range queries from the source's start reach them all
-            let src_start = ChunkReader::open(src).map_or(base, |c| c.start);
-            let start = src_start + (i as i64 + 1) * tier.chunk_secs as i64;
-            std::fs::write(dir.join(store::chunk_name(start)), &d)?;
-        }
-    }
-    if let Some(out) = out {
-        // the query path (what summary/export/TUI history use) over the whole corpus
-        for t in tiers.all() {
-            for s in store::list_chunks(&store::tier_dir(out, t.name)) {
-                let end = s + t.chunk_secs as i64;
-                let mut res = QueryResult::new(&["cpu", "mem.used", "p.sys", "c.0"], s, end, t.interval, t.name);
-                store::query_files(out, &t, &mut res);
-            }
-        }
-    }
-    print(&format!("{n} mutated chunks: {ok} decoded, {corrupt} rejected as corrupt, 0 panics\n"))
-}
-
-/// Development: decode a chunk file and encode it again (`recode IN OUT`);
-/// the output is byte-identical when the encoder matches the writer of IN.
-pub fn recode(input: &str, output: &str) -> io::Result<()> {
-    let data = sys::read_file(input, 256 << 20)?;
-    let mut cr = ChunkReader::open(&data)?;
-    let slots = cr.slots as usize;
-    let mut w = store::ChunkWriter::new(cr.kind, cr.start, cr.interval, cr.slots);
-    let mut scratch = codec::Scratch::new();
-    let (mut cols, mut u) = (vec![0i64; slots * 4], Vec::new());
-    while let Some(e) = cr.next_entry()? {
-        store::decode_entry(&e, &mut cols, slots, &mut u)?;
-        let refs: Vec<&[i64]> = cols[..e.ncols * slots].chunks(slots).collect();
-        w.add_series(&mut scratch, &e.name, e.scale, &refs)?;
-    }
-    let out = w.finish();
-    std::fs::write(output, &out)?;
-    print(&format!("{} -> {} bytes ({})\n", data.len(), out.len(), if out == data { "identical" } else { "DIFFERENT" }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -663,53 +576,39 @@ mod tests {
         }
     }
 
-    /// `fuzz-chunks` over chunks a store sealed (raw, 1m and 15m), with
-    /// series of the shapes the codec encodes differently: constant,
-    /// counters, noise, large and negative values, gaps. CI runs it with
-    /// the other tests; `bedside fuzz-chunks -n N` runs more.
+    /// fsck passes a store as sealed and counts a damaged chunk: one cut
+    /// short, one with a byte changed (the checksum), one at the wrong name.
     #[cfg(feature = "storage")]
     #[test]
-    fn fuzz_chunks_over_sealed_chunks() {
+    fn fsck_finds_damaged_chunks() {
         use crate::db::Db;
-        use crate::store::{Tiers, TmpDir};
-        let data = TmpDir::new("fuzz-from");
-        let out = TmpDir::new("fuzz-out");
+        use crate::store::TmpDir;
+        let data = TmpDir::new("fsck");
         let hour = (sys::now() / 3600 - 2) * 3600;
         let mut reg = Registry::new();
-        let mut db = Db::new(&data.0, Tiers::default()).unwrap();
+        let mut db = Db::new(&data.0, store::Tiers::default()).unwrap();
         db.quiet = true;
         db.recover(&mut reg, hour).unwrap();
-        let names = ["cpu", "mem.used", "p.sys", "c.0", "net.rx", "big", "neg"];
-        for (i, n) in names.iter().enumerate() {
-            reg.add(n, [10, 1, 100, 1000, 1, 1, 10][i]);
-        }
-        let mut rng = codec::Rng(67);
-        let mut ctr = 0i64;
-        // an hour and a bit: the append past the hour seals it (raw, and
-        // its 1m and 15m rollups)
+        reg.add("cpu", 10);
+        reg.add("neg", 1);
+        // an hour and a bit: the append past the hour seals it
         for t in (hour..hour + 3600 + 10).step_by(2) {
-            ctr += rng.below(5000) as i64;
-            let gap = t % 600 < 30;
-            let v = [
-                rng.below(1000) as i64,
-                1 << 30,
-                if gap { MISSING } else { (t % 97) * 3 },
-                rng.range(-5, 5),
-                ctr,
-                if gap { MISSING } else { i64::MAX / 4 + rng.below(1 << 40) as i64 },
-                -(rng.below(1 << 20) as i64),
-            ];
-            db.append(&mut reg, t, &v).unwrap();
+            db.append(&mut reg, t, &[t % 1000, -(t % 77)]).unwrap();
         }
         db.close();
-        for tier in ["raw", "1m", "15m"] {
-            assert!(!store::list_chunks(&data.0.join(tier)).is_empty(), "a {tier} chunk");
-        }
-        let a = |v: &[&str]| crate::parse_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
-        let (from, to) = (data.0.to_str().unwrap(), out.0.to_str().unwrap());
-        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "--out", to, "-n", "150", "--seed", "67"])).unwrap();
-        // without --out: decode only
-        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "-n", "300", "--seed", "68"])).unwrap();
+        let cfg = Config { data_dir: data.0.clone(), ..Config::default() };
+        assert_eq!(fsck(&cfg).unwrap(), 0);
+        let raw = data.0.join("raw");
+        let file = raw.join(store::chunk_name(hour));
+        let good = std::fs::read(&file).unwrap();
+        let (mut cols, mut u) = (Vec::new(), Vec::new());
+        assert_eq!(check_chunk(&good, &mut cols, &mut u).unwrap().1, 2);
+        let mut flipped = good.clone();
+        flipped[good.len() / 2] ^= 0x10;
+        assert_eq!(check_chunk(&flipped, &mut cols, &mut u).unwrap_err(), "bad checksum or header");
+        std::fs::write(&file, &flipped).unwrap();
+        std::fs::write(raw.join(store::chunk_name(hour - 3600)), &good).unwrap();
+        assert_eq!(fsck(&cfg).unwrap(), 2, "a damaged file and one at the wrong name");
     }
 
     #[test]

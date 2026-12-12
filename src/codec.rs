@@ -541,8 +541,10 @@ fn decode_values(r: &mut Reader, mode: u8, vals: &mut [u64]) -> Result<(), Corru
 
 // ---------------------------------------------------------------- tests
 
-/// Small deterministic PRNG for tests and the fuzz harness (xorshift64*).
+/// Small deterministic PRNG for tests (xorshift64*).
+#[cfg(test)]
 pub struct Rng(pub u64);
+#[cfg(test)]
 impl Rng {
     pub fn next(&mut self) -> u64 {
         let mut x = self.0;
@@ -555,7 +557,6 @@ impl Rng {
     pub fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next() % n }
     }
-    #[cfg(test)]
     pub fn range(&mut self, lo: i64, hi: i64) -> i64 {
         lo.wrapping_add(self.below((hi.wrapping_sub(lo) as u64).wrapping_add(1)) as i64)
     }

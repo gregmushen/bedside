@@ -190,8 +190,6 @@ const NEEDS: &[(&str, &[&str])] = &[
     ("fsck", &["storage"]),
     ("storage", &["storage"]),
     ("chunk-stats", &["storage"]),
-    ("recode", &["storage"]),
-    ("fuzz-chunks", &["storage"]),
 ];
 
 /// Exit with a message when `cmd` needs a feature this build leaves out.
@@ -250,8 +248,6 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--target", Val::Text("SIZE|auto|off")),
     ("--from", Val::Text("PATH")),
     ("--theme", Val::Text("NAME")),
-    ("--out", Val::Text("DIR")),
-    ("--seed", Val::Num("S", 0, u64::MAX)),
     ("--sleep-ms", Val::Num("MS", 0, 3_600_000)),
     ("--uid", Val::Num("UID", 0, U32)),
     ("--gid", Val::Num("GID", 0, U32)),
@@ -308,9 +304,7 @@ const COMMANDS: &[Cmd] = &[
     cmd("bench-agents", false, &["-n"], 0),
     cmd("bench-sample", false, &["-n", "--sleep-ms"], 0),
     cmd("bench-jobs", false, &["-n"], 0),
-    cmd("fuzz-chunks", false, &["--from", "--out", "-n", "--seed"], 0),
     cmd("chunk-stats", false, &[], 1),
-    cmd("recode", false, &[], 2),
 ];
 
 impl Cmd {
@@ -581,9 +575,7 @@ fn main() {
         #[cfg(feature = "jobs")]
         "bench-jobs" => jobs::bench(&cfg, &args),
         #[cfg(feature = "storage")]
-        "fuzz-chunks" => status::fuzz_chunks(&args),
         #[cfg(feature = "storage")]
-        "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
         "reload" => status::reload(&cfg),
         #[cfg(feature = "storage")]
@@ -646,7 +638,7 @@ mod tests {
         let pos = |line: &str| parse(line).unwrap().pos;
         assert_eq!(pos("--data D daemon"), v(&["daemon"]));
         assert_eq!(pos("--config=X status"), v(&["status"]));
-        assert_eq!(pos("recode --data D IN OUT"), v(&["recode", "IN", "OUT"]));
+        assert_eq!(pos("token --data D add nas"), v(&["token", "add", "nas"]));
         assert_eq!(pos("--data D chunk-stats F"), v(&["chunk-stats", "F"]));
         assert!(pos("--dump 80x24 --host h").is_empty());
         let a = parse("--host=h --dump 80x24 --fleet").unwrap();
@@ -657,7 +649,7 @@ mod tests {
     /// option a command takes.
     #[test]
     fn usage_names_every_command_and_option() {
-        const DEV: [&str; 6] = ["bench-agents", "bench-sample", "bench-jobs", "fuzz-chunks", "chunk-stats", "recode"];
+        const DEV: [&str; 4] = ["bench-agents", "bench-sample", "bench-jobs", "chunk-stats"];
         for c in COMMANDS.iter().filter(|c| !DEV.contains(&c.name)) {
             if c.name != "tui" {
                 assert!(super::USAGE.contains(&format!("bedside {}", c.name)), "--help lacks the command {}", c.name);
@@ -729,9 +721,7 @@ mod tests {
             "bench-sample -n 20 --sleep-ms 100",
             "bench-agents -n 5",
             "bench-jobs -n 5",
-            "fuzz-chunks --from D --out O -n 1000 --seed 7",
             "chunk-stats F",
-            "recode IN OUT",
         ];
         for line in ok {
             if let Err(e) = parse(line) {
@@ -764,7 +754,7 @@ mod tests {
             ("bogus-cmd", "unknown command 'bogus-cmd'"),
             ("status extra", "bedside status: unexpected argument 'extra'"),
             ("service enable now", "unexpected argument 'now'"),
-            ("recode A B C", "unexpected argument 'C'"),
+            ("chunk-stats A B", "unexpected argument 'B'"),
             ("--fleet=1", "--fleet takes no value"),
         ];
         for (line, want) in bad {
@@ -800,7 +790,8 @@ mod tests {
             ("macos-helper --gid staff", "--gid takes"),
             ("macos-helper --uid 99999999999", "--uid takes"),
             ("bench-sample --sleep-ms soon", "--sleep-ms takes"),
-            ("fuzz-chunks --seed x", "--seed takes a whole number from 0, not 'x'"),
+            ("fuzz-chunks", "unknown command 'fuzz-chunks'"),
+            ("recode A B", "unknown command 'recode'"),
         ];
         for (line, want) in bad {
             match parse(line) {
