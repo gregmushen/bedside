@@ -1439,7 +1439,8 @@ mod tests {
                 d.read_client(i);
                 let (ty, body) = read_sealed(&mut d, i, &mut c, &mut ch);
                 assert_eq!(ty, resp::INFO);
-                assert_eq!(body, d.info);
+                // the info, then the machine id an authenticated client gets
+                assert!(body.starts_with(&d.info), "{:?}", String::from_utf8_lossy(&body));
                 let mut next = Vec::new();
                 ch.seal(&info, &mut next).unwrap();
                 let bad = match case {
