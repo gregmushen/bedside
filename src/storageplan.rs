@@ -633,6 +633,23 @@ pub fn plan_now(input: &Input) -> Plan {
     p
 }
 
+/// The total in use as shown: the size applied now ("auto 256M", "1G"),
+/// with why when the rows set by hand raised it and replanning agrees.
+pub fn current_total_text(input: &Input) -> String {
+    let applied = input.usage[4].budget;
+    let base = Choice::current(input);
+    let p = plan(input, &base);
+    if p.asked.is_some() && p.total == applied {
+        return p.total_text(&base);
+    }
+    if input.marks.total { format!("auto {}", size_label(applied)) } else { size_label(applied) }
+}
+
+/// Whether `ch` changes the total in effect: its size or whose it is.
+pub fn total_changes(input: &Input, p: &Plan, ch: &Choice) -> bool {
+    (input.usage[4].budget, input.marks.total) != (p.total, ch.total == Total::Auto)
+}
+
 /// Whether `choice` writes anything: whose each setting is, the total, or
 /// a value set by hand differ from those in use. (The planner's values
 /// are the daemon's to keep up to date.)
@@ -640,6 +657,10 @@ pub fn changes(input: &Input, choice: &Choice) -> bool {
     let p = plan(input, choice);
     let (st, m) = p.storage(choice);
     if m != input.marks || choice.total != Choice::current(input).total {
+        return true;
+    }
+    // a total set by hand that the rows raise: the raised size is written
+    if matches!(choice.total, Total::Size(_)) && st.budgets.total != input.usage[4].budget {
         return true;
     }
     (0..4).any(|c| !m.budget[c] && st.budgets.cat[c] != input.usage[c].budget || !m.retention[c] && st.retention[c] != input.usage[c].retention)
@@ -705,18 +726,19 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
     // the total: rows set by hand get their projection, raising the total
     // to the next notch when it does not hold them (auto: them and what
     // the other rows get without them)
-    let (total, asked) = match choice.total {
-        Total::Off => (None, None),
-        Total::Size(b) if choice.literal || pinned_sum <= b as f64 => (Some(b), None),
-        Total::Size(b) => (Some(notch_up(pinned_sum).max(b)), Some(b)),
+    // (auto: the others keep at least the factor they had without them)
+    let (total, asked, min_factor) = match choice.total {
+        Total::Off => (None, None, 1.0),
+        Total::Size(b) if choice.literal || pinned_sum <= b as f64 => (Some(b), None, 1.0),
+        Total::Size(b) => (Some(notch_up(pinned_sum).max(b)), Some(b), 1.0),
         Total::Auto => {
             let base = auto_total(input);
             if pin.iter().any(|&p| p) && !choice.literal {
                 let free = plan(input, &Choice { total: Total::Size(base), retention: [None; 4], pinned: [None; 4], literal: false });
                 let need = pinned_sum + (0..4).filter(|&c| !pin[c]).map(|c| free.rows[c].proj).sum::<f64>();
-                if need > base as f64 { (Some(notch_up(need)), Some(base)) } else { (Some(base), None) }
+                if need > base as f64 { (Some(notch_up(need)), Some(base), free.factor) } else { (Some(base), None, free.factor) }
             } else {
-                (Some(base), None)
+                (Some(base), None, 1.0)
             }
         }
     };
@@ -747,6 +769,9 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
             }
             factor = lo;
         }
+        // the total was sized to hold them at it: the headroom is not
+        // taken from them twice
+        factor = factor.max(min_factor);
     }
     let retention: [i64; 4] = std::array::from_fn(|c| match choice.retention[c] {
         Some(r) => r,
@@ -1258,6 +1283,30 @@ mod tests {
         let mut lit = Choice::literal(&i);
         lit.total = Total::Size(64 * MB);
         assert_eq!(plan(&i, &lit).total, Some(64 * MB));
+        // a 128M total by hand in use, raw kept 90 d: the raise is a change
+        // to write, and the text in use says what is applied
+        let mut j = host(None);
+        j.usage[0].retention = 90 * DAY;
+        j.usage[4].budget = Some(128 * MB);
+        j.marks.retention[0] = false;
+        let cur = Choice::current(&j);
+        assert_eq!(cur.total, Total::Size(128 * MB));
+        assert!(changes(&j, &cur), "512M is written");
+        assert_eq!(current_total_text(&j), "128M");
+        j.usage[4].budget = Some(512 * MB);
+        assert!(!changes(&j, &Choice { total: Total::Size(512 * MB), ..cur }));
+        assert_eq!(current_total_text(&j), "512M");
+        // slow growth (raw 768 KiB a day): auto 128M, its keeps extended;
+        // raw set to 32M, below its share, keeps the others' keeps
+        let mut k = Input::from_usage(usage([Some(768.0 * 1024.0), Some(76.8 * 1024.0), Some(5.376 * 1024.0), Some(0.0)], [30, 730, 3650, 180]), true, NOW);
+        k.fs = Some(Fs { mount: "/".into(), size: 2 << 40, free: 1 << 40 });
+        let free = plan(&k, &auto(Total::Auto));
+        assert_eq!(free.total, Some(128 * MB));
+        let mut ch = auto(Total::Auto);
+        ch.pinned[0] = Some(Some(32 * MB));
+        let p = plan(&k, &ch);
+        assert_eq!((p.total, p.asked), (Some(128 * MB), None));
+        assert!(p.rows[1].retention >= free.rows[1].retention && p.rows[2].retention >= free.rows[2].retention, "{:?} {:?}", p.rows, free.rows);
     }
 
     /// A row's budget and its retention are one setting seen two ways:

@@ -327,7 +327,7 @@ fn storage_page_raises_auto_for_a_row_set_by_hand() {
     s.clear();
     st.draw(&mut s);
     let review = text(&s);
-    assert!(screen_has(&s, "total: auto 256M → auto 512M (raised by raw 90 d); projected ~256.0 MiB → ~512.0 MiB"), "{review}");
+    assert!(screen_has(&s, "total: auto 256M → auto 512M (raised by raw 90 d); projected ~255.4 MiB → ~512.0 MiB"), "{review}");
     assert!(screen_has(&s, "raw: budget auto 21M → auto; keeps auto 30 d → 90 d") && screen_has(&s, "size ~21.0 MiB →"), "{review}");
     // back, then a: raw the planner's again, auto 256M
     assert!(st.on_esc() && st.on_keys(b"a"));

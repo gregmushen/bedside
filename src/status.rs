@@ -279,8 +279,8 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let old = sp::plan_now(input);
     let p = ch.map_or(old, |c| sp::plan(input, c));
     let ch = ch.unwrap_or(base);
-    let (was, now) = (sp::plan(input, base).total_text(base), p.total_text(ch));
-    if was == now {
+    let (was, now) = (sp::current_total_text(input), p.total_text(ch));
+    if !sp::total_changes(input, &p, ch) {
         let _ = writeln!(o, "total        {now}, projected ~{} (a limit, not reserved)", h(p.steady));
     } else {
         let _ = writeln!(o, "total        {was} → {now}, projected ~{} (a limit, not reserved)", h(p.steady));

@@ -180,7 +180,8 @@ impl View {
 /// raised when the rows set by hand need more.
 fn auto_stop(input: &Input, ch: &Choice) -> usize {
     let p = sp::plan(input, &Choice { total: Total::Auto, ..*ch });
-    p.total.and_then(|t| NOTCHES.iter().position(|&n| n == t)).unwrap_or_else(|| sp::auto_notch(input))
+    // past the last notch (a raised auto): the last notch's stop
+    p.total.and_then(|t| NOTCHES.iter().rposition(|&n| n <= t)).unwrap_or_else(|| sp::auto_notch(input))
 }
 
 /// "9.6M", "1.0G", "800k" for narrow columns.
@@ -232,7 +233,7 @@ fn keep_text(r: &sp::Row) -> String {
 }
 
 /// The lines Enter shows: each change, and what goes at once.
-pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
+pub fn summary(input: &Input, ch: &Choice) -> Vec<String> {
     // against the settings as they are, not replanned for today's growth
     if !sp::changes(input, ch) {
         return vec!["nothing changes".into()];
@@ -240,13 +241,10 @@ pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
     let (old_p, new_p) = (sp::plan_now(input), sp::plan(input, ch));
     let del = sp::deletions(input, &new_p);
     let mut out = Vec::new();
-    let (was, now) = (sp::plan(input, base).total_text(base), new_p.total_text(ch));
-    if was != now {
-        out.push(format!(
-            "total: {was} → {now}; projected ~{} → ~{} (a limit, not reserved)",
-            sys::human_bytes(sp::plan(input, base).steady),
-            sys::human_bytes(new_p.steady)
-        ));
+    // against the total in effect now, not replanned for today's growth
+    let (was, now) = (sp::current_total_text(input), new_p.total_text(ch));
+    if sp::total_changes(input, &new_p, ch) {
+        out.push(format!("total: {was} → {now}; projected ~{} → ~{} (a limit, not reserved)", sys::human_bytes(old_p.steady), sys::human_bytes(new_p.steady)));
     }
     for (c, name) in NAMES.iter().enumerate() {
         let mut parts = Vec::new();
@@ -303,7 +301,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let review = match (&v.input, v.choice) {
         (Some(i), Some(ch)) if v.confirm && v.editable() => {
             let lw = mw.saturating_sub(4);
-            summary(i, &v.base.unwrap_or(ch), &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
+            summary(i, &ch).iter().map(|l| wrap(l, lw).len()).sum::<usize>() + 6
         }
         _ => 0,
     };
@@ -415,7 +413,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         // every line of it, or no `y`
         let foot = h - 2;
         let mut lines = Vec::new();
-        for l in summary(input, &base, &ch) {
+        for l in summary(input, &ch) {
             lines.extend(wrap(&l, w - 2));
         }
         let fits = y + 1 + lines.len() <= foot;
@@ -485,7 +483,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         // another
         let label = |i: usize| if i == NO_LIMIT { "∞".to_string() } else { budget::fmt_size(NOTCHES[i]) };
         let sel_notch = match ch.total {
-            Total::Auto => p.total.and_then(|t| NOTCHES.iter().position(|&n| n == t)),
+            Total::Auto => p.total.and_then(|t| NOTCHES.iter().rposition(|&n| n <= t)),
             t => sp::notch_of(t, auto_stop(input, &ch)),
         };
         let mut order: Vec<usize> = sel_notch.into_iter().chain([rec.notch, 0, NO_LIMIT]).chain(0..=NO_LIMIT).collect();
@@ -659,6 +657,8 @@ mod tests {
             u[c] = Usage { files: 10, bytes: (pd[c] * 5.0) as u64, oldest: 0, per_day: Some(pd[c]), retention: sp::default_retention()[c], budget: None };
             u[4].bytes += u[c].bytes;
         }
+        // the daemon's auto total: the recommended 512M capped
+        u[4].budget = Some(256 * MB);
         let mut i = Input::from_usage(u, true, 1_796_601_600);
         i.fs = Some(sp::Fs { mount: "/".into(), size: 2 << 40, free: 1 << 40 });
         i
@@ -753,16 +753,33 @@ mod tests {
         assert!(!v.step(1) && !v.set_notch(0) && !v.auto());
     }
 
+    /// Auto raised past the last notch (raw growing 32 MiB a day, kept
+    /// 8G by hand: 9G) sits on the 8G stop: → goes to no limit, not down.
+    #[test]
+    fn auto_past_the_last_notch_steps_up() {
+        let mut v = view();
+        let mut i = v.input.take().unwrap();
+        i.usage[0].per_day = Some(32.0 * MB as f64);
+        let mut c = v.choice.unwrap();
+        c.pinned[0] = Some(Some(8 << 30));
+        c.retention[0] = Some(365 * DAY);
+        assert_eq!(sp::plan(&i, &c).total, Some(9 << 30));
+        assert_eq!(auto_stop(&i, &c), NO_LIMIT - 1);
+        v.input = Some(i);
+        v.choice = Some(c);
+        assert!(v.step(1) && v.choice.unwrap().total == Total::Off);
+    }
+
     #[test]
     fn the_summary_says_what_changes() {
         let v = view();
         let i = v.input.as_ref().unwrap();
         let base = v.base.unwrap();
-        assert_eq!(summary(i, &base, &base), ["nothing changes"]);
+        assert_eq!(summary(i, &base), ["nothing changes"]);
         let mut ch = base;
         ch.total = Total::Size(128 * MB);
         ch.retention[3] = Some(30 * DAY);
-        let l = summary(i, &base, &ch);
+        let l = summary(i, &ch);
         assert_eq!(l[0], "total: auto 256M → 128M; projected ~256.0 MiB → ~128.0 MiB (a limit, not reserved)");
         assert!(l[1].starts_with("raw: budget auto → auto 21M; history 30 d → 7 d"), "{l:?}");
         assert!(l[2].starts_with("1m: budget auto → auto "), "{l:?}");
@@ -770,13 +787,13 @@ mod tests {
         // 5G: every keep grows to its ceiling
         ch = base;
         ch.total = Total::Size(5 << 30);
-        let l = summary(i, &base, &ch);
+        let l = summary(i, &ch);
         assert!(l.iter().any(|x| x.starts_with("raw: keeps auto 30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB")), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("15m: keeps auto 10 y → auto 50 y")), "{l:?}");
         // a budget past what auto leaves raises it, and says by what
         ch = base;
         ch.pinned[0] = Some(Some(20 << 30));
-        let l = summary(i, &base, &ch);
+        let l = summary(i, &ch);
         assert!(l[0].starts_with("total: auto 256M → auto 2G (raised by raw 20G); projected ~256.0 MiB → ~2.0 GiB"), "{l:?}");
         assert!(l[1].starts_with("raw: budget auto → 20G; keeps auto 30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB"), "{l:?}");
     }
