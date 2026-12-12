@@ -32,7 +32,8 @@ pub fn status(cfg: &Config) -> io::Result<()> {
             let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
             let _ = writeln!(o, "daemon     running ({})", cfg.socket);
             let info = String::from_utf8_lossy(&info).into_owned();
-            for line in info.split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.")) {
+            // store.* is the table below; storage_cfg is for clients
+            for line in info.split('\n').filter(|l| !l.is_empty() && !l.starts_with("store.") && !l.starts_with("storage_cfg=")) {
                 let _ = writeln!(o, "  {line}");
             }
             daemon_info = Some(info);
@@ -131,6 +132,186 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
     proto::simple(&mut b, proto::req::RELOAD);
     let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {}", crate::proto::conn_why(&e))))?;
     print(&format!("{}\n", String::from_utf8_lossy(&m)))
+}
+
+/// `bedside storage [--target SIZE|auto|off] [--dry-run]`: the storage
+/// planner of the TUI's storage page for this machine (crate::storageplan).
+/// Without `--target` it shows the settings in use and the recommended
+/// total; with it, every row's budget is the planner's for that total and
+/// the retention stays. The local daemon applies them (`u`, or the file
+/// written here and `l` for a daemon without `storage_cfg=1`); with no
+/// daemon running the config file is written for its next start.
+#[cfg(feature = "storage")]
+pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Result<()> {
+    use crate::storageplan::{self as sp, Choice, Input};
+    let now = sys::now();
+    // the daemon's own figures and config file, when it serves them
+    let mut daemon: Option<(crate::proto::Conn, bool)> = None;
+    let mut input = None;
+    if let Ok(mut cn) = crate::proto::open(&cfg.socket) {
+        let mut b = Vec::new();
+        proto::simple(&mut b, proto::req::INFO);
+        let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
+        let serves = proto::info::Info::parse(&info).serves_storage_cfg();
+        if serves {
+            let mut b = Vec::new();
+            proto::simple(&mut b, proto::req::STORAGE);
+            let t =
+                cn.request(&b, resp::STORAGE, crate::proto::ms(10_000)).map_err(|e| io::Error::other(format!("storage: {}", crate::proto::conn_why(&e))))?;
+            input = Some(Input::from_facts(&proto::storage::parse(&t)));
+        }
+        daemon = Some((cn, serves));
+    }
+    let file_st = || -> io::Result<crate::config::Storage> {
+        if cfg.config_path.exists() { crate::config::load_storage(&cfg.config_path) } else { Ok(crate::config::Storage::of(&Config::default())) }
+    };
+    let input = match input {
+        Some(i) => i,
+        None => Input::gather(&cfg.data_dir, &cfg.config_path, &file_st()?, now),
+    };
+    let rec = sp::recommend(&input);
+    let total = match target {
+        None => None,
+        Some("auto") => Some(Some(rec.bytes())),
+        Some(t) => Some(budget::parse_size(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("--target: {e}")))?),
+    };
+    let base = Choice::current(&input);
+    let choice = total.map(|t| Choice::auto(&input, t));
+    let mut o = storage_report(&input, &base, choice.as_ref());
+    let Some(t) = total else {
+        let _ = writeln!(
+            o,
+            "
+bedside storage --target {} sets the recommended total (--dry-run first shows what it does)",
+            budget::fmt_size(rec.bytes())
+        );
+        return print(&o);
+    };
+    let choice = choice.unwrap_or(base);
+    let changes = sp::changes(&input, &choice);
+    if dry_run || !changes {
+        o.push_str(if !changes {
+            "
+nothing to change
+"
+        } else {
+            "
+dry run: nothing written
+"
+        });
+        return print(&o);
+    }
+    let (st, auto) = sp::plan(&input, &choice).storage(&choice);
+    match daemon {
+        Some((mut cn, true)) => {
+            let mut b = Vec::new();
+            proto::storage::encode_set(&mut b, &sp::settings(&st, auto));
+            let m =
+                cn.request(&b, resp::RELOADED, crate::proto::ms(10_000)).map_err(|e| io::Error::other(format!("not set: {}", crate::proto::conn_why(&e))))?;
+            let _ = writeln!(
+                o,
+                "
+set {}: {}",
+                sp::size_label(t),
+                String::from_utf8_lossy(&m)
+            );
+        }
+        d => {
+            if cfg.config_path.as_os_str().is_empty() {
+                return Err(io::Error::other("no config file to write"));
+            }
+            crate::config::save_storage_marked(&cfg.config_path, &file_st()?, &st, Some(auto))?;
+            let _ = write!(
+                o,
+                "
+wrote {}",
+                cfg.config_path.display()
+            );
+            match d {
+                Some((mut cn, _)) => {
+                    let mut b = Vec::new();
+                    proto::simple(&mut b, proto::req::RELOAD);
+                    match cn.request(&b, resp::RELOADED, crate::proto::ms(5000)) {
+                        Ok(_) => o.push_str(
+                            "; the daemon reloaded it
+",
+                        ),
+                        Err(e) => {
+                            let _ = writeln!(o, "; reload failed ({}): run bedside reload", crate::proto::conn_why(&e));
+                        }
+                    }
+                }
+                None => o.push_str(
+                    "; no daemon runs: it applies them when it starts
+",
+                ),
+            }
+        }
+    }
+    print(&o)
+}
+
+/// The plan as text: where the data is, the recommendation, the total and
+/// each row (budget, retention, the history it leaves, what goes at once).
+#[cfg(feature = "storage")]
+fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: Option<&crate::storageplan::Choice>) -> String {
+    use crate::storageplan as sp;
+    let mut o = String::new();
+    let h = sys::human_bytes;
+    match &input.fs {
+        Some(fs) => {
+            let _ = writeln!(o, "data         {} (on {}: {}, {} free)", input.data_dir, fs.mount, h(fs.size as f64), h(fs.free as f64));
+        }
+        None => {
+            let _ = writeln!(o, "data         {}", input.data_dir);
+        }
+    }
+    let _ = writeln!(o, "config       {}", input.config);
+    let rec = sp::recommend(input);
+    let _ = writeln!(o, "recommended  {}", sp::rec_line(input, &rec));
+    // the settings as they are (not replanned), and with a target the plan
+    let old = sp::plan_now(input);
+    let p = ch.map_or(old, |c| sp::plan(input, c));
+    let ch = ch.unwrap_or(base);
+    if ch.total == base.total {
+        let _ = writeln!(o, "total        {}, settles at ~{}", sp::size_label(ch.total), h(p.steady));
+    } else {
+        let _ = writeln!(o, "total        {} → {}, settles at ~{}", sp::size_label(base.total), sp::size_label(ch.total), h(p.steady));
+    }
+    let (st, _) = p.storage(ch);
+    let del = sp::deletions(input, &st);
+    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>7} {:>12}  now", "store", "used", "per day", "budget", "keep", "history");
+    let btxt = |p: &sp::Plan, c: usize| {
+        let r = &p.rows[c];
+        match (r.auto, r.budget) {
+            (false, Some(b)) => budget::fmt_size(b),
+            (false, None) => "off".into(),
+            (true, Some(b)) => format!("auto {}", budget::fmt_size(b)),
+            (true, None) => "auto".into(),
+        }
+    };
+    for c in 0..4 {
+        let r = &p.rows[c];
+        let pd = format!("{}{}", if r.estimated { "~" } else { "" }, h(r.rate));
+        let mut b = btxt(&p, c);
+        if btxt(&old, c) != b || old.rows[c].budget != r.budget {
+            b = format!("{} → {b}", btxt(&old, c));
+        }
+        let keep = if base.retention[c] != ch.retention[c] {
+            format!("{} → {}", sp::fmt_ret(base.retention[c]), sp::fmt_ret(ch.retention[c]))
+        } else {
+            sp::fmt_ret(ch.retention[c])
+        };
+        let hist = if r.days + 0.5 < ch.retention[c] as f64 / sp::DAY as f64 { format!("≈ {}", sp::fmt_days(r.days)) } else { sp::fmt_days(r.days) };
+        let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
+        let line = format!("{:<6} {:>11} {:>12} {:>18} {:>7} {:>12}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist);
+        let _ = writeln!(o, "{}", line.trim_end());
+    }
+    if p.over {
+        o.push_str("rows set by hand take more than the total: the total trims every row\n");
+    }
+    o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the budgets\n");
+    o
 }
 
 /// Disk use per category (tiers and jobs), the budgets, and the steady

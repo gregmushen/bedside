@@ -289,6 +289,11 @@ impl<'a> Daemon<'a> {
         s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
         s += "listening=1\n";
+        // the local socket answers `v` and `u` (storage settings)
+        #[cfg(feature = "storage")]
+        {
+            s += "storage_cfg=1\n";
+        }
         if let Some(a) = &self.agents {
             // the daemon answers `g`; the kinds whose logs exist here
             s += &format!("agents={}\n", a.info_value());
@@ -376,6 +381,53 @@ impl<'a> Daemon<'a> {
             msg += &alerts;
         }
         Ok(msg)
+    }
+
+    /// What the storage planner needs (`v`): the files, their filesystem
+    /// and the settings in use, with the config file's auto marks.
+    #[cfg(feature = "storage")]
+    pub fn storage_facts(&self) -> proto::storage::Facts {
+        let t = &self.db.tiers;
+        let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention], budgets: self.db.budgets };
+        crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, sys::now()).to_facts()
+    }
+
+    /// Write `[retention]` and `[budget]` keys into the config file (`u`),
+    /// changing nothing else in it, then reload. Errors are `E` names:
+    /// SaveFailed when the file cannot be read or written (or would not
+    /// load), ReloadFailed as for `l`.
+    #[cfg(feature = "storage")]
+    pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, &'static str> {
+        let path = self.cfg.config_path.clone();
+        if path.as_os_str().is_empty() {
+            elog!("storage settings: no config file to write");
+            return Err(proto::err::SAVE_FAILED);
+        }
+        let text = match sys::read_file(&path, 1 << 20) {
+            Ok(t) => String::from_utf8_lossy(&t).into_owned(),
+            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                elog!("storage settings: {}: {e}", path.display());
+                return Err(proto::err::SAVE_FAILED);
+            }
+        };
+        let old = if text.is_empty() {
+            crate::config::Storage::of(&Config::default())
+        } else {
+            crate::config::load_storage(&path).map_err(|e| {
+                elog!("storage settings: {e}");
+                proto::err::SAVE_FAILED
+            })?
+        };
+        let (new, auto) = crate::storageplan::apply_settings(&old, crate::config::budget_auto_marks(&text), s);
+        crate::config::save_storage_marked(&path, &old, &new, Some(auto)).map_err(|e| {
+            elog!("storage settings: {}: {e}", path.display());
+            proto::err::SAVE_FAILED
+        })?;
+        self.reload().map_err(|e| {
+            elog!("reload failed, settings unchanged: {e}");
+            proto::err::RELOAD_FAILED
+        })
     }
 
     /// Start answering discovery queries (`[discovery] advertise`, on a
@@ -836,7 +888,9 @@ pub fn fuzz_records(data: &[u8]) {
         let Ok(mut ch) = init.finish(&m2) else { panic!("daemon's proof") };
         assert!(d.clients[i].sec.is_some());
         let wire = crate::fuzzing::sealed_stream(&mut ch, data, |ty| match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING => proto::req::INFO,
+            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::LISTENING | proto::req::SET_STORAGE | proto::req::STORAGE => {
+                proto::req::INFO
+            }
             t => t,
         });
         d.clients[i].feed_sealed(&wire);
@@ -871,7 +925,7 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
         let ty = match ty {
-            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD => proto::req::INFO,
+            proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
             t => t,
         };
         inbuf.u32le(1 + payload.len() as u32);
@@ -1036,6 +1090,83 @@ mod tests {
         std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
         assert!(d.reload().is_err());
         assert_eq!(d.db.budgets.cat[0], Some(1 << 20));
+    }
+
+    /// `v` sends the planner's figures and `u` writes [retention] and
+    /// [budget] into the daemon's own config file (nothing else in it
+    /// changes) and reloads them, for local clients; both are refused over
+    /// TCP, and the info says the daemon serves them.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn storage_settings_are_local_only_and_written_by_the_daemon() {
+        use proto::storage;
+        let (root, mut cfg) = test_cfg("dstorage");
+        let file = root.0.join("config.toml");
+        std::fs::write(&file, "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\n").unwrap();
+        cfg.config_path = file.clone();
+        cfg.budgets.cat[3] = Some(5 << 20); // as the file says
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        assert!(String::from_utf8_lossy(&d.info).contains("\nstorage_cfg=1\n"));
+        let mut c = attach(&mut d);
+        let mut get = Vec::new();
+        proto::simple(&mut get, req::STORAGE);
+        let mut set = storage::Settings::default();
+        set.retention[0] = Some(7 * 86400);
+        set.budget[0] = Some(Some(64 << 20));
+        set.total = Some(Some(1 << 30));
+        set.auto[0] = true;
+        let mut put = Vec::new();
+        storage::encode_set(&mut put, &set);
+        // over TCP: neither
+        d.clients[0].tcp = true;
+        for f in [&get, &put] {
+            c.write_all(f).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!((ty, String::from_utf8_lossy(&body).as_ref()), (resp::ERR, "LocalOnly"));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\n");
+        // locally: the figures, then the change
+        d.clients[0].tcp = false;
+        c.write_all(&get).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!(ty, resp::STORAGE);
+        let f = storage::parse(&body);
+        assert_eq!((f.config.as_str(), f.categories[3].budget, f.categories[0].retention), (file.to_str().unwrap(), Some(5 << 20), 30 * 86400));
+        assert!(f.fs_size.is_some_and(|s| s > 0) && !f.mount.is_empty(), "{f:?}");
+        c.write_all(&put).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(ty, resp::RELOADED, "{body}");
+        assert!(body.contains("retention raw 7 d") && body.contains("budget raw 64M") && body.contains("jobs 5M") && body.contains("total 1G"), "{body}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\nraw = \"64M\"   # auto\ntotal = \"1G\"\n\n[retention]\nraw = 7\n"
+        );
+        assert_eq!((d.db.tiers.raw.retention, d.db.budgets.cat[0], d.db.budgets.total), (7 * 86400, Some(64 << 20), Some(1 << 30)));
+        c.write_all(&get).unwrap();
+        d.read_client(0);
+        let (_, body) = read_answer(&mut d, &mut c);
+        // jobs by hand; raw marked, 1m and 15m without a line: the planner's
+        assert_eq!(storage::parse(&body).auto, [true, true, true, false]);
+        // a payload that does not decode changes nothing
+        let mut bad = Vec::new();
+        let at = proto::begin(&mut bad, req::SET_STORAGE);
+        bad.extend_from_slice(b"budget.raw=lots\n");
+        proto::end(&mut bad, at);
+        c.write_all(&bad).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!((ty, String::from_utf8_lossy(&body).as_ref()), (resp::ERR, "Corrupt"));
+        drop((c, d));
+        // no config file to write
+        let mut none = cfg.clone();
+        none.config_path = std::path::PathBuf::new();
+        let mut d = test_daemon(&none);
+        assert_eq!(d.set_storage(&set), Err("SaveFailed"));
     }
 
     /// A reload takes the alert rules: the engine comes and goes, and the

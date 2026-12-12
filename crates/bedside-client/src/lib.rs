@@ -504,6 +504,33 @@ impl Client {
         Ok(proto::alerts::parse(&p))
     }
 
+    /// What a planner of the host's `[retention]` and `[budget]` needs
+    /// (`v`; [`proto::storage`]): the data directory and its filesystem,
+    /// each category's use, growth and settings, and the files a budget
+    /// could delete. Served on the local socket or pipe only (a TCP
+    /// connection gets [`ServerError::LocalOnly`]) by daemons with
+    /// `storage_cfg=1` ([`Info::serves_storage_cfg`]); an older one answers
+    /// [`ServerError::UnknownRequest`].
+    pub fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
+        let mut b = Vec::with_capacity(5);
+        proto::simple(&mut b, req::STORAGE);
+        let p = self.conn.request(&b, resp::STORAGE, self.timeout)?;
+        Ok(proto::storage::parse(&p))
+    }
+
+    /// Set `[retention]` and `[budget]` keys (`u`): the daemon writes them
+    /// into its own config file, changing nothing else there, and reloads
+    /// them as `l` does. Returns the daemon's description of the settings
+    /// now in use. Local socket or pipe only, as [`Client::storage`]; a
+    /// file it cannot write is [`ServerError::SaveFailed`], a file that
+    /// then fails to load [`ServerError::ReloadFailed`].
+    pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
+        let mut b = Vec::with_capacity(64);
+        proto::storage::encode_set(&mut b, s);
+        let p = self.conn.request(&b, resp::RELOADED, self.timeout)?;
+        Ok(String::from_utf8_lossy(&p).into_owned())
+    }
+
     /// The host's listening sockets: each TCP socket in the listen state
     /// and each unconnected UDP socket, with the process holding it
     /// (docs/PROTOCOL.md, "Listening sockets"). Command lines
