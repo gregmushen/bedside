@@ -173,8 +173,8 @@ pub struct Process {
     /// its name
     pub name: String,
     /// its command line, arguments joined by spaces (at most 512 bytes);
-    /// None when withheld (from TCP clients unless `[api] proc_args =
-    /// "all"`) or not readable
+    /// None when withheld (`[api] proc_args`; by default from TCP clients
+    /// that did not authenticate over an encrypted session) or not readable
     pub args: Option<String>,
     /// one letter: `R` running, `S` sleeping, `D` disk wait, `Z` zombie,
     /// `T` stopped, `I` idle

@@ -456,7 +456,7 @@ pub fn parse_nettop_line(line: &str) -> Option<(i32, u64, u64)> {
 pub struct Opts {
     pub key: Key,
     pub n: usize,
-    /// send command lines (the Unix socket); TCP clients get names only by default
+    /// send command lines (`[api] proc_args` allows them to this client)
     pub args: bool,
 }
 

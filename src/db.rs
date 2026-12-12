@@ -40,6 +40,14 @@ pub struct Db {
     /// retention they weigh `total` with (crate::budget)
     pub budgets: crate::budget::Budgets,
     pub jobs_retention: i64,
+    /// the retention the time pass deletes raw, 1m and 15m files by, when
+    /// not the tiers' own (the storage planner's under a total:
+    /// crate::storageplan::time_retention)
+    pub time_retention: Option<[i64; 3]>,
+    /// the start of the oldest chunk of raw, 1m and 15m (None: none),
+    /// refreshed by each retention pass; queries pick a tier by what it
+    /// holds ([`Db::query_tiers`])
+    oldest: Option<[Option<i64>; 3]>,
     /// Sealed hours not yet stored (a full disk), oldest first: stored in
     /// that order, so that a later seal of the same hour wins
     pending: VecDeque<Pending>,
@@ -107,6 +115,8 @@ impl Db {
             quiet: false,
             budgets: crate::budget::Budgets::default(),
             jobs_retention: 180 * 86400,
+            time_retention: None,
+            oldest: None,
             pending: VecDeque::new(),
             next_pending: 0,
             last_retry_ns: 0,
@@ -647,10 +657,14 @@ impl Db {
     /// jobs/). Returns what the budgets deleted.
     pub fn retention(&mut self, now: i64) -> crate::budget::Trimmed {
         let mut removed = 0;
-        for t in self.tiers.all() {
+        for (i, mut t) in self.tiers.all().into_iter().enumerate() {
+            if let Some(r) = self.time_retention {
+                t.retention = r[i];
+            }
             removed += store::apply_retention(&self.root, &t, now);
         }
         let t = crate::budget::enforce(&self.root, &self.tiers, self.jobs_retention, &self.budgets, now);
+        self.oldest = None;
         if t.count() > 0 && !self.quiet {
             elog!("storage budget: {}", t.describe());
         }
@@ -669,8 +683,27 @@ impl Db {
     // ------------------------------------------------------------ queries
 
     /// Range query across files of the chosen tier plus the open chunk.
+    /// The tiers a query picks from: each tier's retention at most what
+    /// it holds, though never under its default. A retention the storage
+    /// planner extended so sends a query to the tier that has its data
+    /// (raw just raised to a year still holds 30 days: older times go to
+    /// 1m), and a new install still reads raw for its first hours.
+    pub fn query_tiers(&mut self, now: i64) -> Tiers {
+        let root = &self.root;
+        let tiers = self.tiers;
+        let oldest = *self.oldest.get_or_insert_with(|| tiers.all().map(|t| store::list_chunks(&store::tier_dir(root, t.name)).first().copied()));
+        let def = Tiers::default().all();
+        let mut t = self.tiers;
+        for (i, tier) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().enumerate() {
+            let held = oldest[i].map_or(0, |o| now.saturating_sub(o));
+            tier.retention = tier.retention.min(held.max(def[i].retention));
+        }
+        t
+    }
+
     pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
-        let tier = store::pick_tier(&self.tiers, start, step, sys::now());
+        let now = sys::now();
+        let tier = store::pick_tier(&self.query_tiers(now), start, step, now);
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         if res.nb > 0 && !res.series.is_empty() {
             self.cache.begin(&self.root);
@@ -723,6 +756,32 @@ mod tests {
     /// The daemon's queries answer from its chunk cache as from the files,
     /// across its own seals, which forget only the chunks they rewrote and
     /// count each seal in the generation.
+    #[test]
+    fn queries_pick_the_tier_that_holds_the_data() {
+        let root = TmpDir::new("dbpick");
+        let (mut db, _reg) = fresh_db(&root.0);
+        let now = sys::now();
+        let day = 86400;
+        // raw extended to a year, 1m to ten, holding 40 and 400 days
+        db.tiers.raw.retention = 365 * day;
+        db.tiers.m1.retention = 3650 * day;
+        for (t, age) in [("raw", 40 * day), ("1m", 400 * day)] {
+            let d = store::tier_dir(&root.0, t);
+            sys::mkdirp(&d).unwrap();
+            std::fs::write(d.join(store::chunk_name(now - age - (now - age).rem_euclid(3600))), b"x").unwrap();
+        }
+        let pick = |db: &mut Db, start: i64| store::pick_tier(&db.query_tiers(now), start, 1, now).name;
+        assert_eq!(pick(&mut db, now - 35 * day), "raw");
+        assert_eq!(pick(&mut db, now - 60 * day), "1m", "raw holds 40 days, not its year");
+        assert_eq!(pick(&mut db, now - 1000 * day), "15m", "1m holds 400 days");
+        // an empty tier, or one younger than its default: as before
+        db.tiers.raw.retention = 30 * day;
+        assert_eq!(pick(&mut db, now - 29 * day), "raw");
+        let fresh = TmpDir::new("dbpick-fresh");
+        let (mut db, _reg) = fresh_db(&fresh.0);
+        assert_eq!(pick(&mut db, now - 3 * 3600), "raw");
+    }
+
     #[test]
     fn cached_queries_follow_seals() {
         let root = TmpDir::new("dbcache");

@@ -96,25 +96,27 @@ is the plug, the whole Mac, or the CPU package; the GPU is the first one.
 
 `bedside storage` shows how this machine's history is kept: where the
 data directory is and how big its filesystem is, the recommended total and
-why, and per store (raw, 1m, 15m, jobs) its use, growth per day, budget,
-retention and the history that leaves. `--target SIZE` (500M, 2G; `auto`:
-the recommended one; `off`: no limit) plans that total the way the TUI's
-storage page does (docs/STORAGE.md, "One total per machine"): every row's
-budget becomes the planner's and the retentions stay. It prints what
-changes and what would be deleted at once, then has the local daemon
-write its config file and reload; `--dry-run` stops before that.
+why, the total in use (`auto` by default: the recommended one, followed
+as the disk and growth change), and per store (raw, 1m, 15m, jobs) its
+use, growth per day, budget, retention and the history that leaves.
+`--target` sets the total the way the TUI's storage page does
+(docs/STORAGE.md, "One total per machine"): `auto`, a size (500M, 2G) or
+`off` (no limit); the planner's budgets and retention are planned for it
+and rows set by hand stay as they are. It prints what changes and what
+would be deleted at once, then has the local daemon write its config file
+and reload; `--dry-run` stops before that.
 
 ```
-$ bedside storage --target 100M --dry-run
+$ bedside storage --target 5G --dry-run
 data         /home/me/.local/state/bedside (on /: 1.8 TiB, 354.7 GiB free)
 config       /home/me/.config/bedside/config.toml
 recommended  data on / (1.8 TiB, 354.7 GiB free) → 500M; at default retention it needs ~387.3 MiB
-total        no limit → 100M, settles at ~99.2 MiB
-store         used      per day             budget    keep      history  now
-raw       60.0 MiB      3.0 MiB    auto → auto 21M    30 d        ≈ 7 d  deletes 39.0 MiB older than 7 d
-1m        17.6 MiB    300.0 KiB    auto → auto 26M     2 y       ≈ 88 d
-15m        1.5 MiB     21.4 KiB    auto → auto 51M    10 y      ≈ 6.7 y
-jobs       1.6 MiB     40.0 KiB  auto → auto 1200k   180 d       ≈ 30 d  deletes 400.0 KiB older than 30 d
+total        auto 500M → 5G, settles at ~2.6 GiB (a limit, not reserved)
+store         used      per day             budget                 keep      history  now
+raw       60.0 MiB      3.0 MiB               auto  auto 35 d → auto 1 y          1 y
+1m        17.6 MiB    300.0 KiB               auto auto 2.3 y → auto 10 y        10 y
+15m        1.5 MiB     21.4 KiB               auto auto 11.7 y → auto 50 y        50 y
+jobs       1.6 MiB     40.0 KiB               auto auto 211 d → auto 5 y          5 y
 agents/, jobs/live.state and the open hour (the WAL) are outside the budgets
 
 dry run: nothing written
@@ -157,7 +159,9 @@ in a loop:
   the output says how many it could not read. `--env NAME,NAME` adds
   those environment variables of each process (an `ENV` column, `-`
   where they could not be read; values percent-encode `%`, spaces and
-  control characters): from a local daemon only, never over TCP; on
+  control characters): from a local daemon, or over TCP from one whose
+  `[api] proc_env` allows it (by default: with a token over an encrypted
+  session; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs,
   and then for its user's processes; not on Windows.
 - `bedside agents-backfill --since 30d`: compare the stored token series

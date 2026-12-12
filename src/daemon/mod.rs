@@ -38,6 +38,10 @@ const LISTEN_RETRY_NS: u64 = 30_000_000_000;
 const TOKENS_CHECK_NS: u64 = 60_000_000_000;
 /// how often the info's `store.*` disk-use lines are measured again
 const STORE_INFO_NS: u64 = 300_000_000_000;
+/// How often the storage planner's settings are re-evaluated (also at
+/// start and on reload): the disk and the growth change slowly.
+#[cfg(feature = "storage")]
+const REPLAN_NS: u64 = 86_400_000_000_000;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 /// SIGHUP: re-read `[retention]`, `[budget]` and `[alerts]` (Daemon::reload)
@@ -153,6 +157,13 @@ pub struct Daemon<'a> {
     store_info: String,
     store_info_ns: u64,
     store_sealed: u64,
+    /// `[retention]` and `[budget]` as configured, and whose each is
+    storage_conf: (crate::config::Storage, crate::config::StorageAuto),
+    /// what the planner made of them: the settings in use
+    #[cfg(feature = "storage")]
+    resolved: Option<crate::storageplan::Resolved>,
+    #[cfg(feature = "storage")]
+    replan_ns: u64,
     host: String,
     _lock: File,
     last_info_ns: u64,
@@ -217,7 +228,8 @@ impl<'a> Daemon<'a> {
         let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         let encrypt = api::encrypt_setup(cfg, mode).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-        Ok(Daemon {
+        #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
+        let mut d = Daemon {
             cfg,
             reg,
             db,
@@ -238,6 +250,11 @@ impl<'a> Daemon<'a> {
             store_info: String::new(),
             store_info_ns: 0,
             store_sealed: 0,
+            storage_conf: (crate::config::Storage::of(cfg), cfg.storage_auto),
+            #[cfg(feature = "storage")]
+            resolved: None,
+            #[cfg(feature = "storage")]
+            replan_ns: 0,
             host: sys::hostname(),
             _lock: lock,
             last_info_ns: 0,
@@ -262,7 +279,46 @@ impl<'a> Daemon<'a> {
             live_ms_buf: Vec::new(),
             text_buf: String::new(),
             read_buf: vec![0u8; 16384],
-        })
+        };
+        #[cfg(feature = "storage")]
+        d.replan();
+        Ok(d)
+    }
+
+    /// Plan the storage settings of the config (crate::storageplan::resolve)
+    /// and apply them: the total ("auto": the recommendation for this
+    /// machine), the planner's retention and budgets. At start, on reload
+    /// and daily; a change of the total or of a retention is logged.
+    #[cfg(feature = "storage")]
+    fn replan(&mut self) {
+        let (st, marks) = self.storage_conf;
+        let (_, r) = crate::storageplan::resolve(&self.db.root, &self.cfg.config_path, &st, marks, sys::now());
+        let old = self.resolved.replace(r);
+        match old {
+            None if !self.db.quiet => elog!("storage: total {}; retention {}", r.total_text(), r.retention_text()),
+            Some(o) if o.st.budgets.total != r.st.budgets.total && !self.db.quiet => {
+                elog!("storage: total {} → {}", o.total_text(), r.total_text());
+            }
+            _ => {}
+        }
+        if let Some(o) = old
+            && o.st.retention != r.st.retention
+            && !self.db.quiet
+        {
+            elog!("storage: retention {}", r.retention_text());
+        }
+        let t = &mut self.db.tiers;
+        for (tier, ret) in [&mut t.raw, &mut t.m1, &mut t.m15].into_iter().zip(r.st.retention) {
+            tier.retention = ret;
+        }
+        self.db.time_retention = Some([r.time[0], r.time[1], r.time[2]]);
+        self.db.budgets = r.st.budgets;
+        self.db.jobs_retention = r.st.retention[3];
+        if let Some(j) = &mut self.jobs {
+            j.set_retention(r.time[3]);
+        }
+        self.replan_ns = sys::mono_ns();
+        self.store_info.clear();
     }
 
     pub fn auth_mode(&self) -> Mode {
@@ -311,6 +367,16 @@ impl<'a> Daemon<'a> {
             {
                 let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
                 budget::info_lines(&u, &mut self.store_info);
+                // whose the total is: the planner's, none, or set
+                let a = &self.storage_conf.1;
+                let limit = if a.total {
+                    "auto"
+                } else if self.db.budgets.total.is_none() {
+                    "off"
+                } else {
+                    "set"
+                };
+                self.store_info += &format!("store.limit={limit}\n");
             }
             // live only: no store.* figures, so clients hide the storage page
             #[cfg(not(feature = "storage"))]
@@ -347,6 +413,9 @@ impl<'a> Daemon<'a> {
         if let Some(j) = &mut self.jobs {
             j.set_retention(c.jobs_retention);
         }
+        self.storage_conf = (crate::config::Storage::of(&c), c.storage_auto);
+        #[cfg(feature = "storage")]
+        self.replan();
         if let Some(a) = &mut self.agents {
             a.set_retention(c.agents_retention);
         }
@@ -362,20 +431,30 @@ impl<'a> Daemon<'a> {
         }
         self.store_info.clear();
         self.build_info();
+        // what is in use: the planner's settings planned
+        let t = &self.db.tiers;
+        let ret = [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention];
+        let (bud, marks) = (self.db.budgets, self.storage_conf.1);
         let d = |s: i64| s.div_euclid(86400);
         let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
+        let a = |auto: bool| if auto && cfg!(feature = "storage") { " (auto)" } else { "" };
         let mut msg = format!(
-            "reloaded {}: retention raw {} d, 1m {} d, 15m {} d, jobs {} d; budget raw {}, 1m {}, 15m {}, jobs {}, total {}",
+            "reloaded {}: retention raw {} d{}, 1m {} d{}, 15m {} d{}, jobs {} d{}; budget raw {}, 1m {}, 15m {}, jobs {}, total {}{}",
             path.display(),
-            d(c.tiers.raw.retention),
-            d(c.tiers.m1.retention),
-            d(c.tiers.m15.retention),
-            d(c.jobs_retention),
-            b(c.budgets.cat[0]),
-            b(c.budgets.cat[1]),
-            b(c.budgets.cat[2]),
-            b(c.budgets.cat[3]),
-            b(c.budgets.total)
+            d(ret[0]),
+            a(marks.retention[0]),
+            d(ret[1]),
+            a(marks.retention[1]),
+            d(ret[2]),
+            a(marks.retention[2]),
+            d(ret[3]),
+            a(marks.retention[3]),
+            b(bud.cat[0]),
+            b(bud.cat[1]),
+            b(bud.cat[2]),
+            b(bud.cat[3]),
+            b(bud.total),
+            a(marks.total)
         );
         if !alerts.is_empty() {
             msg += "; ";
@@ -390,7 +469,7 @@ impl<'a> Daemon<'a> {
     pub fn storage_facts(&self) -> proto::storage::Facts {
         let t = &self.db.tiers;
         let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention], budgets: self.db.budgets };
-        crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, sys::now()).to_facts()
+        crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, self.storage_conf.1, sys::now()).to_facts()
     }
 
     /// Write `[retention]` and `[budget]` keys into the config file (`u`),
@@ -404,23 +483,11 @@ impl<'a> Daemon<'a> {
             elog!("storage settings: no config file to write");
             return Err(proto::err::SAVE_FAILED);
         }
-        let text = match sys::read_file(&path, 1 << 20) {
-            Ok(t) => String::from_utf8_lossy(&t).into_owned(),
-            Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                elog!("storage settings: {}: {e}", path.display());
-                return Err(proto::err::SAVE_FAILED);
-            }
-        };
-        let old = if text.is_empty() {
-            crate::config::Storage::of(&Config::default())
-        } else {
-            crate::config::load_storage(&path).map_err(|e| {
-                elog!("storage settings: {e}");
-                proto::err::SAVE_FAILED
-            })?
-        };
-        let (new, auto) = crate::storageplan::apply_settings(&old, crate::config::budget_auto_marks(&text), s);
+        let (old, old_auto) = crate::config::load_storage(&path).map_err(|e| {
+            elog!("storage settings: {e}");
+            proto::err::SAVE_FAILED
+        })?;
+        let (new, auto) = crate::storageplan::apply_settings(&old, old_auto, s);
         crate::config::save_storage_marked(&path, &old, &new, Some(auto)).map_err(|e| {
             elog!("storage settings: {}: {e}", path.display());
             proto::err::SAVE_FAILED
@@ -628,6 +695,10 @@ impl<'a> Daemon<'a> {
         self.store_sample(t)?;
         self.sample_ns_total += sys::mono_ns() - t0;
         self.ticks += 1;
+        #[cfg(feature = "storage")]
+        if sys::mono_ns().saturating_sub(self.replan_ns) >= REPLAN_NS {
+            self.replan();
+        }
         if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
             self.last_listen_try_ns = sys::mono_ns();
             self.retry_listeners();
@@ -1071,10 +1142,12 @@ mod tests {
         let file = root.0.join("config.toml");
         std::fs::write(&file, "# mine\n[retention]\nraw = 30\n").unwrap();
         cfg.config_path = file.clone();
+        cfg.storage_auto.retention[0] = false; // as the file says
         let mut d = test_daemon(&cfg);
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
-        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.total=0,,,,0\n"), "{info}");
+        // raw's retention by hand; the total is auto (no line)
+        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.limit=auto\n"), "{info}");
         std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
         let mut reload = Vec::new();
         proto::simple(&mut reload, req::RELOAD);
@@ -1096,9 +1169,12 @@ mod tests {
             (d.db.tiers.raw.retention, d.db.jobs_retention, d.db.budgets.cat[0], d.db.budgets.total),
             (7 * 86400, 20 * 86400, Some(1 << 20), Some(2 << 30))
         );
-        assert_eq!(d.db.tiers.m1.retention, Config::default().tiers.m1.retention);
+        // 1m is the planner's: 2G has room for its ceiling (a time limit no longer)
+        assert_eq!((d.db.tiers.m1.retention, d.db.time_retention), (3650 * 86400, Some([7 * 86400, 3650 * 86400, 18250 * 86400])));
+        assert!(body.contains("1m 3650 d (auto)"), "{body}");
         let info = String::from_utf8_lossy(&d.info).into_owned();
         assert!(info.contains("\nstore.raw=0,,604800,1048576,0\n") && info.contains("\nstore.total=0,,,2147483648,0\n"), "{info}");
+        assert!(info.contains("\nstore.limit=set\n"), "{info}");
         // a broken file leaves the settings as they were
         std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
         assert!(d.reload().is_err());
@@ -1117,7 +1193,9 @@ mod tests {
         let file = root.0.join("config.toml");
         std::fs::write(&file, "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\n").unwrap();
         cfg.config_path = file.clone();
-        cfg.budgets.cat[3] = Some(5 << 20); // as the file says
+        // as the file says
+        cfg.budgets.cat[3] = Some(5 << 20);
+        cfg.storage_auto.budget[3] = false;
         let mut d = test_daemon(&cfg);
         d.build_info();
         assert!(String::from_utf8_lossy(&d.info).contains("\nstorage_cfg=1\n"));
@@ -1128,7 +1206,6 @@ mod tests {
         set.retention[0] = Some(7 * 86400);
         set.budget[0] = Some(Some(64 << 20));
         set.total = Some(Some(1 << 30));
-        set.auto[0] = true;
         let mut put = Vec::new();
         storage::encode_set(&mut put, &set);
         // over TCP: neither
@@ -1147,7 +1224,9 @@ mod tests {
         let (ty, body) = read_answer(&mut d, &mut c);
         assert_eq!(ty, resp::STORAGE);
         let f = storage::parse(&body);
-        assert_eq!((f.config.as_str(), f.categories[3].budget, f.categories[0].retention), (file.to_str().unwrap(), Some(5 << 20), 30 * 86400));
+        assert_eq!((f.config.as_str(), f.categories[3].budget), (file.to_str().unwrap(), Some(5 << 20)));
+        // the planner's: the total auto, raw kept at least its default
+        assert!(f.total_auto && f.retention_auto == [true; 4] && f.categories[0].retention >= 30 * 86400, "{f:?}");
         assert!(f.fs_size.is_some_and(|s| s > 0) && !f.mount.is_empty(), "{f:?}");
         c.write_all(&put).unwrap();
         d.read_client(0);
@@ -1157,14 +1236,15 @@ mod tests {
         assert!(body.contains("retention raw 7 d") && body.contains("budget raw 64M") && body.contains("jobs 5M") && body.contains("total 1G"), "{body}");
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\nraw = \"64M\"   # auto\ntotal = \"1G\"\n\n[retention]\nraw = 7\n"
+            "# mine\nagents = false\n[budget]\njobs = \"5M\"  # by hand\nraw = \"64M\"\ntotal = \"1G\"\n\n[retention]\nraw = 7\n"
         );
         assert_eq!((d.db.tiers.raw.retention, d.db.budgets.cat[0], d.db.budgets.total), (7 * 86400, Some(64 << 20), Some(1 << 30)));
         c.write_all(&get).unwrap();
         d.read_client(0);
         let (_, body) = read_answer(&mut d, &mut c);
-        // jobs by hand; raw marked, 1m and 15m without a line: the planner's
-        assert_eq!(storage::parse(&body).auto, [true, true, true, false]);
+        // raw and jobs by hand; 1m and 15m without a line: the planner's
+        let f = storage::parse(&body);
+        assert_eq!((f.auto, f.retention_auto, f.total_auto), ([false, true, true, false], [false, true, true, true], false));
         // a payload that does not decode changes nothing
         let mut bad = Vec::new();
         let at = proto::begin(&mut bad, req::SET_STORAGE);
@@ -1180,6 +1260,50 @@ mod tests {
         none.config_path = std::path::PathBuf::new();
         let mut d = test_daemon(&none);
         assert_eq!(d.set_storage(&set), Err("SaveFailed"));
+    }
+
+    /// With no `[budget]` at all the daemon applies the auto total (the
+    /// recommendation for its disk and growth) and the planner's retention:
+    /// longer than the default with the room spare, a time limit only at
+    /// the tier's ceiling, the rest left to the total.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn no_budget_section_applies_the_auto_total_and_retention() {
+        let (root, mut cfg) = test_cfg("dauto");
+        cfg.config_path = root.0.join("none.toml");
+        let now = sys::now();
+        let hour = now - now.rem_euclid(3600);
+        let raw = root.0.join("raw");
+        sys::mkdirp(&raw).unwrap();
+        // a week of 4 KiB hours (96 KiB a day), and two old hours: 200 days
+        // (past raw's default 30 d, inside its 1 y ceiling) and 400 days
+        let mut hours: Vec<i64> = (1..=8 * 24).map(|h| hour - h * 3600).collect();
+        hours.extend([hour - 200 * 86400, hour - 400 * 86400]);
+        for h in &hours {
+            std::fs::write(raw.join(crate::store::chunk_name(*h)), vec![0u8; 4096]).unwrap();
+        }
+        let mut d = test_daemon(&cfg);
+        let r = d.resolved.unwrap();
+        assert!(r.auto.total && r.rec.notch == 0, "{r:?}");
+        assert_eq!(d.db.budgets.total, Some(50 << 20), "the smallest notch holds this need");
+        assert!(d.db.tiers.raw.retention > 30 * 86400, "spare room extends raw: {} d", d.db.tiers.raw.retention / 86400);
+        assert_eq!(d.db.time_retention.map(|t| t[0]), Some(365 * 86400));
+        d.build_info();
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nstore.limit=auto\n") && info.contains("\nstore.total=") && info.contains(",52428800,"), "{info}");
+        // the hourly pass: the 400-day hour goes (past the ceiling); the
+        // 200-day one stays, though past raw's planned retention: the
+        // total has room for it
+        d.db.retention(now);
+        let left = crate::store::list_chunks(&raw);
+        assert!(!left.contains(&(hour - 400 * 86400)) && left.contains(&(hour - 200 * 86400)), "{}", left.len());
+        assert_eq!(left.len(), 8 * 24 + 1);
+        // a reload with the retention by hand makes it a time limit again
+        std::fs::write(&cfg.config_path, "[retention]\nraw = 30\n").unwrap();
+        let msg = d.reload().unwrap();
+        assert!(msg.contains("retention raw 30 d,") && msg.contains("total 50M (auto)"), "{msg}");
+        d.db.retention(now);
+        assert_eq!(crate::store::list_chunks(&raw).len(), 8 * 24);
     }
 
     /// A reload takes the alert rules: the engine comes and goes, and the

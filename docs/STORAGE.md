@@ -2,8 +2,9 @@
 
 The daemon keeps every series it samples in three tiers: raw samples (one
 per second, every 2 s on macOS) for 30 days, 1-minute rollups for 2 years
-and 15-minute rollups for 10 years. Queries pick the tier that fits the
-time span and step asked for.
+and 15-minute rollups for 10 years, or longer when the machine's size
+limit has room ("One total per machine" below). Queries pick the tier
+that fits the time span and step asked for.
 
 - Raw samples are kept in hourly chunks and the rollups in daily (1m) and
   weekly (15m) chunks. Every chunk is one self-describing, CRC-checked file
@@ -18,7 +19,7 @@ time span and step asked for.
   daemon API in [PROTOCOL.md](PROTOCOL.md).
 
 Measured sizes, CPU and memory use are in
-[DEV-NOTES.md](DEV-NOTES.md). The reasoning behind the encoding
+[the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md). The reasoning behind the encoding
 (including why there is no general-purpose compressor) was written with the
 Zig version, in
 [testlangs/zig/docs/DEV-NOTES.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/zig/docs/DEV-NOTES.md#storage-size).
@@ -30,7 +31,9 @@ Data lives in `~/.local/state/bedside` (`data_dir` in the config, or
 data dir), and TCP listeners and host addresses default to port 7777.
 
 Retention deletes whole files once they are older than their tier's
-retention. `[budget]` caps the size as well: after each hourly retention
+retention (for a retention of the planner's under a total, only past the
+tier's ceiling: "Spare room extends retention" below). `[budget]` caps
+the size as well: after each hourly retention
 pass, a category over its budget loses its oldest whole files (raw hours,
 1m days, 15m weeks, jobs days and months) until it fits; over `total`, the
 file deleted is the oldest one of the category furthest through its own
@@ -39,26 +42,37 @@ each loses about the same share of its history. The newest file of each
 kind, today's and this week's or month's files, the WAL (the open hour),
 `jobs/live.state` and `agents/` are never deleted, so a budget below
 those can be exceeded. The daemon logs each pass that deletes files.
-`bedside status` shows each category's use, growth per day (from the last
-week's complete files), the size its retention leads to, and how many days
-a budget holds. `bedside reload` (or SIGHUP) applies `[retention]` and
+`bedside status` shows the total in use and whether it is auto, each
+category's use, growth per day (from the last week's complete files), its
+retention (marked `(auto)` when the planner's), the size it leads to, and
+how many days a budget holds. `bedside reload` (or SIGHUP) applies `[retention]` and
 `[budget]` after editing the config file by hand.
 
 Every key is in [CONFIG.md](CONFIG.md#retention).
 
 ## One total per machine
 
-Rather than set five budgets, pick one total size for a machine's history
-and let bedside split it: `S` in the TUI's `?` overlay (the storage page,
-[TUI.md](TUI.md#the-storage-page)) or `bedside storage --target SIZE`
-([CLI.md](CLI.md#storage)). Both use the same planner (`src/storageplan.rs`)
-and write the same keys.
+A machine's history has one total size limit, split by bedside over the
+categories. By default it is **auto**: with no `[budget] total` (or
+`total = "auto"`) the daemon applies the recommended total below for its
+own disk and growth, and re-evaluates it at start, on reload and daily,
+logging a change ("storage: total 500M (auto) → 1G (auto)"). It is a
+limit, not a reservation: nothing is preallocated, and the history only
+grows into it. `total = "off"` means no limit; a size fixes it.
+
+To change it, use `S` in the TUI's `?` overlay (the storage page,
+[TUI.md](TUI.md#the-storage-page)) or `bedside storage --target
+auto|SIZE|off` ([CLI.md](CLI.md#storage)). Both use the same planner
+(`src/storageplan.rs`) as the daemon and write the same keys.
 
 **Notches.** The total moves along 50M, 100M, 250M, 500M, 1G, 2G, 5G, 10G,
-20G, 50G and no limit. A row's own budget moves along 1M to 50G and off
-(no budget of its own); its retention along 1d, 3d, 7d, 14d, 30d, 90d,
-180d, 1y, 2y, 5y and 10y, as far as fits the tier (raw 1d to 1y, 1m 7d to
-10y, 15m 30d to 10y, jobs 7d to 5y).
+20G, 50G and no limit, the recommended notch being "auto". A row's own
+budget moves along 1M to 50G (up to what the total leaves it), "auto" and
+off (no budget of its own); its retention along 1d, 3d, 7d, 14d, 30d, 90d,
+180d, 1y, 2y, 5y, 10y and 50y, as far as fits the tier (raw 1d to 1y, 1m
+7d to 10y, 15m 30d to 50y, jobs 7d to 5y), and "auto". "Auto" sits where
+the planner's value falls, so stepping past it from either side comes
+back to it.
 
 **The recommended total** (★) comes from where the data directory is and
 how fast each category grows:
@@ -66,7 +80,7 @@ how fast each category grows:
 - `need`: the size the history settles at under the default retention
   (raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) at the growth measured. Until a
   category has complete files to measure, its growth is estimated from
-  raw's (1m a tenth of it, 15m 0.7%, from the sizes in DEV-NOTES.md), and
+  raw's (1m a tenth of it, 15m 0.7%, from the sizes in the Rust port's DEV-NOTES), and
   raw's as 3 MiB a day; the page says so.
 - `cap`: what the filesystem holding the data directory can spare, the
   smaller of 2% of its size and 10% of its free space (`statvfs`, or
@@ -79,8 +93,46 @@ how fast each category grows:
   needs about 380 MiB at default retention: on a 2 TB disk that is 500M;
   on a 16 GB card, where 2% is 327 MiB, 250M.
 
-**The split.** Rows set by hand keep their budget; the planner shares
-what is left among the others:
+**Spare room extends retention.** With a total above what the default
+retention needs, the planner lengthens every retention it owns by one
+factor `f`: each tier keeps `f` times its default (raw 30 d, 1m 2 y, 15m
+10 y, jobs 180 d), up to a ceiling per tier (raw 1 y, 1m 10 y, 15m 50 y,
+jobs 5 y), with `f` as large as fits these keeps in the total less 10%
+(headroom for growth that varies). A tier at its ceiling stops and the
+others go on. At 3 MiB of raw a day: 500M keeps raw 35 d, 1m 2.4 y, 15m
+11.9 y; 1G raw 73 d, 1m 4.9 y, 15m 24 y; 2G raw 146 d, 1m 9.7 y; 5G
+reaches every ceiling and settles near 2.5G (the rest stays unused).
+Below the ceilings the history still fills the total, not the total less
+10%: the keeps are what each tier is planned to hold, and files past them
+stay until the total needs the room (below).
+
+The trade-off: raw is the costliest per day (about ten times 1m), so one
+factor for every tier keeps the balance the defaults strike between
+detail and span. Raw gets the same multiple of its month, not first
+claim on the space: filling raw first would buy a few more weeks of
+1-second detail with what keeps years of 1-minute history, and the 1m
+rollups already cover the times raw no longer holds. The ceilings stop
+raw where the 1m rollups say all it would (a year), and the 15m rollups
+at a machine's lifetime.
+
+A retention of the planner's under a total is not a time limit: its
+files are deleted when the total needs the room (the budget rule above,
+weighing each tier by its planned retention, so the files furthest past
+theirs go first), or past the tier's ceiling. So when the total shrinks,
+or growth speeds up, the daemon deletes no more than the total requires,
+and history past the planned retention stays while there is room. Queries
+pick a tier by what it holds as well as by its retention: raw just raised
+to a year but holding 30 days sends older times to 1m. A
+retention set by hand (a `[retention]` line without `# auto`) stays a
+time limit, as does any retention with no total (`"off"`), which is then
+the default.
+
+Below what the default retention needs, the retention stays at the
+default and the split shortens history, raw first:
+
+**The split.** Rows set by hand keep their budget (budgets set by hand
+that together exceed the total are cut alike to fit it, and the page's
+review says so); the planner shares what is left among the others:
 
 - If it holds every row's steady size at its retention, the rows get no
   budget of their own: the total is the only limit, and every row keeps its
@@ -92,13 +144,14 @@ what is left among the others:
   costliest per day and the 1-minute rollups still cover the times raw
   loses, while the 15-minute rollups are the cheapest and the only record
   of the oldest times. Below the floors' sum every floor shrinks alike.
-- A planner's budget is written with the comment `# auto` in `[budget]`
-  (after a comment already there; rounded down to whole MiB, or KiB under
-  10 MiB), and a category with no line is the planner's too. A budget
-  without the mark was set by hand and the planner leaves it alone; a row
-  set by hand to no budget of its own is written `"off"`. `total` is written as
-  `[budget] total`, so the daemon's own rule above still applies when growth
-  changes.
+- A planner's budget or retention is written with the comment `# auto`
+  (after a comment already there; budgets rounded down to whole MiB, or
+  KiB under 10 MiB), and a category with no line is the planner's too;
+  the daemon replans these values itself, so the one written is what it
+  was then. A value without the mark was set by hand and the planner
+  leaves it alone; a row set by hand to no budget of its own is written
+  `"off"`. The total is written as `[budget] total`: `"auto"`, a size or
+  `"off"`.
 
 Each row's history is then its budget over its growth per day, at most its
 retention ("≈ 12 d of 30 d"). Before anything is written the page (and

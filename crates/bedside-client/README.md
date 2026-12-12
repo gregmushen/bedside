@@ -125,7 +125,8 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   `bedside token add NAME` on that host and put the line it prints in a
   file of mode 0600 (`file:PATH`) or a variable (`env:VAR`). The token
   proves itself with HMAC-SHA256 over a fresh nonce; no secret crosses the
-  wire. The data itself is not encrypted: use a tailnet or another
+  wire. The data itself is encrypted only with the `encrypt` feature
+  (below) and a daemon that offers it; otherwise use a tailnet or another
   encrypted link, or SSH (below).
 - **A command:** `Client::over_command(Command)` runs a command that
   carries the protocol on its stdin and stdout, such as
@@ -185,7 +186,10 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
   where the daemon offers it) or `Encrypt::Required` (fail with
   `AuthError::NotEncrypted` where it does not), or
   `auth::Handshake::with_encrypt` in an event loop (call `finish` after it
-  is done). Without a setting, nothing changes: the same bytes as 0.3.0.
+  is done). Without a setting, a build with the feature asks for
+  encryption and gets it from a daemon that offers it (bedside after
+  0.3.0 does by default), and goes on plain with one that does not;
+  `Encrypt::Off` sends the same bytes as 0.3.0.
   docs/PROTOCOL.md, "Encryption", has the wire format.
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:

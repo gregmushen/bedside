@@ -125,9 +125,16 @@ impl<'c> State<'c> {
             return;
         }
         // no further back than the longest retention (the 15m tier: 10 years
-        // by default): beyond it there is never data
+        // by default, up to 50 when the daemon's storage planner has room
+        // for it: its `store.*` info): beyond it there is never data
         let t = &self.cfg.tiers;
-        let oldest = t.m15.retention.max(t.m1.retention).max(t.raw.retention).max(0);
+        let reported = ["raw", "1m", "15m"]
+            .iter()
+            .filter_map(|n| self.info.get(&format!("store.{n}")).and_then(crate::budget::parse_info))
+            .map(|u| u.retention)
+            .max()
+            .unwrap_or(0);
+        let oldest = t.m15.retention.max(t.m1.retention).max(t.raw.retention).max(reported).max(0);
         self.offset = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
         self.z_dirty = true;
     }

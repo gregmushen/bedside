@@ -66,6 +66,14 @@ A `[power]` section is read like the top level (an older layout).
 How long each tier is kept, in days or as `30d` / `2y`. Retention deletes
 whole files once they are older than this (docs/STORAGE.md).
 
+A tier with no line here, or whose line ends with the comment `# auto`,
+is the storage planner's: under a total limit the daemon sets its
+retention from the room the total leaves, at least the default below
+(raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) and at most raw 1 y, 1m 10 y,
+15m 50 y, jobs 5 y; its files then go when the total needs the room
+(docs/STORAGE.md, "Spare room extends retention"). A line without the
+mark is yours and is kept exactly. `agents` is always as written.
+
 ```toml
 [retention]
 raw = 30                      # 1-second (2 s on macOS) samples, hourly files
@@ -77,9 +85,17 @@ agents = 365                  # per-day agent rows kept, and how far back a firs
 
 ## `[budget]`
 
-Size limits on top of the retention; unset means unlimited. After each
-hourly retention pass a category over its budget loses its oldest whole
-files until it fits (docs/STORAGE.md). Any other key is an error.
+Size limits on top of the retention. After each hourly retention pass a
+category over its budget loses its oldest whole files until it fits
+(docs/STORAGE.md). Any other key is an error.
+
+`total` is `"auto"` unless set: the limit the planner recommends for this
+machine from the disk the data is on and how fast the history grows,
+re-evaluated by the daemon at start, on reload and daily (it logs a
+change). Write a size to fix it, or `"off"` for no limit. It is a limit,
+not a reservation: nothing is preallocated. A category budget unset means
+none of its own (the planner may set one when the total is too small for
+the default retention).
 
 ```toml
 [budget]
@@ -87,7 +103,7 @@ raw = "500M"                  # 500M, 2G, 800k (binary units); a bare number is 
 1m = "1G"
 15m = "250M"
 jobs = "100M"
-total = "2G"                  # raw + 1m + 15m + jobs together
+total = "2G"                  # raw + 1m + 15m + jobs together; "auto" (the default) or "off"
 ```
 
 `bedside reload` (or SIGHUP) makes a running daemon take new `[retention]`,
@@ -95,10 +111,12 @@ total = "2G"                  # raw + 1m + 15m + jobs together
 
 The TUI's storage page and `bedside storage --target` write these keys
 for you from one total (docs/STORAGE.md, "One total per machine"),
-changing nothing else in the file. A budget they chose carries the comment
-`# auto` (as does a category with no budget line) and moves when the total
-does; remove the mark (or set the row on the page) to keep a budget of your
-own, and write `"off"` for none that the planner leaves alone.
+changing nothing else in the file. A budget or retention they chose
+carries the comment `# auto` (as does a category with no line) and is
+replanned by the daemon as the total and the growth change; the value
+written is what it was then. Remove the mark (or set the row on the page)
+to keep a value of your own, and write `"off"` for a budget of none that
+the planner leaves alone.
 
 ## `[api]`
 
@@ -110,9 +128,10 @@ socket = "/run/user/1000/bedside.sock"   # default: $XDG_RUNTIME_DIR/bedside.soc
 listen = ["100.64.0.1:7777"]  # TCP listeners (none by default); retried every 30 s until they bind
 auth = "required"             # "required" or "off"; see below
 tokens = "~/.config/bedside/tokens"      # client tokens (bedside token add NAME), mode 0600
-encrypt = "off"               # TCP encryption (encrypt feature): "off", "on" or "required"
-proc_args = "local"           # process command lines: "local", "all" or "none"
-agent_details = "local"       # agent repos, paths and titles: "local", "all" or "none"
+encrypt = "on"                # TCP encryption (encrypt feature): "on", "required" or "off"
+proc_args = "auto"            # process command lines: "auto", "local", "all" or "none"
+proc_env = "auto"             # environment variables a listening request names: the same values
+agent_details = "auto"        # agent session ids, repos, paths and titles: the same values
 ```
 
 | Key | Default | Meaning |
@@ -121,9 +140,32 @@ agent_details = "local"       # agent repos, paths and titles: "local", "all" or
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
 | `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
-| `encrypt` | `"off"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served as before. `"required"`: only encrypted clients. Needs `auth = "required"`. `"on"` in a build without the feature is a warning and stays off; `"required"` there stops the daemon |
-| `proc_args` | `"local"` | Who gets process command lines: local clients only, every client, or none (TCP clients then get program names). The environment variables a listening-sockets request names follow it too, but never go to TCP clients, even with `"all"` |
-| `agent_details` | `"local"` | Who gets coding-agent session ids, repositories, paths and titles |
+| `encrypt` | `"on"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served plain. `"required"`: only encrypted clients. `"off"`: none. Encryption needs `auth = "required"`: the default is inert without it, and in a build without the feature, with no warning; written out, `"on"` or `"required"` with auth off stops the daemon, `"on"` in a build without the feature is a warning and stays off, and `"required"` there stops the daemon |
+| `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
+| `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
+| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert); the others get kinds, models and totals. See the table below |
+
+Who gets the details under each value of `proc_args`, `proc_env` and
+`agent_details` (each is set on its own). A local client is one of the
+local socket or named pipe, `bedside connect --stdio` included (SSH
+authenticates and encrypts that hop). A TCP client is *encrypted* when
+it authenticated with a token over an encrypted session (`encrypt`;
+docs/SECURITY.md, "Encryption"); what counts is the session the
+connection actually set up, so a plain client of an `encrypt = "on"`
+daemon is not. Any other value is a config error.
+
+| Value | Local | TCP, token, encrypted | TCP, token, plain | TCP, `auth = "off"` |
+|---|---|---|---|---|
+| `"auto"` (default) | yes | yes | no | no |
+| `"local"` | yes | no | no | no |
+| `"all"` | yes | yes | yes | yes; `proc_env`: no |
+| `"none"` | no | no | no | no |
+
+`"all"` is the owner's explicit choice to send the details in the clear;
+even then environment variables, which hold secrets more often than
+command lines, never go to a client that did not authenticate. A build
+without the `encrypt` feature has no encrypted sessions, so under
+`"auto"` every TCP client gets the safe view.
 
 ## `[hosts]`
 
@@ -139,10 +181,12 @@ lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encryp
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
 you) or `"env:VAR"`. `encrypt` (builds with the `encrypt` feature;
-docs/SECURITY.md, "Encryption") is `"off"` (the default), `"on"`
-(encrypt where the daemon offers it, else the plain token handshake) or
-`"required"` (refuse a daemon that does not offer it; the only setting
-that protects against an impostor daemon); it needs a token. The
+docs/SECURITY.md, "Encryption") is `"on"` (the default: encrypt where
+the daemon offers it, else the plain token handshake), `"required"`
+(refuse a daemon that does not offer it; the only setting that protects
+against an impostor daemon) or `"off"`; it needs a token, and without
+one (or the feature) the default does nothing. `--host ADDRESS` and
+hosts found on the network use the default too. The
 collector uses a host's `[hosts]` setting. An entry that is this machine is skipped. See
 docs/FLEET.md and docs/SECURITY.md.
 
