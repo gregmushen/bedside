@@ -708,6 +708,13 @@ impl Daemon<'_> {
         while let Some(size) = self.clients[i].next_frame() {
             let inbuf = std::mem::take(&mut self.clients[i].inbuf);
             let pos = self.clients[i].in_pos;
+            // send the answers so far before a request that can take a
+            // while (a cold process scan, a long query): it must not hold
+            // back the info, directory and live sample a client that just
+            // connected asked for first
+            if self.clients[i].pending() > 0 && slow_request(inbuf[pos + 4]) {
+                self.clients[i].flush();
+            }
             let mut out = std::mem::take(&mut self.clients[i].out);
             if let Err(e) = self.handle(i, inbuf[pos + 4], &inbuf[pos + 5..pos + size], &mut out) {
                 let at = proto::begin(&mut out, resp::ERR);
@@ -736,6 +743,13 @@ impl Daemon<'_> {
             c.dead = true;
         }
     }
+}
+
+/// Requests whose answer can take a while to make (reading files, a
+/// process scan): the answers before them are sent first.
+fn slow_request(ty: u8) -> bool {
+    use proto::req;
+    matches!(ty, req::QUERY | req::JOBS | req::JOB_SERIES | req::PROCS | req::SENSORS | req::AGENTS | req::LISTENING | req::STORAGE)
 }
 
 #[cfg(test)]
