@@ -262,11 +262,11 @@ impl State<'_> {
             if let Some(h) = self.live_only_storage() {
                 self.storage.memory = Some(h);
                 self.storage.base = None;
-                self.storage.edit = None;
+                self.storage.choice = None;
+                self.storage.input = None;
             }
             let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
-            let local = self.is_local_host() && self.storage.edit.is_some();
-            storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), local, figs);
+            storageview::draw(&self.storage, cx, s, &mut hits, &self.host_name(), figs, sys::now());
         } else if self.show_alerts {
             alertsview::draw(&self.alerts, cx, s, &mut hits, &self.host_name(), alertsview::served(&self.info));
         } else if self.show_help {

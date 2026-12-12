@@ -52,6 +52,7 @@ pub mod listening;
 pub mod procs;
 pub mod query;
 pub mod series;
+pub mod storage;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -119,6 +120,16 @@ pub mod req {
     /// Daemons with `listening=1` in their info; older ones answer `E`
     /// "UnknownRequest".
     pub const LISTENING: u8 = b't';
+    /// no payload: what a planner of `[retention]` and `[budget]` needs
+    /// (answer `V`, text; see [`crate::storage`]). Daemons with
+    /// `storage_cfg=1` in their info; local socket or pipe only: a TCP
+    /// client gets `E` "LocalOnly". bedside after 0.3.0.
+    pub const STORAGE: u8 = b'v';
+    /// text payload ([`crate::storage::encode_set`]): set `[retention]`
+    /// and `[budget]` keys; the daemon writes them into its config file and
+    /// reloads (answer `O`, as [`RELOAD`]). Daemons with `storage_cfg=1`;
+    /// local socket or pipe only. bedside after 0.3.0.
+    pub const SET_STORAGE: u8 = b'u';
 }
 
 /// `s` flag: the client wants sample times to the millisecond. A daemon
@@ -173,6 +184,8 @@ pub mod resp {
     pub const ALERTS: u8 = b'W';
     /// text: listening sockets (see [`crate::listening`])
     pub const LISTENING: u8 = b'T';
+    /// text: storage facts (see [`crate::storage`])
+    pub const STORAGE: u8 = b'V';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -196,6 +209,9 @@ pub mod err {
     pub const LOCAL_ONLY: &str = "LocalOnly";
     /// `l` when the daemon's config file could not be read or applied
     pub const RELOAD_FAILED: &str = "ReloadFailed";
+    /// `u` when the daemon could not write its config file (or the result
+    /// would not load); nothing was changed
+    pub const SAVE_FAILED: &str = "SaveFailed";
     /// `w` to a daemon with no alert rules (or built without alerts)
     pub const NO_ALERTS: &str = "NoAlerts";
     /// the daemon's system failed the request: no randomness for a

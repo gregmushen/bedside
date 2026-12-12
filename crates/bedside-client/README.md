@@ -60,7 +60,11 @@ periods, rates without some kinds of tokens) and returns the JSON text.
 `Client::alerts()` returns the daemon's active and recently cleared alerts
 parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
 (`Info::serves_alerts()`); one without alert rules answers
-`ServerError::NoAlerts`. Processes, sensors and jobs have no method: build
+`ServerError::NoAlerts`. `Client::storage()` and `Client::set_storage()`
+read what a planner of `[retention]` and `[budget]` needs and set them
+(the daemon writes its own config file and reloads), on the local socket
+only, from daemons whose info has `storage_cfg=1`
+(`Info::serves_storage_cfg()`). Processes, sensors and jobs have no method: build
 the frame with `proto` and send it with `request(frame, want)`.
 
 A program that looks on its own schedule (a UI on a timer) calls
