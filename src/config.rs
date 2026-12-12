@@ -227,6 +227,9 @@ pub struct Config {
     pub fsync_seconds: u32,
     pub price_per_kwh: Option<f64>,
     pub currency: String,
+    /// the zone clients show days and times in (`tz`; `--tz` overrides it):
+    /// `local`, `host`, `UTC`, an IANA name or an offset
+    pub tz: String,
     pub baseline_watts: f64,
     pub psu_efficiency: f64,
     pub tiers: Tiers,
@@ -321,6 +324,7 @@ impl Default for Config {
             fsync_seconds: 5,
             price_per_kwh: None,
             currency: "$".into(),
+            tz: "local".into(),
             baseline_watts: 30.0,
             psu_efficiency: 0.9,
             tiers: Tiers::default(),
@@ -650,6 +654,10 @@ fn apply_kv(cfg: &mut Config, section: &str, key: &str, val: &str, val_raw: &str
             "fsync_seconds" => cfg.fsync_seconds = whole(key, val, 1, 86400)?,
             "price_per_kwh" => cfg.price_per_kwh = Some(num(key, val, 0.0, 1e9)?),
             "currency" => cfg.currency = val.to_string(),
+            "tz" => {
+                crate::agentzone::View::parse(val).map_err(|e| format!("tz = {val}: {e}"))?;
+                cfg.tz = val.to_string();
+            }
             "baseline_watts" => cfg.baseline_watts = num(key, val, 0.0, 1e6)?,
             // estimated wall power divides by it
             "psu_efficiency" => cfg.psu_efficiency = num(key, val, 0.1, 1.0)?,

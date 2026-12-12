@@ -85,11 +85,14 @@ span reaches `now` are never deleted (`src/budget.rs`).
   jobs/<day_start>.vjs       per-job series blocks (agent-coord leases)
   jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
   jobs/live.state            accumulators of running jobs (text)
-  agents/state               coding-agent log offsets and per-day totals (text)
+  agents/state               coding-agent log offsets and 15-minute totals (text)
   agents/journal             changes since agents/state was written (text)
   agents/seen                Claude responses already counted (text)
-  agents/days                per-day totals older than three days (text)
+  agents/days                15-minute totals older than three UTC days (text)
   agents/cold                logs not written for a week (text)
+  agents/pre-utc             present while an older store is converted (text)
+  agents.pre-utc/            the older version's agents files, kept once
+  tz                         the machine's time zone and when it changed (text)
   alerts                     active and recently cleared alerts (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
@@ -406,7 +409,7 @@ first; today's `.vjs`, this month's `.jsonl`, the newest of each and
 ## Coding-agent state (`agents/state`)
 
 Text, written atomically at a compaction (below). The first line is
-`bedside-agents 2`, the second `G generation day` (a number raised at
+`bedside-agents 3`, the second `G generation day` (a number raised at
 each compaction, and the local day it was written); then tab-separated lines (strings are JSON strings):
 
 - `F kind dev ino offset mtime last_day last_minute path ctx`: one per
@@ -418,12 +421,20 @@ each compaction, and the local day it was written); then tab-separated lines (st
   progress, Copilot's running subagents; for Claude, the
   estimated cost per model, the last `cost-state` figure per model and what
   it has added to the day rows).
-- `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
-  per local day, agent, model and git root (`cost` is `-` when unknown).
-- `U day kind model repo tokens`: after a `D` line whose row has tokens of
-  responses without a cost (a model with no price, even where other
+- `B bucket kind model repo in out cache_r cache_w reason cost reqs sessions active_min approx`:
+  per 15 minutes, agent, model and git root. `bucket` is the Unix time of
+  the bucket's start (a multiple of 900: the buckets are UTC, so any zone
+  with a whole-quarter-hour offset sums them into its own days and hours).
+  `cost` is `-` when unknown. A session is counted in the bucket of its
+  first response of each local day of the machine. `approx` is `1` for a
+  row converted from an older version's per-day total of a day whose logs
+  were gone (below): the whole day sits in the bucket at the start of that
+  local day. A row past the end of the line, or a bucket that is not a
+  multiple of 900, is skipped.
+- `U bucket kind model repo tokens`: after a `B` line whose row has tokens
+  of responses without a cost (a model with no price, even where other
   responses of the row logged one); they name the model in the `g`
-  answer's `unpriced`. Older builds skip it.
+  answer's `unpriced`.
 - `L kind name used_pct resets_at ts`: the latest plan-limit reading.
 - `O path cursor ids`: one per OpenCode database. `cursor` is the latest
   completion time (Unix ms) of a message counted; `ids` is a JSON array of
@@ -442,7 +453,7 @@ each compaction, and the local day it was written); then tab-separated lines (st
 **Journal (`agents/journal`).** Every 5 minutes when something changed,
 and at shutdown, only what changed since the last save is appended to
 `agents/journal` (and fsync'ed): the `F` and `S` lines of the logs that
-changed, the changed `D` rows of the last three days with their `U` lines,
+changed, the changed `B` rows of the last three UTC days with their `U` lines,
 when any of them changed, an `M` line followed by every `P`, `L` and
 `O` line (they replace the earlier ones), and the `K` lines of the Claude
 responses counted since the last save (see `agents/seen`). The file starts
@@ -451,7 +462,7 @@ completes; then batches,
 one per save, each ended by `E lines hash`: the number of lines before it
 in the batch and the hex FNV-1a 64-bit hash of their bytes. Loading reads
 the state file, then applies the journal's batches in order (a later line
-replaces an earlier one of the same log or day row). A batch without its
+replaces an earlier one of the same log or bucket row). A batch without its
 `E` line or whose count or hash differs (a crash during an append) ends
 the replay: it and anything after it are ignored, and the next save
 compacts. A journal whose `G` differs from the state file's is not read.
@@ -463,7 +474,7 @@ an old-generation journal that is ignored. It happens at the first save
 after a start without a usable journal, at the first save on another
 local day than the state file's `G` line (a restart included), when the journal grows past the state
 file (and 64 KiB), when logs leave the state file (moved to `agents/cold`,
-deleted) and when day rows are dropped by the retention.
+deleted) and when rows are dropped by the retention.
 `bedside agents-backfill` reads the state with the journal folded in: a
 dry run compacts a copy, `--apply` compacts in place before it edits the
 state file, and either stops before writing anything when a file is a
@@ -481,10 +492,10 @@ counted when read again); the file is rewritten when keys older than 7 days are 
 older version kept the `K` lines in `agents/state`; they are read from
 there and moved.
 
-`D` rows older than the last three days are in `agents/days` (the same
-header and `D` lines): they rarely change, so it is rewritten only when
-they do, not at every save. Rows of a day in both files are read from
-`agents/state`.
+`B` rows older than the last three UTC days (buckets before the start of
+the UTC day two days back) are in `agents/days` (the same header and `B`
+lines): they rarely change, so it is rewritten only when they do, not at
+every save. Rows of a bucket in both files are read from `agents/state`.
 
 Logs not written for 7 days (read to their end, no cost figure waiting to
 be reconciled) are in `agents/cold` instead of `agents/state`, the same
@@ -509,25 +520,70 @@ it: going back to one reads those logs again from their start.
 
 **Format version.** The number on the first line of `agents/state`,
 `agents/cold`, `agents/days`, `agents/seen` and `agents/journal` is the
-format version. `1`: before the journal (files of version 1 load as they
-are, and are written as version 2 at the next save). `2`: the state file
-is completed by the journal; a version-1 build would read only the state
-file and count again what the journal holds. It goes up only with a
+format version. `1`: before the journal. `2`: the state file is completed
+by the journal; a version-1 build would read only the state file and
+count again what the journal holds. `3`: `B` lines of UTC 15-minute
+buckets replace the `D` lines of local days (an older build would read
+none of them). It goes up only with a
 change an older build would misread like that; new line kinds an older
 build can skip, and new fields at the end of a line, keep it. A build
 that finds a higher version in any of the five files reads none of them
 and never writes them: it logs why once (`bedside: agents: ... is format
-N, newer than this build's 2 ...`), counts from scratch in memory, and its
+N, newer than this build's 3 ...`), counts from scratch in memory, and its
 `g` answer carries `"unsaved"` with that reason. `bedside agents-backfill`
 refuses to run on them. Going back to an older build after a format
 change is safe: it saves nothing, and the newer build, once back, reads
 the logs on from its own offsets.
 
-Unknown or malformed lines are skipped. `D` rows older than
+**Converting an older store.** The daemon, finding files of format 1 or
+2 at its start, converts them once: it renames `agents/` to
+`agents.pre-utc/` (`agents.pre-utc-<unix time>/` when that exists),
+starts a new `agents/` holding only `pre-utc` (the first line
+`bedside-agents 3`, then the backup's path as a JSON string), and reads
+every agent log again from its start, with a larger read budget, into
+`B` rows (logs are never written). While it does, its `g` answer carries
+`"rebuilding":true`. When every log has been read (and every OpenCode
+database queried up to now), the older version's `D` rows of each local
+day and agent that no log counted anything for (logs deleted since) are
+added, each as one `B` row in the bucket at the start of that local day
+(in the zone of the `tz` file) with `approx` 1; rows before `[retention]
+agents` are dropped. Then the store is saved and `pre-utc` removed; the
+daemon logs what it converted (`bedside: agents: converted to UTC
+buckets: N rows from the logs; M day rows without logs kept as
+approximate ($X); ...`). A restart before that finds `pre-utc` and starts
+the conversion again from the backup. `agents.pre-utc/` is never read
+again; delete it when you no longer want to go back. Other commands
+(`agents` without a daemon, `agents-backfill`) leave an older store alone
+and say the daemon converts it at its next start. Going back to an older
+build after the conversion: put `agents.pre-utc/` back as `agents/`.
+
+Unknown or malformed lines are skipped. `D` lines are only read from an
+older store. `B` rows older than
 `[retention] agents` (default 365 days) are dropped. The file holds paths of
 session logs and repositories; it lives in the data directory like
 everything else and is not served except through `g`
 ([CODING-AGENTS.md](CODING-AGENTS.md)).
+
+## Time zones (`tz`)
+
+The machine's time zone and when it changed, so that a past day of the
+machine is the day it was where the machine was then (a laptop that
+travels). Text, rewritten atomically when it changes: the first line
+`bedside-tz 1`, then one tab-separated line per zone, oldest first:
+
+- `since name offset`: from Unix time `since`, the zone `name` (its IANA
+  name as a JSON string, such as `"Europe/Berlin"`) whose UTC offset was
+  `offset` seconds then.
+
+The daemon notes the zone at its start and with each info it builds
+(about once a minute); a name other than the last line's adds a line
+(and makes the daemon re-read the zone, which also changes `tz` in its
+info). A time before the first line is in the first zone; the last
+line's zone is the machine's own; an earlier one is read from the system's
+tz database by name, else is its offset. The machine's local days of the
+agents' usage (the `g` answer's `days`, `today`, `periods` and the
+`approx` rows of a conversion) follow it. Broken lines are skipped; at
+most 1000 lines are kept.
 
 ## Alerts history (`alerts`)
 

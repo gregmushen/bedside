@@ -407,6 +407,13 @@ impl Db {
 
     /// A query is running, or one is due at `now` (a full batch, or a
     /// change not read yet).
+    /// Read up to where it was when last asked: no query running, none
+    /// cut short, and at least one answered or failed (a database that
+    /// cannot be read does not hold anything up).
+    pub fn caught_up(&self) -> bool {
+        self.job.is_none() && !self.more && (self.queries > 0 || self.errors > 0)
+    }
+
     pub fn pending(&self, now: i64) -> bool {
         self.job.is_some() || (now >= self.retry_at && self.sig().is_some_and(|s| self.more || Some(s) != self.done_sig))
     }

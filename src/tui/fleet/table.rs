@@ -83,19 +83,13 @@ pub struct AgPeriod {
 // ------------------------------------------------------------- periods
 
 /// The local midnight that starts the last `days` calendar days, today
-/// included (as the agents' periods count them). The day is found from
-/// local noon stepped back whole days (a 23- or 25-hour day does not land
-/// on the wrong day), and its start from its date (subtracting the clock
-/// time is an hour off on a DST change day).
+/// included (as the agents' periods count them), in the zone shown
+/// (`--tz`; this machine's for `host`). Counted in calendar days, so a 23-
+/// or 25-hour day on the way does not land on the wrong day.
 pub fn period_start(days: u16, now: i64) -> i64 {
-    let since_midnight = |t: i64| {
-        let tm = sys::local_tm(t);
-        (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64
-    };
-    let noon = now - since_midnight(now) + 12 * 3600;
-    let t = noon - (days.max(1) as i64 - 1) * 86400;
-    let tm = sys::local_tm(t);
-    sys::parse_time(&format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday), now).unwrap_or(t - since_midnight(t))
+    let view = crate::agentzone::view();
+    let z = view.zone().unwrap_or(&crate::tz::Zone::Local);
+    z.day_start_add(now, -(days.max(1) as i64 - 1))
 }
 
 /// The agents' name of the period: "today", "7d", ...
@@ -168,7 +162,8 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
     let mut b = Vec::with_capacity(256);
     let mut pend = 0;
     if h.info.get("agents").is_some() {
-        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | proto::AGENTS_NO_DETAILS, agent_days);
+        let ranges_ok = h.info.get("agent_ranges") == Some("1");
+        crate::agentzone::encode_periods(&mut b, proto::AGENTS_NO_DETAILS, agent_days, ranges_ok, &crate::agentzone::view(), now);
         pend |= PEND_AGENTS;
     }
     if h.info.get("job_groups") == Some("1") {

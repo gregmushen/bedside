@@ -464,14 +464,12 @@ impl Daemon<'_> {
                 self.answer_procs(session, payload, out)?;
             }
             req::AGENTS => {
-                let mut r = Reader::new(payload);
-                let since = r.i64le().unwrap_or(0);
-                let flags = r.byte().unwrap_or(0);
-                let days = r.u16le().unwrap_or(0);
-                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
+                // every form of `g`, ranges included (proto::usage)
+                let q = proto::usage::decode(payload).map_err(|_| "Corrupt")?;
+                let details = q.flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
                 let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags, days));
+                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_answer(s, sys::now(), details, &jlinks, &q));
             }
             req::SENSORS => {
                 use std::fmt::Write as _;

@@ -17,6 +17,10 @@ It has these views:
 - **the alerts list** (`!`, docs/ALERTS.md) and **the storage page** (`S`
   in the `?` overlay, docs/STORAGE.md).
 
+The days of the agents view's totals and of the fleet's period view are
+those of the zone `--tz` (or the config's `tz`) names: this machine's by
+default, `host` for each host's own (docs/CLI.md, "Time zones").
+
 `?` over any view lists the keys of that view and the options, which are
 saved to `[btop]` in the config file as you change them. Its banner shows
 the version; a development build shows `v0.3.0dev`, `dev` in the theme's

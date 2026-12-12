@@ -354,7 +354,8 @@ pub(crate) fn state_seed() -> String {
     s.push_str("F\tclaude\t1\t2\t300\t1796724000\t\"2026-12-08\"\t29945400\t\"/home/u/.claude/projects/p/s.jsonl\"\t");
     s.push_str(&ctx_json(&full_ctx()));
     s.push('\n');
-    s.push_str("D\t2026-12-08\tclaude\t\"claude-opus-5-5\"\t\"/home/u/proj\"\t10\t200\t1000\t300\t50\t0.5\t3\t1\t12\n");
+    s.push_str("B\t1796688000\tclaude\t\"claude-opus-5-5\"\t\"/home/u/proj\"\t10\t200\t1000\t300\t50\t0.5\t3\t1\t12\t0\n");
+    s.push_str("B\t1796688900\tcodex\t\"gpt-5.5\"\t\"/home/u/repo\"\t10\t20\t30\t0\t5\tnull\t1\t1\t2\t1\n");
     s.push_str("D\t2026-12-08\tcodex\t\"gpt-5.5\"\t\"/home/u/repo\"\t10\t20\t30\t0\t5\tnull\t1\t1\t2\n");
     s.push_str("L\tcodex\t\"5h\"\t12.5\t1796730000\t1796724000\n");
     s.push_str("O\t\"/home/u/.local/share/opencode/opencode.db\"\t1796724000000\t[[1796724000000,\"msg_1\"]]\n");
@@ -370,7 +371,7 @@ pub(crate) fn state_seed() -> String {
 fn state_files_survive_mutation() {
     let seed = state_seed();
     let st = parse_state(&seed);
-    assert_eq!((st.files.len(), st.days.len(), st.limits.len(), st.opencode.len()), (1, 2, 1, 1));
+    assert_eq!((st.files.len(), st.usage.len(), st.limits.len(), st.opencode.len()), (1, 2, 1, 1));
     assert_eq!((st.minutes.len(), st.spark.len(), st.seen.keys.len()), (1, 2, 2));
     let mut rng = Rng(0x6706);
     for i in 0..1500 {
@@ -381,7 +382,7 @@ fn state_files_survive_mutation() {
         for f in &st.files {
             check_ctx(&f.ctx, &what);
         }
-        for row in st.days.values() {
+        for row in st.usage.values().chain(st.old_days.values()) {
             if let Some(c) = row.u.cost {
                 assert!(c.is_finite() && c >= 0.0, "{what}: day cost {c}");
             }
@@ -410,6 +411,7 @@ fn state_files_survive_mutation() {
             scan_secs: 5,
             read_per_pass: 1 << 20,
             watch: false,
+            migrate: false,
         };
         let mut tr = crate::agents::Tracker::new(o);
         tr.pass(now);
@@ -473,7 +475,7 @@ pub(crate) fn fuzz_state(data: &[u8]) {
     for f in &st.files {
         check_ctx(&f.ctx, "state");
     }
-    for row in st.days.values() {
+    for row in st.usage.values() {
         if let Some(c) = row.u.cost {
             assert!(c.is_finite() && c >= 0.0, "day cost {c}");
         }
@@ -556,6 +558,7 @@ pub(crate) fn fuzz_files(data: &[u8]) {
         scan_secs: 5,
         read_per_pass: 1 << 20,
         watch: false,
+        migrate: false,
     };
     let now = 1_796_724_600;
     let mut tr = crate::agents::Tracker::new(o);

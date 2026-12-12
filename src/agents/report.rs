@@ -2,7 +2,7 @@
 //! model or day (`--by`), and `--live`: the running sessions.
 use crate::config::Config;
 use crate::json::{self, Value};
-use crate::report::{Source, parse_since, write_out};
+use crate::report::{Source, parse_since_in, write_out};
 use crate::sys;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -18,6 +18,8 @@ struct Row {
     sessions: f64,
     active_min: f64,
     reqs: f64,
+    /// part of it is an older version's per-day total (`approx`)
+    approx: bool,
 }
 
 fn add(r: &mut Row, o: &Value) {
@@ -30,6 +32,7 @@ fn add(r: &mut Row, o: &Value) {
     r.sessions += o.num_of("sessions").unwrap_or(0.0);
     r.active_min += o.num_of("active_min").unwrap_or(0.0);
     r.reqs += o.num_of("reqs").unwrap_or(0.0);
+    r.approx |= matches!(o.get("approx"), Some(Value::Bool(true)));
 }
 
 fn row_line(o: &mut String, key: &str, r: &Row) {
@@ -37,7 +40,7 @@ fn row_line(o: &mut String, key: &str, r: &Row) {
     let _ = writeln!(
         o,
         "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8}",
-        crate::sys::ucut(key, 28),
+        if r.approx { format!("{} ≈", crate::sys::ucut(key, 26)) } else { crate::sys::ucut(key, 28).to_string() },
         count(total),
         count(r.tok[0]),
         count(r.tok[1]),
@@ -52,10 +55,39 @@ fn row_line(o: &mut String, key: &str, r: &Row) {
 }
 
 pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, live: bool, as_json: bool, privacy: u8) -> io::Result<()> {
-    let since_t = parse_since(since, "7d")?;
     let mut src = Source::open(cfg, host)?;
+    let zone = src.zone();
+    let since_t = parse_since_in(since, "7d", &zone)?;
     let flags = if privacy >= 1 { crate::proto::AGENTS_NO_DETAILS } else { 0 };
-    let mut text = src.agents_json(if live { 0 } else { since_t }, flags)?;
+    // the days of the zone shown (`--tz`), summed by the daemon from its
+    // UTC buckets; `host`, or an older daemon: the daemon's own days
+    let view = crate::agentzone::view();
+    let ranged = !live && view.zone().is_some() && src.serves_agent_ranges();
+    let older = !live && view.zone().is_some() && !ranged;
+    let mut text = if ranged {
+        use crate::proto::usage;
+        let req = usage::AgentsRequest {
+            flags: flags | usage::RANGES,
+            by: usage::BY_KEY,
+            ranges: crate::agentzone::day_ranges(&zone, since_t, sys::now()),
+            ..Default::default()
+        };
+        src.agents_request(&req)?
+    } else {
+        src.agents_json(if live { 0 } else { since_t }, flags)?
+    };
+    if ranged {
+        // the per-day rows of the zone, in the `days` the rest reads
+        let mut v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
+        let rows = crate::agentzone::day_rows(&v, &zone);
+        if let Value::Obj(kv) = &mut v {
+            kv.retain(|(k, _)| k != "days" && k != "ranges");
+            kv.push(("days".into(), Value::Arr(rows)));
+            kv.push(("tz".into(), Value::Str(zone.label())));
+        }
+        text.clear();
+        v.write(&mut text);
+    }
     if live && text.contains("\"cpu\":null") && text.contains("\"pid\":") {
         // CPU % needs two readings of the process trees: ask again
         std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -109,12 +141,17 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
     let offline = matches!(v.get("offline"), Some(Value::Bool(true)));
+    let shown = match (&view, older) {
+        (_, true) => " (days of the host's zone: its daemon cannot sum other zones)".to_string(),
+        (crate::agentzone::View::Zone(crate::tz::Zone::Local), _) => String::new(),
+        _ => format!(" ({})", zone.label()),
+    };
     let _ = writeln!(
         o,
-        "{}  ·  agents since {}{}\n",
+        "{}  ·  agents since {}{shown}{}\n",
         if privacy >= 1 { "host" } else { src.label.as_str() },
-        sys::fmt_local(since_t),
-        if offline { " (state file, no daemon)" } else { "" }
+        crate::report::fmt_in(&zone, since_t),
+        if offline { " (agents' files, no daemon)" } else { "" }
     );
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row::default();
@@ -154,6 +191,9 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         }
         if groups.len() > 1 {
             row_line(&mut o, "total", &total);
+        }
+        if total.approx {
+            o.push_str("\n≈ includes an older version's per-day totals of days whose logs are gone (whole days, at their start)");
         }
         o.push_str("\n* cost: as the agent logged it (Pi, Grok Build; Copilot AI credits at copilot_usd_per_credit), else estimated from list prices (bedside prices); models without a price: -\n");
     }

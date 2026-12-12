@@ -1030,7 +1030,9 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+                let flags = o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 };
+                let ranges_ok = h.info.get("agent_ranges") == Some("1");
+                crate::agentzone::encode_periods(&mut b, flags, o.agent_days, ranges_ok, &crate::agentzone::view(), sys::now());
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
             }
@@ -1219,7 +1221,9 @@ fn drain(h: &mut FHost) {
             resp::PROCS => h.on_top(&p),
             resp::AGENTS => {
                 h.pending &= !table::PEND_AGENTS;
-                keep_answer(&mut h.agents, &p);
+                // ranges summed for the zone shown: as periods
+                let local = crate::agentzone::localize(&p, &crate::agentzone::view());
+                keep_answer(&mut h.agents, local.as_deref().unwrap_or(&p));
             }
             resp::JOBS => {
                 h.pending &= !table::PEND_JOBS;

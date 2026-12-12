@@ -137,7 +137,8 @@ impl App<'_> {
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
+                let ranges_ok = self.st.info.get("agent_ranges") == Some("1");
+                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy, ranges_ok);
             }
             if !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
@@ -342,7 +343,7 @@ impl App<'_> {
                         st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
-                        st.agents.maybe_request(cn, st.look.opts(), st.privacy);
+                        st.agents.maybe_request(cn, st.look.opts(), st.privacy, st.info.get("agent_ranges") == Some("1"));
                     }
                     st.alerts.maybe_request(cn, &st.info);
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
