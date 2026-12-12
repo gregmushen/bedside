@@ -183,7 +183,7 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     let base = Choice::current(&input);
     let choice = total.map(|t| Choice { total: t, ..base });
     let mut o = storage_report(&input, &base, choice.as_ref());
-    let Some(t) = total else {
+    if total.is_none() {
         let _ = writeln!(
             o,
             "
@@ -192,7 +192,7 @@ bedside storage --target auto|SIZE|off sets the total; auto is the recommendatio
             budget::fmt_size(rec.auto_bytes())
         );
         return print(&o);
-    };
+    }
     let choice = choice.unwrap_or(base);
     let changes = sp::changes(&input, &choice);
     if dry_run || !changes {
@@ -218,7 +218,7 @@ dry run: nothing written
                 o,
                 "
 set {}: {}",
-                sp::total_label(t, sp::auto_total(&input)),
+                sp::plan(&input, &choice).total_text(&choice),
                 String::from_utf8_lossy(&m)
             );
         }
@@ -279,14 +279,14 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let old = sp::plan_now(input);
     let p = ch.map_or(old, |c| sp::plan(input, c));
     let ch = ch.unwrap_or(base);
-    let lab = |t| sp::total_label(t, sp::auto_total(input));
-    if ch.total == base.total {
-        let _ = writeln!(o, "total        {}, settles at ~{} (a limit, not reserved)", lab(ch.total), h(p.steady));
+    let (was, now) = (sp::plan(input, base).total_text(base), p.total_text(ch));
+    if was == now {
+        let _ = writeln!(o, "total        {now}, projected ~{} (a limit, not reserved)", h(p.steady));
     } else {
-        let _ = writeln!(o, "total        {} → {}, settles at ~{} (a limit, not reserved)", lab(base.total), lab(ch.total), h(p.steady));
+        let _ = writeln!(o, "total        {was} → {now}, projected ~{} (a limit, not reserved)", h(p.steady));
     }
     let del = sp::deletions(input, &p);
-    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>20} {:>12}  now", "store", "used", "per day", "budget", "keep", "history");
+    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>20} {:>12} {:>11}  now", "store", "used", "per day", "budget", "keep", "history", "size");
     let btxt = |p: &sp::Plan, c: usize| {
         let r = &p.rows[c];
         match (r.auto, r.budget) {
@@ -307,11 +307,13 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
         let keep = if ktxt(&old.rows[c]) != ktxt(r) { format!("{} → {}", ktxt(&old.rows[c]), ktxt(r)) } else { ktxt(r) };
         let hist = if r.days + 0.5 < r.retention as f64 / sp::DAY as f64 { format!("≈ {}", sp::fmt_days(r.days)) } else { sp::fmt_days(r.days) };
         let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
-        let line = format!("{:<6} {:>11} {:>12} {:>18} {:>20} {:>12}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist);
+        let size = format!("~{}", h(r.proj));
+        let line =
+            format!("{:<6} {:>11} {:>12} {:>18} {:>20} {:>12} {:>11}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist, size);
         let _ = writeln!(o, "{}", line.trim_end());
     }
-    if p.over {
-        o.push_str("budgets set by hand take more than the total: cut to fit it\n");
+    if let Some(m) = p.below_minimum() {
+        let _ = writeln!(o, "{m}");
     }
     o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the budgets\n");
     o

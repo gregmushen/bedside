@@ -162,19 +162,28 @@ total size for its history on a slider, and the rows it is split into
 - Below it one row each for raw, 1m, 15m and jobs: use and growth per day
   (wide windows), the budget it gets ("auto 21M": the planner's), its
   retention ("auto 1.1 y": the planner's, longer than the default when the
-  total has room), and the history that leaves ("≈ 7 d of 30 d"). `↓`
-  moves into the rows, `tab` switches between a row's budget and its
-  retention, and `←`/`→` step it through its notches and "auto", which sits
-  where the planner's value falls: on a notch the row is set by hand and
-  the others rebalance under the total. A budget stops at what the total
-  leaves it (the total less the other budgets set by hand); a total
-  lowered below them cuts them alike, and the review says so. `a` gives a
-  row back to the planner at once (on the total: auto). Tapping a value
+  total has room), the history that leaves ("≈ 7 d of 30 d") and, where
+  the window has room, the size that history comes to ("~90.0 MiB"); the
+  header shows the projected total ("projected ~256.0 MiB"), all of it
+  updated as any setting moves. `↓` moves into the rows, `tab` switches
+  between a row's budget and its retention, and `←`/`→` step it through
+  its notches and "auto", which sits where the planner's value falls: on
+  a notch the row is set by hand and the others rebalance under the
+  total. A row's budget and retention are linked by its growth: a
+  retention set by hand gives its size, a budget the days it holds. A
+  total too small for the rows set by hand is raised to the notch that
+  holds them, and the total says so: "auto 512M (raised by raw 90 d)" on
+  auto, "512M (raised to fit raw 90 d)" on a size, with the line under
+  the rows naming what it was raised from; the review lists it before
+  anything is applied (docs/STORAGE.md, "Rows set by hand"). Below the
+  minimum retention that line says what it needs. `a` gives a row back
+  to the planner at once (on the total: auto). Tapping a value
   selects it, tapping it again steps it up, and the `‹` `›` around the
   selected value step it down and up.
 - `Enter` shows what changes and what would be deleted at once ("raw:
-  budget auto → 25M; deletes 35.0 MiB older than 8 d", "raw: keeps auto
-  35 d → auto 1 y"); `y` applies it, `n` or `Esc` goes back. `Esc` or `q` on the page closes it without
+  budget auto → 32M; deletes 35.0 MiB older than 8 d", "raw: keeps auto
+  30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB", "total: auto 256M → auto
+  512M (raised by raw 90 d); projected ~256.0 MiB → ~512.0 MiB"); `y` applies it, `n` or `Esc` goes back. `Esc` or `q` on the page closes it without
   writing anything.
 
 Applying writes `[retention]` and `[budget]` into the host's config file,

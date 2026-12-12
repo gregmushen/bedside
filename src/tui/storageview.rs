@@ -5,9 +5,12 @@
 //! in use: "auto" (the recommended notch, ★) unless one was set. `↓`
 //! moves into the rows, where `←`/`→` set a row's budget or retention
 //! (`tab` picks which) through its notches and "auto" (the planner's,
-//! where its value falls); a budget stops at what the total leaves. The
-//! other rows rebalance under the total, and `a` gives a row back to the
-//! planner at once. Enter shows what changes and what goes at once; `y`
+//! where its value falls). Each row shows the size its history comes to
+//! and the header the projected total, as the settings move. A row set
+//! by hand keeps what it was given: the other rows rebalance under the
+//! total, and a total too small for the rows set by hand is raised to
+//! the notch that holds them (auto: "auto 512M (raised by raw 90 d)").
+//! `a` gives a row back to the planner at once. Enter shows what changes and what goes at once; `y`
 //! writes `[retention]` and `[budget]` (the daemon writes its own config
 //! file, `u`; a daemon without `storage_cfg=1` on this machine has the
 //! file written here and reloads it, `l`). Over TCP the page is read-only
@@ -24,6 +27,8 @@ use std::path::PathBuf;
 /// Selectable cells: the total, then budget and retention of raw, 1m,
 /// 15m and jobs (`Act::StorageRow`: 0, then 1 + 2 × row + column).
 pub const ROWS: usize = 9;
+
+const MIB: f64 = (1u64 << 20) as f64;
 
 /// Where a change goes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,7 +120,7 @@ impl View {
         let Some(input) = self.input.as_ref() else { return false };
         let Some(ch) = self.choice.as_mut() else { return false };
         let before = *ch;
-        let (auto_t, auto_n) = (sp::auto_total(input), sp::auto_notch(input));
+        let auto_n = auto_stop(input, ch);
         match self.row {
             0 => ch.total = sp::step_total(ch.total, auto_n, dir),
             r => {
@@ -129,9 +134,9 @@ impl View {
                 } else {
                     probe.pinned[c] = None;
                     let planned = sp::plan(input, &probe).rows[c].budget;
-                    let others: u64 = (0..4).filter(|&o| o != c).filter_map(|o| ch.pinned[o].flatten()).sum();
-                    let fit = ch.total.bytes(auto_t).map(|t| t.saturating_sub(others));
-                    ch.pinned[c] = sp::step_row_budget(ch.pinned[c], planned, fit, dir);
+                    // no stop at what the total leaves: a total too small
+                    // for the rows set by hand is raised to hold them
+                    ch.pinned[c] = sp::step_row_budget(ch.pinned[c], planned, None, dir);
                 }
             }
         }
@@ -145,9 +150,8 @@ impl View {
             return false;
         }
         self.row = 0;
-        let Some(rec) = self.input.as_ref().map(sp::auto_notch) else { return false };
-        let Some(ch) = self.choice.as_mut() else { return false };
-        let t = sp::total_at(i, rec);
+        let (Some(input), Some(ch)) = (self.input.as_ref(), self.choice.as_mut()) else { return false };
+        let t = sp::total_at(i, auto_stop(input, ch));
         let changed = ch.total != t;
         ch.total = t;
         changed
@@ -170,6 +174,13 @@ impl View {
         }
         *ch != before
     }
+}
+
+/// The notch the "auto" stop sits on for the rows of `ch`: auto's total,
+/// raised when the rows set by hand need more.
+fn auto_stop(input: &Input, ch: &Choice) -> usize {
+    let p = sp::plan(input, &Choice { total: Total::Auto, ..*ch });
+    p.total.and_then(|t| NOTCHES.iter().position(|&n| n == t)).unwrap_or_else(|| sp::auto_notch(input))
 }
 
 /// "9.6M", "1.0G", "800k" for narrow columns.
@@ -228,17 +239,19 @@ pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
     }
     let (old_p, new_p) = (sp::plan_now(input), sp::plan(input, ch));
     let del = sp::deletions(input, &new_p);
-    let rec = sp::auto_total(input);
     let mut out = Vec::new();
-    if base.total != ch.total {
-        out.push(format!("total: {} → {} (a limit, not reserved)", sp::total_label(base.total, rec), sp::total_label(ch.total, rec)));
+    let (was, now) = (sp::plan(input, base).total_text(base), new_p.total_text(ch));
+    if was != now {
+        out.push(format!(
+            "total: {was} → {now}; projected ~{} → ~{} (a limit, not reserved)",
+            sys::human_bytes(sp::plan(input, base).steady),
+            sys::human_bytes(new_p.steady)
+        ));
     }
     for (c, name) in NAMES.iter().enumerate() {
         let mut parts = Vec::new();
         let (ob, nb) = (budget_text(&old_p, c), budget_text(&new_p, c));
-        if let (Some(asked), Some(b)) = (new_p.rows[c].asked, new_p.rows[c].budget) {
-            parts.push(format!("budget {} is more than the total leaves: cut to {}", budget::fmt_size(asked), budget::fmt_size(b)));
-        } else if ob != nb || old_p.rows[c].budget != new_p.rows[c].budget {
+        if ob != nb || old_p.rows[c].budget != new_p.rows[c].budget {
             parts.push(format!("budget {ob} → {nb}"));
         }
         let (ok, nk) = (keep_text(&old_p.rows[c]), keep_text(&new_p.rows[c]));
@@ -253,6 +266,10 @@ pub fn summary(input: &Input, base: &Choice, ch: &Choice) -> Vec<String> {
             && [&old_p, &new_p].iter().any(|p| p.rows[c].days + 0.5 < p.rows[c].retention as f64 / sp::DAY as f64)
         {
             parts.push(format!("history {} → {}", sp::fmt_days(old_p.rows[c].days), sp::fmt_days(new_p.rows[c].days)));
+        }
+        let (os, ns) = (old_p.rows[c].proj, new_p.rows[c].proj);
+        if !parts.is_empty() && (os - ns).abs() >= MIB.max(0.05 * os.max(ns)) {
+            parts.push(format!("size ~{} → ~{}", sys::human_bytes(os), sys::human_bytes(ns)));
         }
         if !parts.is_empty() {
             out.push(format!("{name}: {}", parts.join("; ")));
@@ -382,10 +399,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     let mut y = 0;
     // the total
     let mut x = in_.text(s, 0, y, if wide { "total storage " } else { "total " }, cx.title_st());
-    x += cell(s, hits, x, y, 0, &sp::total_label(ch.total, sp::auto_total(input)), ch.total != base.total);
+    x += cell(s, hits, x, y, 0, &p.total_text(&ch), ch.total != base.total);
     let used = input.usage[4].bytes as f64;
     let sum = if wide {
-        format!("  in use {} · settles at ~{} · ★ {}", sys::human_bytes(used), sys::human_bytes(p.steady), budget::fmt_size(rec.bytes()))
+        format!("  in use {} · projected ~{} · ★ {}", sys::human_bytes(used), sys::human_bytes(p.steady), budget::fmt_size(rec.bytes()))
     } else {
         format!(" {} → ~{} ★{}", short(used), short(p.steady), budget::fmt_size(rec.bytes()))
     };
@@ -467,7 +484,10 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         // then the rest left to right, each only where it does not touch
         // another
         let label = |i: usize| if i == NO_LIMIT { "∞".to_string() } else { budget::fmt_size(NOTCHES[i]) };
-        let sel_notch = sp::notch_of(ch.total, sp::auto_notch(input));
+        let sel_notch = match ch.total {
+            Total::Auto => p.total.and_then(|t| NOTCHES.iter().position(|&n| n == t)),
+            t => sp::notch_of(t, auto_stop(input, &ch)),
+        };
         let mut order: Vec<usize> = sel_notch.into_iter().chain([rec.notch, 0, NO_LIMIT]).chain(0..=NO_LIMIT).collect();
         order.dedup();
         let mut taken = vec![false; w + 2];
@@ -506,8 +526,11 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         y += 1;
     }
     let foot = h - 2;
-    // the rows: name, used and growth (wide), budget, keep, history
+    // the rows: name, used and growth (wide), budget, keep, history, and
+    // the size it comes to where there is room
     let (xb, xk, xh) = if wide { (27, 40, 54) } else { (5, 18, 26) };
+    let xz = if wide { 70 } else { 33 };
+    let sized = xz + 7 <= w;
     if header {
         if wide {
             in_.text_r(s, 15, y, "used", dim);
@@ -516,6 +539,9 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         in_.text(s, xb + 1, y, "budget", dim);
         in_.text(s, xk + 1, y, "keep", dim);
         in_.text(s, xh, y, "history", dim);
+        if sized {
+            in_.text(s, xz, y, "size", dim);
+        }
         y += 1;
     }
     for (c, name) in NAMES.iter().enumerate() {
@@ -540,18 +566,25 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         if wide && cut_short {
             hist.push_str(&format!(" of {}", sp::fmt_ret(row.retention)));
         }
+        let hw = if sized { xz - 1 - xh } else { w.saturating_sub(xh) };
         if xh + 2 < w {
-            in_.text(s, xh, y, super::cut(&hist, w - xh), if cut_short { cx.warn_st() } else { cx.gtext() });
+            in_.text(s, xh, y, super::cut(&hist, hw), if cut_short { cx.warn_st() } else { cx.gtext() });
+        }
+        if sized {
+            let z = if wide { format!("~{}", sys::human_bytes(row.proj)) } else { short(row.proj) };
+            in_.text(s, xz, y, super::cut(&z, w - xz), if row.pinned { fill } else { cx.gtext() });
         }
         y += 1;
     }
     if note && y < foot {
-        let (l, st) = if p.over {
-            ("budgets set by hand take more than the total: cut to fit it", cx.warn_st())
+        let (l, st) = if let Some(m) = p.below_minimum() {
+            (m, cx.warn_st())
+        } else if let Some(a) = p.asked {
+            (format!("raised from {} to hold the rows set by hand: {}", budget::fmt_size(a), p.pinned_text(&ch)), cx.warn_st())
         } else {
-            ("a limit, not reserved; agents/, jobs/live.state and the open hour are outside it", dim)
+            ("a limit, not reserved; agents/, jobs/live.state and the open hour are outside it".to_string(), dim)
         };
-        in_.text(s, 0, y, super::cut(l, w), st);
+        in_.text(s, 0, y, super::cut(&l, w), st);
     }
     // footer: keys, then the last message or what to do
     if edit {
@@ -590,7 +623,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
             };
             format!("{head}; ↓ sets a row by hand, the others rebalance")
         } else {
-            "a row set by hand keeps its value; a gives it back to the total".to_string()
+            "a row set by hand keeps its size (the total grows to hold it); a gives it back".to_string()
         };
         in_.text(s, 0, foot + 1, super::cut(&note, w), cx.gtext());
     } else {
@@ -659,7 +692,7 @@ mod tests {
         assert!(up > auto_raw, "{up} {auto_raw}");
         assert!(v.step(-1) && v.choice.unwrap().pinned[0].is_none(), "down again: auto");
         assert!(v.step(-1) && v.choice.unwrap().pinned[0].unwrap().unwrap() < auto_raw);
-        // up it goes no further than the 128M total, then off
+        // up it goes past the 128M total (which is raised to hold it), then off
         let mut most = 0;
         for _ in 0..30 {
             v.step(1);
@@ -667,8 +700,9 @@ mod tests {
                 most = most.max(b);
             }
         }
-        assert_eq!((most, v.choice.unwrap().pinned[0]), (128 * MB, Some(None)));
-        // 1m set to 64M by hand leaves raw 64M
+        assert_eq!((most, v.choice.unwrap().pinned[0]), (8 << 30, Some(None)));
+        // raw 128M and 1m 64M by hand: their 154M (raw's 30 d is 90M)
+        // raise the 128M total to 256M, and the page says by what
         v.select(1);
         for _ in 0..6 {
             v.step(-1);
@@ -683,14 +717,19 @@ mod tests {
         for _ in 0..30 {
             v.step(1);
         }
-        let mut most = 0;
-        for _ in 0..30 {
-            v.step(-1);
-            if let Some(Some(b)) = v.choice.unwrap().pinned[0] {
-                most = most.max(b);
-            }
-        }
-        assert_eq!(most, 64 * MB, "the total less 1m's 64M");
+        let mut c = v.choice.unwrap();
+        c.pinned[0] = Some(Some(128 * MB));
+        v.choice = Some(c);
+        let p = v.plan().unwrap();
+        assert_eq!((p.total, p.asked), (Some(256 * MB), Some(128 * MB)));
+        assert_eq!(p.total_text(&c), "256M (raised to fit raw 128M, 1m 64M)");
+        assert_eq!(p.rows[0].days.round(), 43.0, "128M holds 43 d of raw");
+        // back to the planner: the total as set again
+        v.select(1);
+        assert!(v.auto());
+        v.select(-1);
+        assert!(v.auto());
+        assert_eq!(v.plan().unwrap().total, Some(128 * MB));
         // its retention: auto in place of the 30 d notch (the planner's)
         v.toggle_col();
         assert_eq!(v.cell(), 2);
@@ -724,7 +763,7 @@ mod tests {
         ch.total = Total::Size(128 * MB);
         ch.retention[3] = Some(30 * DAY);
         let l = summary(i, &base, &ch);
-        assert_eq!(l[0], "total: auto 256M → 128M (a limit, not reserved)");
+        assert_eq!(l[0], "total: auto 256M → 128M; projected ~256.0 MiB → ~128.0 MiB (a limit, not reserved)");
         assert!(l[1].starts_with("raw: budget auto → auto 21M; history 30 d → 7 d"), "{l:?}");
         assert!(l[2].starts_with("1m: budget auto → auto "), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("jobs: keeps auto 180 d → 30 d")), "{l:?}");
@@ -732,12 +771,13 @@ mod tests {
         ch = base;
         ch.total = Total::Size(5 << 30);
         let l = summary(i, &base, &ch);
-        assert!(l.iter().any(|x| x == "raw: keeps auto 30 d → auto 1 y"), "{l:?}");
+        assert!(l.iter().any(|x| x.starts_with("raw: keeps auto 30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB")), "{l:?}");
         assert!(l.iter().any(|x| x.starts_with("15m: keeps auto 10 y → auto 50 y")), "{l:?}");
-        // a budget past the total is cut, and says so
+        // a budget past what auto leaves raises it, and says by what
         ch = base;
         ch.pinned[0] = Some(Some(20 << 30));
         let l = summary(i, &base, &ch);
-        assert!(l.iter().any(|x| x.starts_with("raw: budget 20G is more than the total leaves: cut to 256M")), "{l:?}");
+        assert!(l[0].starts_with("total: auto 256M → auto 2G (raised by raw 20G); projected ~256.0 MiB → ~2.0 GiB"), "{l:?}");
+        assert!(l[1].starts_with("raw: budget auto → 20G; keeps auto 30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB"), "{l:?}");
     }
 }

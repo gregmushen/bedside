@@ -103,21 +103,24 @@ use, growth per day, budget, retention and the history that leaves.
 (docs/STORAGE.md, "One total per machine"): `auto`, a size (512M, 2G;
 binary units) or
 `off` (no limit); the planner's budgets and retention are planned for it
-and rows set by hand stay as they are. It prints what changes and what
+and rows set by hand stay as they are (a total too small for them is
+raised to the notch that holds them: "32M (raised to fit raw 7 d)").
+Each store's line ends with the size its history comes to, and the total
+with the projected size of the whole. It prints what changes and what
 would be deleted at once, then has the local daemon write its config file
 and reload; `--dry-run` stops before that.
 
 ```
-$ bedside storage --target 5G --dry-run
+$ bedside storage --target 4G --dry-run
 data         /home/me/.local/state/bedside (on /: 1.8 TiB, 354.7 GiB free)
 config       /home/me/.config/bedside/config.toml
-recommended  data on / (1.8 TiB, 354.7 GiB free) → 500M; at default retention it needs ~387.3 MiB
-total        auto 500M → 5G, settles at ~2.6 GiB (a limit, not reserved)
-store         used      per day             budget                 keep      history  now
-raw       60.0 MiB      3.0 MiB               auto  auto 35 d → auto 1 y          1 y
-1m        17.6 MiB    300.0 KiB               auto auto 2.3 y → auto 10 y        10 y
-15m        1.5 MiB     21.4 KiB               auto auto 11.7 y → auto 50 y        50 y
-jobs       1.6 MiB     40.0 KiB               auto auto 211 d → auto 5 y          5 y
+recommended  data on / (1.8 TiB, 354.7 GiB free) → 512M; at default retention it needs ~387.3 MiB; auto caps at 256M
+total        auto 256M → 4G, projected ~2.5 GiB (a limit, not reserved)
+store         used      per day             budget                 keep      history        size  now
+raw       60.0 MiB      3.0 MiB    auto 21M → auto auto 30 d → auto 1 y          1 y    ~1.1 GiB
+1m        17.6 MiB    300.0 KiB   auto 156M → auto auto 2 y → auto 10 y         10 y    ~1.0 GiB
+15m        1.5 MiB     21.4 KiB               auto auto 10 y → auto 50 y         50 y  ~381.1 MiB
+jobs       1.6 MiB     40.0 KiB               auto auto 180 d → auto 5 y          5 y   ~71.3 MiB
 agents/, jobs/live.state and the open hour (the WAL) are outside the budgets
 
 dry run: nothing written

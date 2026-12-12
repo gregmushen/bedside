@@ -327,7 +327,7 @@ fn storage_settings_over_the_socket_not_tcp() {
     );
     // 4G: every keep of the planner's grows to its ceiling
     let o = run(&["--target", "4G", "--dry-run"]);
-    assert!(o.contains("\ntotal        auto ") && o.contains(" → 4G, settles at") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
+    assert!(o.contains("\ntotal        auto ") && o.contains(" → 4G, projected ~") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
     assert!(o.ends_with("\ndry run: nothing written\n") && std::fs::read_to_string(&file).unwrap() == before, "{o}");
     let mut set = proto::storage::Settings::default();
     set.retention[0] = Some(7 * 86400);
@@ -338,7 +338,11 @@ fn storage_settings_over_the_socket_not_tcp() {
     let info = c.info().unwrap();
     assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
     let o = run(&[]);
-    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, settles at") && o.contains("bedside storage --target "), "{o}");
+    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, projected ~") && o.contains("bedside storage --target "), "{o}");
+    // raw kept 7 d by hand (~21M at the estimated 3 MiB a day): a 16M
+    // total is raised to hold it, and the dry run says so
+    let o = run(&["--target", "16M", "--dry-run"]);
+    assert!(o.contains("\ntotal        1G → 32M (raised to fit raw 7 d), projected ~"), "{o}");
     let o = run(&["--target", "256M", "--dry-run"]);
     assert!(o.contains("\ntotal        1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"1G\""));

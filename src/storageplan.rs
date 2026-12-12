@@ -29,16 +29,23 @@
 //!   [`CEILING_DAYS`]) until the history settles at the total less 10%.
 //!   Below it the retention stays at the default and the budgets shorten
 //!   the history (the split).
-//! - **Split** ([`plan`]): rows set by hand keep their budget (scaled down
-//!   alike when together they exceed the total); the rest share what is
-//!   left. When it holds every category's steady size at its retention,
+//! - **Rows set by hand** ([`plan`]): a row with a budget or a retention
+//!   of its own takes its projection (a retention: its growth over it; a
+//!   budget: the budget, the retention following it). A total too small
+//!   for them is raised to the notch that holds them (a size: the rows
+//!   alone; auto: the rows and what the others get at auto's own total)
+//!   and the plan says so ([`Plan::asked`], [`Plan::total_text`]).
+//! - **Split** ([`plan`]): the planner's rows share what the rows set by
+//!   hand leave. When it holds every category's steady size at its retention,
 //!   they get no budget of their own (the total is the only limit).
 //!   Otherwise each first gets a floor ([`FLOOR_DAYS`] of history), then
 //!   the rest goes in [`KEEP_ORDER`]: 15m, jobs, 1m, raw. So a smaller
 //!   total shortens raw history first, then 1m, then jobs, and 15m last:
 //!   the 1-second samples are the costliest per day and the 1-minute
 //!   rollups still cover the times they lose, while the 15-minute rollups
-//!   are the cheapest and the only record of the oldest times.
+//!   are the cheapest and the only record of the oldest times. Too little
+//!   for the floors: they too go in that order, raw shrinking first
+//!   ([`Plan::below_minimum`]).
 //! - **Effect**: each row's history is its budget over its growth per day,
 //!   at most its retention; [`deletions`] says what the new settings would
 //!   delete at once (time retention, then the budgets, by the daemon's own
@@ -320,12 +327,14 @@ pub fn time_retention(retention: &[i64; 4], auto: &[bool; 4], total: Option<u64>
 
 // ---------------------------------------------------------------- notches
 
-/// The bytes "auto" stands for: the total the daemon applies when its
-/// total is auto (it re-evaluates daily), else the recommendation now,
-/// capped at [`AUTO_CAP`].
+/// The bytes "auto" stands for before a row set by hand raises it
+/// ([`plan`]): the total the daemon applies while its total is auto and
+/// no row is set by hand in its config (it re-evaluates daily), else the
+/// recommendation now, capped at [`AUTO_CAP`].
 pub fn auto_total(input: &Input) -> u64 {
+    let unpinned = input.marks.budget.iter().chain(&input.marks.retention).all(|&m| m);
     match input.usage[4].budget {
-        Some(b) if input.marks.total => b,
+        Some(b) if input.marks.total && unpinned => b,
         _ => recommend(input).auto_bytes(),
     }
 }
@@ -346,14 +355,6 @@ pub enum Total {
 }
 
 impl Total {
-    /// The limit in bytes, the recommendation `rec` standing for auto.
-    pub fn bytes(self, rec: u64) -> Option<u64> {
-        match self {
-            Total::Auto => Some(rec),
-            Total::Off => None,
-            Total::Size(b) => Some(b),
-        }
-    }
     fn of(v: Option<u64>) -> Total {
         v.map_or(Total::Off, Total::Size)
     }
@@ -456,15 +457,6 @@ pub fn size_label(v: Option<u64>) -> String {
     v.map_or("no limit".into(), budget::fmt_size)
 }
 
-/// "auto 500M", "2G", "no limit".
-pub fn total_label(t: Total, rec: u64) -> String {
-    match t {
-        Total::Auto => format!("auto {}", budget::fmt_size(rec)),
-        Total::Off => "no limit".into(),
-        Total::Size(b) => budget::fmt_size(b),
-    }
-}
-
 // ---------------------------------------------------------------- recommendation
 
 /// The recommended total and why.
@@ -548,6 +540,9 @@ pub struct Choice {
     /// a row's own budget when set by hand (Some(None): none of its own);
     /// None: the planner's
     pub pinned: [Option<Option<u64>>; 4],
+    /// the settings in use as they are ([`Choice::literal`]): the total is
+    /// never raised to fit the rows
+    pub literal: bool,
 }
 
 impl Choice {
@@ -567,14 +562,21 @@ impl Choice {
             total: if m.total { Total::Auto } else { Total::of(st.budgets.total) },
             retention: std::array::from_fn(|c| (!m.retention[c]).then_some(st.retention[c])),
             pinned: std::array::from_fn(|c| (!m.budget[c]).then_some(st.budgets.cat[c])),
+            literal: false,
         }
+    }
+
+    /// Row `c` is set by hand: a budget of its own or a retention. Its
+    /// projection is its own; the others share what is left.
+    pub fn is_pinned(&self, c: usize) -> bool {
+        self.retention[c].is_some() || matches!(self.pinned[c], Some(Some(_)))
     }
 
     /// The settings in use exactly, every value as it is (what a
     /// read-only page shows).
     pub fn literal(input: &Input) -> Choice {
         let st = input.current();
-        Choice { total: Total::of(st.budgets.total), retention: st.retention.map(Some), pinned: st.budgets.cat.map(Some) }
+        Choice { total: Total::of(st.budgets.total), retention: st.retention.map(Some), pinned: st.budgets.cat.map(Some), literal: true }
     }
 }
 
@@ -590,14 +592,16 @@ pub struct Row {
     pub budget: Option<u64>,
     /// its budget is the planner's
     pub auto: bool,
-    /// its budget set by hand, when it was cut to fit the total
-    pub asked: Option<u64>,
+    /// set by hand (a budget or a retention): its projection is its own
+    pub pinned: bool,
     /// its retention, seconds
     pub retention: i64,
     /// its retention is the planner's
     pub ret_auto: bool,
     /// days of history it keeps: its budget over its growth, at most its retention
     pub days: f64,
+    /// bytes its history comes to: `days` of its growth (its projected size)
+    pub proj: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -605,10 +609,13 @@ pub struct Plan {
     pub total: Option<u64>,
     pub total_auto: bool,
     pub rows: [Row; 4],
-    /// the size it settles at
+    /// the size it settles at (the projected total)
     pub steady: f64,
-    /// rows set by hand took more than the total: they were cut to fit
-    pub over: bool,
+    /// the total asked for, when the rows set by hand needed more and it
+    /// was raised to `total` (auto: the auto total)
+    pub asked: Option<u64>,
+    /// what the minimum retention ([`FLOOR_DAYS`]) of every row needs
+    pub min_need: f64,
     /// the planner's retention is this many times the default
     pub factor: f64,
 }
@@ -642,7 +649,7 @@ impl Plan {
     /// The settings to write, and whose each is.
     pub fn storage(&self, choice: &Choice) -> (Storage, StorageAuto) {
         let total = match choice.total {
-            Total::Size(b) => Some(b),
+            Total::Size(_) => self.total,
             _ => None,
         };
         let st = Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget), total } };
@@ -667,43 +674,61 @@ fn round_budget(b: f64) -> u64 {
     (b / unit * unit).max(1024)
 }
 
-/// The retention factor and split (module comment).
+/// The smallest notch holding `b` bytes; past the last, whole GiB.
+fn notch_up(b: f64) -> u64 {
+    NOTCHES.iter().copied().find(|&n| n as f64 >= b).unwrap_or_else(|| (b / GB as f64).ceil() as u64 * GB)
+}
+
+/// A row set by hand: its retention (seconds) and what it comes to. A
+/// budget alone keeps as long as it holds (the retention follows it, up
+/// to the tier's ceiling); a retention alone takes its growth over it.
+fn pinned_row(c: usize, rate: f64, choice: &Choice) -> (i64, f64) {
+    let ceiling = CEILING_DAYS[c] * DAY;
+    match (choice.retention[c], choice.pinned[c]) {
+        (Some(r), Some(Some(b))) => (r, (rate * r as f64 / DAY as f64).min(b as f64)),
+        (Some(r), _) => (r, rate * r as f64 / DAY as f64),
+        (None, Some(Some(b))) => {
+            let r = if rate > 0.0 { ((b as f64 / rate).ceil() as i64).clamp(1, CEILING_DAYS[c]) * DAY } else { ceiling };
+            (r, (rate * r as f64 / DAY as f64).min(b as f64))
+        }
+        _ => (0, 0.0),
+    }
+}
+
+/// The retention factor, the total and the split (module comment).
 pub fn plan(input: &Input, choice: &Choice) -> Plan {
-    let total = choice.total.bytes(auto_total(input));
     let rates = input.rates();
     let def = default_retention();
-    // budgets set by hand, cut alike when together they exceed the total
-    let mut pinned = choice.pinned;
-    let mut asked = [None; 4];
-    if let Some(t) = total {
-        let sum: u64 = pinned.iter().filter_map(|p| p.flatten()).sum();
-        if sum > t {
-            for c in 0..4 {
-                if let Some(Some(b)) = pinned[c] {
-                    asked[c] = Some(b);
-                    pinned[c] = Some(Some(round_budget(b as f64 * t as f64 / sum as f64).min(b)));
-                }
+    let pin: [bool; 4] = std::array::from_fn(|c| choice.is_pinned(c));
+    let pinned_at: [(i64, f64); 4] = std::array::from_fn(|c| if pin[c] { pinned_row(c, rates[c].0, choice) } else { (0, 0.0) });
+    let pinned_sum: f64 = pinned_at.iter().map(|p| p.1).sum();
+    // the total: rows set by hand get their projection, raising the total
+    // to the next notch when it does not hold them (auto: them and what
+    // the other rows get without them)
+    let (total, asked) = match choice.total {
+        Total::Off => (None, None),
+        Total::Size(b) if choice.literal || pinned_sum <= b as f64 => (Some(b), None),
+        Total::Size(b) => (Some(notch_up(pinned_sum).max(b)), Some(b)),
+        Total::Auto => {
+            let base = auto_total(input);
+            if pin.iter().any(|&p| p) && !choice.literal {
+                let free = plan(input, &Choice { total: Total::Size(base), retention: [None; 4], pinned: [None; 4], literal: false });
+                let need = pinned_sum + (0..4).filter(|&c| !pin[c]).map(|c| free.rows[c].proj).sum::<f64>();
+                if need > base as f64 { (Some(notch_up(need)), Some(base)) } else { (Some(base), None) }
+            } else {
+                (Some(base), None)
             }
         }
-    }
+    };
     // the planner's retention: its default times `f`, at most the ceiling
     let ret_at = |c: usize, f: f64| -> f64 {
         match choice.retention[c] {
             Some(r) => r as f64,
+            None if pin[c] => pinned_at[c].0 as f64,
             None => (def[c] as f64 * f).min((CEILING_DAYS[c] * DAY) as f64).max(def[c] as f64),
         }
     };
-    let cost = |f: f64| -> f64 {
-        (0..4)
-            .map(|c| {
-                let n = rates[c].0 * ret_at(c, f) / DAY as f64;
-                match pinned[c] {
-                    Some(Some(b)) => n.min(b as f64),
-                    _ => n,
-                }
-            })
-            .sum()
-    };
+    let cost = |f: f64| -> f64 { (0..4).map(|c| if pin[c] { pinned_at[c].1 } else { rates[c].0 * ret_at(c, f) / DAY as f64 }).sum() };
     let mut factor = 1.0;
     if let Some(t) = total {
         let target = t as f64 / HEADROOM;
@@ -725,6 +750,7 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
     }
     let retention: [i64; 4] = std::array::from_fn(|c| match choice.retention[c] {
         Some(r) => r,
+        None if pin[c] => pinned_at[c].0,
         None => (ret_at(c, factor) / DAY as f64).floor() as i64 * DAY,
     });
     let mut rows: [Row; 4] = std::array::from_fn(|c| {
@@ -733,47 +759,44 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
             rate,
             estimated,
             need: rate * retention[c] as f64 / DAY as f64,
-            budget: None,
-            auto: pinned[c].is_none(),
-            asked: asked[c],
+            budget: choice.pinned[c].flatten(),
+            auto: choice.pinned[c].is_none(),
+            pinned: pin[c],
             retention: retention[c],
             ret_auto: choice.retention[c].is_none(),
             days: 0.0,
+            proj: 0.0,
         }
     });
-    let over = asked.iter().any(Option::is_some);
-    // what the rows set by hand take from the total
-    let mut avail = total.map(|t| t as f64);
-    for (c, r) in rows.iter_mut().enumerate() {
-        if let Some(b) = pinned[c] {
-            r.budget = b;
-            if let Some(a) = avail.as_mut() {
-                *a -= b.map_or(r.need, |b| r.need.min(b as f64));
+    let floor: [f64; 4] = std::array::from_fn(|c| rows[c].rate * (FLOOR_DAYS[c] * DAY).min(retention[c]) as f64 / DAY as f64);
+    let min_need: f64 = (0..4).map(|c| rates[c].0 * FLOOR_DAYS[c] as f64).sum();
+    // what the rows set by hand (and those with no budget by hand) take
+    // from the total; the planner's share the rest
+    if let Some(t) = total {
+        let mut a = t as f64;
+        for (c, r) in rows.iter().enumerate() {
+            if pin[c] {
+                a -= pinned_at[c].1;
+            } else if !r.auto {
+                a -= r.need;
             }
         }
-    }
-    if let Some(a) = avail {
-        let auto: Vec<usize> = (0..4).filter(|&c| rows[c].auto).collect();
+        let auto: Vec<usize> = (0..4).filter(|&c| !pin[c] && rows[c].auto).collect();
         let want: f64 = auto.iter().map(|&c| rows[c].need).sum();
         if want > a {
-            let a = a.max(0.0);
-            let floor: [f64; 4] = std::array::from_fn(|c| rows[c].rate * (FLOOR_DAYS[c] * DAY).min(retention[c]) as f64 / DAY as f64);
-            let floors: f64 = auto.iter().map(|&c| floor[c]).sum();
+            // each first gets its floor, then the rest in KEEP_ORDER; too
+            // little for the floors: they too go in KEEP_ORDER, so raw
+            // shrinks first
+            let mut left = a.max(0.0);
             let mut give = [0.0f64; 4];
-            if floors >= a {
-                for &c in &auto {
-                    give[c] = if floors > 0.0 { floor[c] * a / floors } else { 0.0 };
-                }
-            } else {
-                let mut left = a - floors;
-                for &c in &auto {
-                    give[c] = floor[c];
-                }
-                for c in KEEP_ORDER.into_iter().filter(|c| rows[*c].auto) {
-                    let more = (rows[c].need - floor[c]).max(0.0).min(left);
-                    give[c] += more;
-                    left -= more;
-                }
+            for c in KEEP_ORDER.into_iter().filter(|c| auto.contains(c)) {
+                give[c] = floor[c].min(left);
+                left -= give[c];
+            }
+            for c in KEEP_ORDER.into_iter().filter(|c| auto.contains(c)) {
+                let more = (rows[c].need - give[c]).max(0.0).min(left);
+                give[c] += more;
+                left -= more;
             }
             for &c in &auto {
                 // a row that gets all it needs is limited by the total alone
@@ -794,13 +817,51 @@ pub fn plan(input: &Input, choice: &Choice) -> Plan {
             Some(b) if r.rate > 0.0 => (b as f64 / r.rate).min(ret_days),
             _ => ret_days,
         };
+        r.proj = r.rate * r.days;
         let grows = r.rate * time[c] as f64 / DAY as f64;
         steady += r.budget.map_or(grows, |b| grows.min(b as f64));
     }
     if let Some(t) = total {
         steady = steady.min(t as f64);
     }
-    Plan { total, total_auto: choice.total == Total::Auto, rows, steady, over, factor }
+    Plan { total, total_auto: choice.total == Total::Auto, rows, steady, asked, min_need, factor }
+}
+
+impl Plan {
+    /// "raw 90 d, 1m 64M": the rows set by hand, by what was set (the
+    /// retention when there is one).
+    pub fn pinned_text(&self, choice: &Choice) -> String {
+        let parts: Vec<String> = (0..4)
+            .filter(|&c| self.rows[c].pinned)
+            .map(|c| match (choice.retention[c], choice.pinned[c]) {
+                (Some(r), _) => format!("{} {}", NAMES[c], fmt_ret(r)),
+                (None, Some(Some(b))) => format!("{} {}", NAMES[c], budget::fmt_size(b)),
+                _ => NAMES[c].to_string(),
+            })
+            .collect();
+        parts.join(", ")
+    }
+
+    /// The total as shown: "auto 256M", "auto 512M (raised by raw 90 d)",
+    /// "512M (raised to fit raw 90 d)", "1G", "no limit".
+    pub fn total_text(&self, choice: &Choice) -> String {
+        let t = size_label(self.total);
+        match (choice.total, self.asked) {
+            (Total::Auto, None) => format!("auto {t}"),
+            (Total::Auto, Some(_)) => format!("auto {t} (raised by {})", self.pinned_text(choice)),
+            (_, Some(_)) => format!("{t} (raised to fit {})", self.pinned_text(choice)),
+            _ => t,
+        }
+    }
+
+    /// "the minimum retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d) needs
+    /// ~46.1 MiB" when the total is below it.
+    pub fn below_minimum(&self) -> Option<String> {
+        let t = self.total? as f64;
+        (t < self.min_need).then(|| {
+            format!("below the minimum retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d), which needs ~{}: raw shrinks first", sys::human_bytes(self.min_need))
+        })
+    }
 }
 
 // ---------------------------------------------------------------- deletions
@@ -995,7 +1056,6 @@ mod tests {
         assert!(slider_pos(Some(1e15)) < 11.0);
         assert_eq!((notch_of(Size(GB), 5), notch_of(Off, 5), notch_of(Size(3 * GB), 5), notch_of(Auto, 5)), (Some(7), Some(11), None, Some(5)));
         assert_eq!((size_label(Some(256 * MB)), size_label(None)), ("256M".to_string(), "no limit".to_string()));
-        assert_eq!((total_label(Auto, 256 * MB), total_label(Off, 0), total_label(Size(GB), 0)), ("auto 256M".into(), "no limit".into(), "1G".into()));
         assert_eq!(
             (fmt_days(12.7), fmt_days(0.5), fmt_days(3650.0), fmt_days(1095.0), fmt_days(400.0)),
             ("12 d".into(), "12 h".into(), "10 y".into(), "3 y".into(), "1.1 y".into())
@@ -1066,7 +1126,7 @@ mod tests {
 
     /// Every row the planner's, at `total`.
     fn auto(total: Total) -> Choice {
-        Choice { total, retention: [None; 4], pinned: [None; 4] }
+        Choice { total, retention: [None; 4], pinned: [None; 4], literal: false }
     }
 
     fn days(p: &Plan) -> [i64; 4] {
@@ -1090,7 +1150,7 @@ mod tests {
         assert!(p.rows.iter().all(|r| r.budget.is_none() && r.auto && r.ret_auto));
         // the planned keeps fill the total less 10%; past them files stay
         // until the total needs the room: the history grows to the total
-        assert!(!p.over && p.steady == GB as f64, "{}", p.steady / MB as f64);
+        assert!(p.asked.is_none() && p.steady == GB as f64, "{}", p.steady / MB as f64);
         assert_eq!(p.rows.map(|r| r.days.round() as i64), [73, 1778, 8890, 438], "history is the whole retention");
         // auto: the recommended 512M capped at 256M, under the 382M the
         // defaults need: the retention stays, raw's budget shortens it
@@ -1138,23 +1198,88 @@ mod tests {
         assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, false, false, false]);
     }
 
-    /// Hand-set budgets that together exceed the total are cut alike to
-    /// fit it, and the plan says so.
+    /// A row set by hand gets its projection; the total grows to the notch
+    /// that holds it with the rest (auto: the rest as auto gives them), and
+    /// the planner's rows share what is left.
     #[test]
-    fn pinned_budgets_are_clamped_to_the_total() {
+    fn rows_set_by_hand_raise_the_total() {
         let i = host(None);
-        let mut ch = auto(Total::Size(500 * MB));
+        let free = plan(&i, &auto(Total::Auto));
+        assert_eq!((free.total, free.asked, free.total_text(&auto(Total::Auto))), (Some(256 * MB), None, "auto 256M".to_string()));
+        // auto, raw kept 90 d: 270M of raw and the ~235M the others get at
+        // 256M: 512M
+        let mut ch = auto(Total::Auto);
+        ch.retention[0] = Some(90 * DAY);
+        let p = plan(&i, &ch);
+        assert_eq!((p.total, p.asked), (Some(512 * MB), Some(256 * MB)));
+        assert_eq!(p.total_text(&ch), "auto 512M (raised by raw 90 d)");
+        assert_eq!((p.rows[0].pinned, p.rows[0].budget, p.rows[0].retention), (true, None, 90 * DAY));
+        assert!((p.rows[0].proj / MB as f64 - 270.0).abs() < 0.5, "{}", p.rows[0].proj / MB as f64);
+        assert!(
+            p.rows[1..].iter().zip(&free.rows[1..]).all(|(r, f)| !r.pinned && r.proj >= f.proj),
+            "the others get at least what auto gave them: {:?}",
+            p.rows
+        );
+        let (st, m) = p.storage(&ch);
+        assert_eq!((st.budgets.total, m.total), (None, true), "written as auto: the daemon raises it alike");
+        // a row set below its auto share raises nothing: jobs kept 30 d
+        let mut ch = auto(Total::Auto);
+        ch.retention[3] = Some(30 * DAY);
+        let p = plan(&i, &ch);
+        assert_eq!((p.total, p.asked), (Some(256 * MB), None));
+        // `a` (the row the planner's again): back to 256M
+        ch.retention[3] = None;
+        assert_eq!(plan(&i, &ch), free);
+        // a total set by hand too small for the rows set by hand: raised
+        // to fit them, and written so
+        let mut ch = auto(Total::Size(128 * MB));
+        ch.retention[0] = Some(90 * DAY);
+        let p = plan(&i, &ch);
+        assert_eq!((p.total, p.asked), (Some(512 * MB), Some(128 * MB)));
+        assert_eq!(p.total_text(&ch), "512M (raised to fit raw 90 d)");
+        assert_eq!(p.storage(&ch).0.budgets.total, Some(512 * MB));
+        assert!(p.rows[1].budget.is_some(), "1m shares the rest: {:?}", p.rows[1]);
+        // a total that holds them: as set, the others grow into the rest
+        ch.total = Total::Size(GB);
+        let p = plan(&i, &ch);
+        assert_eq!((p.total, p.asked), (Some(GB), None));
+        assert!(p.rows[1].retention > 730 * DAY, "{}", p.rows[1].retention / DAY);
+        // two rows: both named
+        let mut ch = auto(Total::Size(128 * MB));
+        ch.retention[0] = Some(90 * DAY);
+        ch.pinned[1] = Some(Some(64 * MB));
+        assert_eq!(plan(&i, &ch).total_text(&ch), "512M (raised to fit raw 90 d, 1m 64M)");
+        // past the last notch: whole GiB
+        let mut ch = auto(Total::Size(GB));
         ch.pinned[0] = Some(Some(20 * GB));
+        ch.retention[0] = Some(365 * DAY);
+        assert_eq!(plan(&i, &ch).total, Some(2 * GB), "raw's year is 1.07G: 2G");
+        // the settings in use as they are: never raised
+        let mut lit = Choice::literal(&i);
+        lit.total = Total::Size(64 * MB);
+        assert_eq!(plan(&i, &lit).total, Some(64 * MB));
+    }
+
+    /// A row's budget and its retention are one setting seen two ways:
+    /// a retention set by hand gives the size it comes to, a budget the
+    /// days it holds.
+    #[test]
+    fn keep_and_budget_follow_each_other() {
+        let i = host(None);
+        let mut ch = auto(Total::Size(GB));
+        ch.pinned[0] = Some(Some(64 * MB));
+        ch.retention[1] = Some(365 * DAY);
         let p = plan(&i, &ch);
-        assert!(p.over);
-        assert_eq!((p.rows[0].budget, p.rows[0].asked), (Some(500 * MB), Some(20 * GB)));
-        ch.pinned[1] = Some(Some(500 * MB));
-        let p = plan(&i, &ch);
-        let sum = p.rows[0].budget.unwrap() + p.rows[1].budget.unwrap();
-        assert!(sum <= 500 * MB && p.rows[1].budget.unwrap() >= 11 * MB, "{sum}");
-        // they fit: nothing is cut
-        ch.pinned = [Some(Some(100 * MB)), None, None, None];
-        assert!(!plan(&i, &ch).over);
+        // raw: 64M of 3 MiB a day is 21.3 d; its retention follows (22 d,
+        // the planner's)
+        assert_eq!((p.rows[0].budget, p.rows[0].retention, p.rows[0].ret_auto), (Some(64 * MB), 22 * DAY, true));
+        assert!((p.rows[0].days - 21.33).abs() < 0.01 && p.rows[0].proj == 64.0 * MB as f64, "{:?}", p.rows[0]);
+        // 1m: a year of 300 KiB a day is ~107M, no budget of its own
+        assert_eq!((p.rows[1].budget, p.rows[1].retention, p.rows[1].ret_auto), (None, 365 * DAY, false));
+        assert!((p.rows[1].proj / MB as f64 - 106.9).abs() < 0.1, "{}", p.rows[1].proj / MB as f64);
+        // the planner's rows take the rest; the header's projection is the whole
+        assert!((2..4).all(|c| !p.rows[c].pinned && p.rows[c].retention > default_retention()[c]), "{:?}", p.rows);
+        assert!(p.steady <= GB as f64);
     }
 
     /// The daemon's view: the config's settings resolved against the
@@ -1183,6 +1308,13 @@ mod tests {
         }
         let (_, r2) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, cfg.storage_auto, NOW);
         assert!(r2.rec.need > r.rec.need * 3.0 && r2.st.budgets.total >= r.st.budgets.total, "{:?} {:?}", r.rec, r2.rec);
+        // raw kept a year by hand under auto: the daemon raises the total
+        // to hold it, as the page shows (3 MiB × 365 d ≈ 1.1G: 2G)
+        let mut pinned = conf;
+        pinned.retention[0] = 365 * DAY;
+        let marks = StorageAuto { retention: [false, true, true, true], ..cfg.storage_auto };
+        let (_, r4) = resolve(&dir.0, &dir.0.join("none.toml"), &pinned, marks, NOW);
+        assert_eq!((r4.st.budgets.total, r4.st.retention[0], r4.time[0]), (Some(2 * GB), 365 * DAY, 365 * DAY));
         // total "off" and the retention by hand: as written, time limits
         let marks = StorageAuto { total: false, budget: [true; 4], retention: [false; 4] };
         let (_, r3) = resolve(&dir.0, &dir.0.join("none.toml"), &conf, marks, NOW);
@@ -1201,14 +1333,22 @@ mod tests {
         assert_eq!(p.rows.map(|r| r.budget.is_some()), [true, true, false, false]);
         assert_eq!(p.rows[0].days.round(), 7.0, "raw at its floor");
         assert!(p.rows[1].days > 90.0 && p.rows[1].days < 730.0, "{}", p.rows[1].days);
-        assert!(!p.over && p.steady <= 250.0 * MB as f64);
-        // far too small: every floor shrinks alike, nothing is over
+        assert!(p.asked.is_none() && p.below_minimum().is_none() && p.steady <= 250.0 * MB as f64);
+        // below the minimum retention (~55.7 MiB): the floors too go
+        // raw first, then 1m; 15m and jobs keep theirs, and the page says
+        // what the minimum needs
         let p = plan(&i, &auto(Total::Size(25 * MB)));
         assert!(p.rows.iter().all(|r| r.budget.is_some()));
         let sum: u64 = p.rows.iter().map(|r| r.budget.unwrap()).sum();
         assert!(sum <= 25 * MB, "{sum}");
-        assert!((p.rows[0].days - p.rows[1].days / 90.0 * 7.0).abs() < 0.5);
+        assert!(p.rows[0].days < 0.1 && p.rows[1].days < 90.0 && p.rows[1].days > 50.0, "{:?}", p.rows.map(|r| r.days));
+        assert_eq!(p.rows.map(|r| r.days.round() as i64)[2..], [365, 30]);
+        assert_eq!(
+            p.below_minimum().as_deref(),
+            Some("below the minimum retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d), which needs ~55.7 MiB: raw shrinks first")
+        );
         // the settings to write: the planner's budgets are marked
+        let p = plan(&i, &auto(Total::Size(25 * MB)));
         let (st, m) = p.storage(&auto(Total::Size(25 * MB)));
         assert_eq!((st.budgets.total, m.budget), (Some(25 * MB), [true; 4]));
         assert!(st.budgets.cat.iter().all(|b| b.unwrap() % 1024 == 0));
@@ -1221,7 +1361,7 @@ mod tests {
         ch.pinned[0] = Some(Some(100 * MB));
         let p = plan(&i, &ch);
         assert_eq!((p.rows[0].budget, p.rows[0].auto), (Some(100 * MB), false));
-        assert_eq!(p.rows[0].days.round(), 30.0, "100M holds raw's 30 d (90M)");
+        assert_eq!((p.rows[0].days.round(), p.rows[0].retention), (33.0, 34 * DAY), "100M holds 33 d of raw; its retention follows");
         assert!(p.rows[1].budget.is_some() && p.rows[1].days < 500.0, "1m pays for it");
         // a longer retention by hand needs more: 1m at 5 y
         let mut ch = auto(Total::Size(GB));

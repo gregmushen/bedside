@@ -147,9 +147,8 @@ the default.
 Below what the default retention needs, the retention stays at the
 default and the split shortens history, raw first:
 
-**The split.** Rows set by hand keep their budget (budgets set by hand
-that together exceed the total are cut alike to fit it, and the page's
-review says so); the planner shares what is left among the others:
+**The split.** Rows set by hand keep what they were given (below, "Rows
+set by hand"); the planner shares what is left among the others:
 
 - If it holds every row's steady size at its retention, the rows get no
   budget of their own: the total is the only limit, and every row keeps its
@@ -160,7 +159,15 @@ review says so); the planner shares what is left among the others:
   shortens raw first, then 1m, then jobs, and 15m last: raw samples are the
   costliest per day and the 1-minute rollups still cover the times raw
   loses, while the 15-minute rollups are the cheapest and the only record
-  of the oldest times. Below the floors' sum every floor shrinks alike.
+  of the oldest times.
+- Below the floors' sum (the minimum retention: raw 7 d, 1m 90 d, 15m
+  1 y, jobs 30 d; ~56 MiB at 3 MiB of raw a day) the floors go in the same
+  order: 15m and jobs keep theirs, then 1m, and raw shrinks first, down to
+  almost nothing. Auto never lands there unless the disk can spare no
+  more; a total set that small by hand does, and the page and `bedside
+  storage` say what the minimum retention needs ("below the minimum
+  retention (raw 7 d, 1m 90 d, 15m 1 y, jobs 30 d), which needs ~55.7 MiB:
+  raw shrinks first").
 - A planner's budget or retention is written with the comment `# auto`
   (after a comment already there; budgets rounded down to whole MiB, or
   KiB under 10 MiB), and a category with no line is the planner's too;
@@ -171,10 +178,44 @@ review says so); the planner shares what is left among the others:
   `"off"`.
 
 Each row's history is then its budget over its growth per day, at most its
-retention ("≈ 12 d of 30 d"). Before anything is written the page (and
+retention ("≈ 12 d of 30 d"), and its size that history at its growth
+(the page's and `bedside storage`'s "size" column, "~90.0 MiB"); the
+total's projection is what the whole settles at ("projected ~256.0 MiB":
+under a total, the planner's rows grow past their keeps until the total
+needs the room). Before anything is written the page (and
 `--dry-run`) shows what changes and what would be deleted at once: files
 past a shorter retention, then whole files by the budget rule
 ("raw: deletes 35.0 MiB older than 8 d").
+
+### Rows set by hand
+
+A row's budget and its retention are one setting seen two ways, linked
+by the row's growth per day: a retention set by hand ("raw 90 d") comes
+to its growth over that time (270 MiB at 3 MiB a day), with no budget of
+its own; a budget set by hand ("raw 64M") holds its budget over its growth
+in days (21 d), and its retention (the planner's) follows, up to the
+tier's ceiling. Either way the row's size is its own: the planner's rows
+share what is left, and the page shows each row's size and the projected
+total as the settings move.
+
+When the rows set by hand need more than the total holds, the total is
+raised rather than the rows cut:
+
+- **Auto.** The total is the rows set by hand plus what the others would
+  get from auto's own total without them, rounded up to the next notch,
+  when that is more than auto's total: "auto 512M (raised by raw 90 d)".
+  A row set below its share raises nothing (jobs kept 30 d stays at
+  256M). The 256M cap is on what auto gives the planner's rows, not on
+  what a row set by hand takes. The daemon plans the same from its config
+  file, so `total = "auto"` with `raw = 90` under `[retention]` applies
+  512M there too.
+- **A size.** When the rows set by hand alone are more than it, the total
+  is raised to the notch that holds them, and that size is what is
+  written: "512M (raised to fit raw 90 d)". The planner's rows share what
+  is left above them, down to their floors and below (raw first). The
+  review lists the raised total before anything is applied.
+- `a` (or the auto stop) gives a row back to the planner; with no row
+  set by hand the total is the one chosen again.
 
 ## The query cache
 
