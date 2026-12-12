@@ -277,6 +277,10 @@ impl<'a> Daemon<'a> {
         self.info_gen = self.reg.generation;
         let c = self.cfg;
         let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, interval_text(c));
+        // a development build says so after the version (absent on a release)
+        if let Some(b) = sys::BUILD.info_value() {
+            s += &format!("build={b}\n");
+        }
         self.col.info(&mut s);
         if let Some(p) = c.price_per_kwh {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);

@@ -129,6 +129,8 @@ fn zoom_source_resamples_the_whole_window() {
 
 pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
     let mut st = State::new(cfg);
+    // the same banner whether or not this checkout builds as a dev build
+    st.build = crate::sys::Build { dev: false, label: "", ..crate::sys::BUILD };
     st.prefill_ns = 100_000_000;
     st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new(), ..Default::default() });
     let ncores = if mac { 10 } else { 12 };
@@ -952,6 +954,73 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     assert!(!disks_filter_allows("/ /home", "/var"));
     assert!(!disks_filter_allows("exclude=/boot", "/boot"));
     assert!(disks_filter_allows("exclude=/boot", "root"));
+}
+
+/// Where `needle` starts on the screen (column, row).
+fn screen_find(s: &Screen, needle: &str) -> Option<(usize, usize)> {
+    (0..s.h).find_map(|y| {
+        let row: Vec<char> = s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect();
+        let n: Vec<char> = needle.chars().collect();
+        row.windows(n.len()).position(|w| w == n.as_slice()).map(|x| (x, y))
+    })
+}
+
+#[test]
+fn help_banner_marks_a_dev_build_and_its_branch() {
+    use crate::sys::Build;
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    assert!(st.on_keys(b"?"));
+    let release = Build { version: "0.3.0", dev: false, label: "" };
+    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker" };
+    for (w, h) in [(160, 48), (120, 40), (40, 50), (56, 44)] {
+        s.resize(w, h);
+        // a release: the version alone, nothing under it
+        st.build = release;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "{w}x{h}");
+        let (x, y) = screen_find(&s, "v0.3.0").unwrap_or_else(|| panic!("no version at {w}x{h}"));
+        assert!(!screen_has(&s, "v0.3.0dev") && !screen_has(&s, "fix/dev"), "{w}x{h}");
+        let release_at = (x, y);
+        // a dev build: `dev` in the highlight colour (the `?` of the title),
+        // the branch dimmed on the row under it, the lists still whole
+        st.build = dev;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "{w}x{h}");
+        assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Agent tok/min"), "every option at {w}x{h}");
+        let (x, y) = screen_find(&s, "v0.3.0dev").unwrap_or_else(|| panic!("no dev version at {w}x{h}"));
+        let (qx, qy) = screen_find(&s, "? help & options").unwrap();
+        let hi = s.back[qy * s.w + qx].st;
+        for i in 6..9 {
+            let c = s.back[y * s.w + x + i].st;
+            assert!(c.fg == hi.fg && c.bold, "`dev` highlighted at {w}x{h}");
+        }
+        assert_ne!(s.back[y * s.w + x].st.fg, hi.fg, "the version itself is not");
+        let (lx, ly) = screen_find(&s, "fix/dev-marker").unwrap_or_else(|| panic!("no label at {w}x{h}"));
+        assert_eq!(ly, y + 1, "the label is just under the version at {w}x{h}");
+        assert!(s.back[ly * s.w + lx].st.dim);
+        if w >= 120 {
+            // the wide banner: right-aligned under the version, which moved
+            // left by the marker's width
+            assert_eq!(lx + "fix/dev-marker".len(), x + "v0.3.0dev".len());
+            assert_eq!((x + 3, y), release_at);
+        } else {
+            assert_eq!(lx, x, "the compact banner: left-aligned text");
+        }
+    }
+    // a long branch is cut to fit, with an ellipsis
+    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone" };
+    s.resize(40, 50);
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    assert!(screen_has(&s, "a-very-long-bra…"));
 }
 
 #[cfg(feature = "net")]

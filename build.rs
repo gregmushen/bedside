@@ -1,0 +1,63 @@
+// Marks development builds (src/buildinfo.rs decides): sets BEDSIDE_DEV
+// ("1" or "0") and BEDSIDE_BUILD_LABEL (the branch, commit or build time of
+// a development build; empty for a release) for src/sys.rs.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+include!("src/buildinfo.rs");
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/buildinfo.rs");
+    println!("cargo:rerun-if-env-changed=BEDSIDE_BUILD");
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    // only a checkout of bedside itself: a crate unpacked inside some other
+    // repository (cargo package's verify step, a vendored copy) is a release
+    let git = if dir.join(".git").exists() { git_state(&dir, &version) } else { None };
+    let epoch = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64));
+    let build = std::env::var("BEDSIDE_BUILD").ok();
+    let label = match decide(&version, build.as_deref(), git.as_ref(), epoch) {
+        Ok(l) => l,
+        Err(e) => panic!("{e}"),
+    };
+    println!("cargo:rustc-env=BEDSIDE_DEV={}", if label.is_some() { "1" } else { "0" });
+    println!("cargo:rustc-env=BEDSIDE_BUILD_LABEL={}", label.unwrap_or_default());
+}
+
+/// HEAD's tags, branch and commit, or None if git is missing or fails. Asks
+/// cargo to rerun this when HEAD moves (checkout, commit, tag), not on every
+/// edit.
+fn git_state(dir: &Path, version: &str) -> Option<GitState> {
+    let sha = git(dir, &["rev-parse", "--short", "HEAD"])?;
+    let branch = git(dir, &["symbolic-ref", "--short", "-q", "HEAD"]);
+    let tags_at_head = git(dir, &["tag", "--points-at", "HEAD"]).map_or_else(Vec::new, |t| t.lines().map(str::to_string).collect());
+    // a worktree keeps HEAD in its own git dir and the refs in the common
+    // one; --git-path knows which
+    let mut watch = vec!["HEAD".to_string(), "packed-refs".into(), "refs/tags".into(), format!("refs/tags/v{version}")];
+    if let Some(b) = &branch {
+        watch.push(format!("refs/heads/{b}"));
+    }
+    for w in watch {
+        if let Some(p) = git(dir, &["rev-parse", "--git-path", &w]) {
+            let p = dir.join(p);
+            // a missing path would rerun this on every build
+            if p.exists() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+    Some(GitState { tags_at_head, branch, sha: Some(sha) })
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git").env_remove("GIT_DIR").env_remove("GIT_WORK_TREE").arg("-C").arg(dir).args(args).output().ok()?;
+    let s = String::from_utf8(out.stdout).ok()?;
+    let s = s.trim();
+    (out.status.success() && !s.is_empty()).then(|| s.to_string())
+}

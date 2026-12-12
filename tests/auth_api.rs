@@ -341,7 +341,16 @@ fn connect_stdio_bridges_to_the_local_daemon() {
     };
     let info = read(&mut from);
     assert_eq!(info[0], b'I', "{:?}", String::from_utf8_lossy(&info));
-    assert!(String::from_utf8_lossy(&info).contains("impl=bedside"));
+    let text = String::from_utf8_lossy(&info);
+    assert!(text.contains("impl=bedside"));
+    // the plain version always; `build` only from a development build
+    // (build.rs sets these for the tests too)
+    assert!(text.contains(&format!("\nversion={}\n", env!("CARGO_PKG_VERSION"))), "{text}");
+    if env!("BEDSIDE_DEV") == "1" {
+        assert!(text.contains(&format!("\nbuild=dev {}\n", env!("BEDSIDE_BUILD_LABEL"))), "{text}");
+    } else {
+        assert!(!text.contains("\nbuild="), "{text}");
+    }
     let sensors = read(&mut from);
     assert_ne!(sensors[0], b'E', "{:?}", String::from_utf8_lossy(&sensors));
     // the end of stdin ends the session

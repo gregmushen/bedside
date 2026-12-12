@@ -83,7 +83,13 @@ jobs:
               exit 0
             fi
           fi
-          ${run[@]+"${run[@]}"} "$bin" --version
+          ver=$(${run[@]+"${run[@]}"} "$bin" --version)
+          echo "$ver"
+          # built from the tag, so a release (build.rs): no "dev" marker
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$ver" == *dev* ]]; then
+            echo "::error::a tag build says it is a development build: $ver"
+            exit 1
+          fi
           ${run[@]+"${run[@]}"} "$bin" --help > /dev/null
           ${run[@]+"${run[@]}"} "$bin" bench-sample -n 3
       - name: Package
@@ -203,6 +209,10 @@ jobs:
             ver=$(${run[@]+"${run[@]}"} "$rel/bedside$exe" --version)
             echo "$ver"
             [[ "$ver" == *"without agents, jobs, tui"* && "$ver" != *encrypt* ]] || { echo "::error::unexpected features: $ver"; exit 1; }
+            if [[ "$GITHUB_REF" == refs/tags/v* && "$ver" == *dev* ]]; then
+              echo "::error::a tag build says it is a development build: $ver"
+              exit 1
+            fi
             ${run[@]+"${run[@]}"} "$rel/bedside$exe" bench-sample -n 3 > /dev/null
           fi
           name=bedside-lite-$VERSION-$TARGET
