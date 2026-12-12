@@ -37,6 +37,12 @@ pub const BY_KEY: u8 = 1;
 /// `E` `Corrupt` to more.
 pub const MAX_RANGES: usize = 4096;
 
+/// Most time the ranges of one request cover together, seconds (twice
+/// [`MAX_RANGES`] days: every day of ten years and periods besides), so a
+/// request cannot make a daemon sum its whole history thousands of times;
+/// a daemon answers `E` `Corrupt` to more.
+pub const MAX_SPAN: i64 = 2 * MAX_RANGES as i64 * 86400;
+
 /// A `g` request: what every form of it carries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentsRequest {
@@ -76,8 +82,8 @@ pub fn encode(b: &mut Vec<u8>, r: &AgentsRequest) {
 
 /// A `g` payload (after the type byte). Missing trailing fields of the
 /// older forms are 0; with [`RANGES`], a payload cut short, more than
-/// [`MAX_RANGES`] ranges or a range whose end is before its start is
-/// Corrupt.
+/// [`MAX_RANGES`] ranges, a range whose end is before its start or ranges
+/// longer than [`MAX_SPAN`] together is Corrupt.
 pub fn decode(payload: &[u8]) -> Result<AgentsRequest, Corrupt> {
     let mut r = Reader::new(payload);
     let mut q = AgentsRequest { since: r.i64le().unwrap_or(0), flags: r.byte().unwrap_or(0), ..Default::default() };
@@ -92,9 +98,11 @@ pub fn decode(payload: &[u8]) -> Result<AgentsRequest, Corrupt> {
         return Err(Corrupt);
     }
     q.ranges.reserve(n);
+    let mut span: i64 = 0;
     for _ in 0..n {
         let (from, to) = (r.i64le()?, r.i64le()?);
-        if to < from {
+        span = span.saturating_add(to.saturating_sub(from));
+        if to < from || span > MAX_SPAN {
             return Err(Corrupt);
         }
         q.ranges.push((from, to));
@@ -128,6 +136,16 @@ mod tests {
         p.extend_from_slice(&[0, 0, BY_KIND]);
         p.extend_from_slice(&((MAX_RANGES + 1) as u16).to_le_bytes());
         assert!(decode(&p).is_err());
+        // the same long range many times: more than MAX_SPAN together
+        let mut many = r.clone();
+        many.ranges = vec![(0, 400 * 86400); 100];
+        b.clear();
+        encode(&mut b, &many);
+        assert!(decode(&b[5..]).is_err());
+        many.ranges.truncate(20);
+        b.clear();
+        encode(&mut b, &many);
+        assert!(decode(&b[5..]).is_ok());
     }
 
     /// A daemon that does not know [`RANGES`] reads since, flags and days

@@ -19,11 +19,27 @@ const MAGIC: &str = "bedside-tz 1";
 /// Lines kept (a year of daily flights is far fewer).
 const MAX_ENTRIES: usize = 1000;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 struct Entry {
     since: i64,
     name: String,
     offset: i32,
+    /// its rules, read once (`Zone::of_host`): an earlier zone's days are
+    /// asked for often
+    zone: Zone,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, o: &Entry) -> bool {
+        (self.since, &self.name, self.offset) == (o.since, &o.name, o.offset)
+    }
+}
+
+impl Entry {
+    fn new(since: i64, name: String, offset: i32) -> Entry {
+        let zone = Zone::of_host(Some(&name), Some(offset)).unwrap_or(Zone::Local);
+        Entry { since, name, offset, zone }
+    }
 }
 
 /// The zones the machine was in, oldest first.
@@ -49,7 +65,7 @@ impl ZoneLog {
                 let f: Vec<&str> = l.split('\t').collect();
                 let [since, name, offset] = f[..] else { return None };
                 let name = crate::json::parse(name).ok()?.as_str()?.to_string();
-                Some(Entry { since: since.parse().ok()?, name, offset: offset.parse().ok().filter(|o: &i32| o.abs() <= 26 * 3600)? })
+                Some(Entry::new(since.parse().ok()?, name, offset.parse().ok().filter(|o: &i32| o.unsigned_abs() <= 26 * 3600)?))
             })
             .collect();
         entries.sort_by_key(|e| e.since);
@@ -77,7 +93,7 @@ impl ZoneLog {
             return false;
         }
         let changed = !self.entries.is_empty();
-        self.entries.push(Entry { since: now, name: name.to_string(), offset });
+        self.entries.push(Entry::new(now, name.to_string(), offset));
         if self.entries.len() > MAX_ENTRIES {
             self.entries.drain(..self.entries.len() - MAX_ENTRIES);
         }
@@ -89,20 +105,42 @@ impl ZoneLog {
         changed
     }
 
+    /// The line in effect at `t` (before the first line, the first).
+    fn index_at(&self, t: i64) -> usize {
+        self.entries.partition_point(|e| e.since <= t).saturating_sub(1)
+    }
+
     /// The zone the machine was in at `t`.
     pub fn zone_at(&self, t: i64) -> Zone {
-        // the line in effect; before the first line, the first
-        let i = self.entries.partition_point(|e| e.since <= t).saturating_sub(1);
+        let i = self.index_at(t);
         match self.entries.get(i) {
             // the last line is the zone the machine is in
-            Some(e) if i + 1 < self.entries.len() => Zone::of_host(Some(&e.name), Some(e.offset)).unwrap_or(Zone::Local),
+            Some(e) if i + 1 < self.entries.len() => e.zone.clone(),
             _ => Zone::Local,
         }
     }
 
-    /// The first instant of the machine's local day at `t`.
+    /// The first instant of the machine's local day at `t`. A change of
+    /// zone ends a day: the day it changed in starts at the change (so the
+    /// days never overlap, whichever way the clock moved).
     pub fn day_start(&self, t: i64) -> i64 {
-        self.zone_at(t).day_start(t)
+        let s = self.zone_at(t).day_start(t);
+        match self.index_at(t) {
+            i if i > 0 => s.max(self.entries[i].since),
+            _ => s,
+        }
+    }
+
+    /// The first instant of the day after the one that starts at `d` (a
+    /// day start): the zone's next midnight, or the next change of zone
+    /// if that comes first.
+    fn next_day_start(&self, d: i64) -> i64 {
+        let midnight = self.zone_at(d).day_start_add(d, 1);
+        let i = self.index_at(d);
+        match self.entries.get(i + 1) {
+            Some(e) if e.since > d && e.since < midnight => e.since,
+            _ => midnight,
+        }
     }
 
     /// The first instant of the machine's local day `n` days after (or,
@@ -113,7 +151,7 @@ impl ZoneLog {
         }
         let mut d = self.day_start(t);
         for _ in 0..n.unsigned_abs().min(100_000) {
-            d = if n < 0 { self.day_start(d - 1) } else { self.zone_at(d).day_start_add(d, 1) };
+            d = if n < 0 { self.day_start(d - 1) } else { self.next_day_start(d) };
         }
         d
     }
@@ -171,5 +209,27 @@ mod tests {
         // stepping back over the change
         let back = z.day_start_add(now, -20);
         assert_eq!(back, kol.day_start(back), "{back}");
+    }
+
+    /// A change of zone ends a day: today always holds now, and days step
+    /// forward and back over the change in order, whichever way the clock
+    /// moved.
+    #[test]
+    fn a_change_of_zone_ends_the_day() {
+        let (Ok(kol), Ok(la)) = (Zone::parse("Asia/Kolkata"), Zone::parse("America/Los_Angeles")) else { return };
+        let switch = crate::timeutil::days_from_civil(2026, 6, 1) * 86400;
+        for (a, b) in [("Asia/Kolkata", "America/Los_Angeles"), ("America/Los_Angeles", "Asia/Kolkata")] {
+            let mut z = ZoneLog::default();
+            z.note(None, 0, Some(a), 0);
+            z.note(None, switch, Some(b), 0);
+            z.note(None, switch + 100 * 86400, Some("Europe/Paris"), 0);
+            for t in (switch - 3 * 86400..switch + 3 * 86400).step_by(1800) {
+                let (s, e) = (z.day_start(t), z.day_start_add(t, 1));
+                assert!(s <= t && t < e, "{a}->{b} {t}: [{s}, {e})");
+                assert_eq!(z.day_start_add(e, -1), s, "{a}->{b} {t}: back from the next day");
+            }
+            assert_eq!(z.day_start(switch + 60), switch, "the day of the change starts at it");
+        }
+        let _ = (kol, la);
     }
 }

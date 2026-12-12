@@ -153,6 +153,9 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         crate::report::fmt_in(&zone, since_t),
         if offline { " (agents' files, no daemon)" } else { "" }
     );
+    if matches!(v.get("rebuilding"), Some(Value::Bool(true))) {
+        o.push_str("(the daemon is converting an older version's totals and reading the agents' logs again: these totals still grow)\n\n");
+    }
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row::default();
     for d in arr("days") {

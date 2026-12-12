@@ -793,7 +793,7 @@ as a generic error:
 | `E` text | when |
 |----------|------|
 | `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
-| `TooLarge` | a history answer would exceed 16 MiB |
+| `TooLarge` | a history answer, or an agents answer (`g`), would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
 | `NoJobs` | `k` to a daemon with job tracking off |
@@ -909,8 +909,9 @@ daemon's (`--tz`) computes each local day's first and last instant with
 its own time-zone data, and sends them as UTC instants; the daemon needs
 none. After the flags come `u16 days` (0 for none), `u8 by` (0: per
 kind, 1: per kind, model and repository), `u16 n` (at most 4096) and `n`
-ranges `i64 from`, `i64 to` (Unix seconds, `from <= to`); more ranges, a
-range that ends before it starts or a payload cut short is `E` `Corrupt`.
+ranges `i64 from`, `i64 to` (Unix seconds, `from <= to`); more ranges,
+ranges that cover more than 8192 days together, a range that ends
+before it starts or a payload cut short is `E` `Corrupt`.
 The answer's `ranges` has one object per range, in order: `from`, `to`
 and `rows`, the sums of the buckets that start in `[from, to)`: with by
 0, one row per kind with the fields of `today` (`kind`, `in` … `tok`,

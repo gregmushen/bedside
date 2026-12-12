@@ -110,7 +110,7 @@ impl Info {
     /// India. It changes with daylight saving time; [`Info::tz`] names the
     /// zone whose rules give it.
     pub fn tz_offset(&self) -> Option<i32> {
-        self.get("tz_offset")?.trim().parse().ok().filter(|o: &i32| o.abs() <= 26 * 3600)
+        self.get("tz_offset")?.trim().parse().ok().filter(|o: &i32| o.unsigned_abs() <= 26 * 3600)
     }
 
     /// The daemon sums agent usage over ranges the client gives

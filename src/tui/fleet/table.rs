@@ -92,6 +92,18 @@ pub fn period_start(days: u16, now: i64) -> i64 {
     z.day_start_add(now, -(days.max(1) as i64 - 1))
 }
 
+/// `period_start` for one host: with `--tz host`, in the host's own zone
+/// (its info's `tz`, else its offset), as its agents' periods are.
+pub(in crate::tui) fn host_period_start(info: &super::Info, days: u16, now: i64) -> i64 {
+    match crate::agentzone::view() {
+        crate::agentzone::View::Host => {
+            let z = crate::tz::Zone::of_host(info.get("tz"), info.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(crate::tz::Zone::Local);
+            z.day_start_add(now, -(days.max(1) as i64 - 1))
+        }
+        crate::agentzone::View::Zone(_) => period_start(days, now),
+    }
+}
+
 /// The agents' name of the period: "today", "7d", ...
 fn period_name(days: u16) -> String {
     if days <= 1 { "today".into() } else { format!("{days}d") }
@@ -152,7 +164,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
         return;
     }
     let now = sys::now();
-    let start = period_start(days, now);
+    let start = host_period_start(&h.info, days, now);
     if h.period_req_ns != 0 && now_ns.saturating_sub(h.period_req_ns) < PERIOD_EVERY_NS && h.period_start == start {
         return;
     }
@@ -302,10 +314,10 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 }
 
 /// The period view's hosts, in its order.
-fn porder(f: &Fleet, privacy: u8, start: i64, pname: &str) -> Vec<(usize, PRow)> {
+fn porder(f: &Fleet, privacy: u8, days: u16, now: i64, pname: &str) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
     let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
-    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, start, pname)).collect();
+    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now), pname)).collect();
     if let Some(c) = f.psort {
         sort_by_key(
             &mut v,
@@ -853,10 +865,10 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     }
     refresh_agents(f);
     let days = f.period_days(cx.o.agent_days);
-    let start = period_start(days, sys::now());
-    f.refresh_copies(Some(start));
+    let now = sys::now();
+    f.refresh_copies(Some(days));
     let pname = period_name(days);
-    let rows = porder(f, cx.privacy, start, &pname);
+    let rows = porder(f, cx.privacy, days, now, &pname);
     let tx = super::super::view_title(s, "fleet", " · energy, cost, tokens · ", 0);
     s.text(tx, 0, &period_label(days), cx.hi_st(), w.saturating_sub(tx));
     let footer = hh >= 4;

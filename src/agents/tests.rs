@@ -1538,10 +1538,18 @@ fn an_older_store_converts_once_from_the_logs() {
     tr.pass(now);
     tr.shutdown();
     assert_eq!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap(), state);
-    assert!(
-        backfill::logical_state(&crate::config::Config { data_dir: st.data.clone(), ..Default::default() }, &dir, false).is_err()
-            || !dir.join(JOURNAL_FILE).exists()
-    );
+    let cfg = crate::config::Config { data_dir: st.data.clone(), ..Default::default() };
+    assert!(backfill::logical_state(&cfg, &dir, true).is_err(), "backfill leaves it to the daemon");
+    // without a daemon its rows are read as they are: approximate days
+    let req = crate::proto::usage::AgentsRequest {
+        since: now - 30 * 86400,
+        flags: crate::proto::usage::RANGES,
+        by: crate::proto::usage::BY_KIND,
+        ranges: vec![(now - 30 * 86400, now)],
+        ..Default::default()
+    };
+    let js = offline_answer(&st.data, now, &req);
+    assert!(js.contains("\"approx\":true") && js.contains("\"kind\":\"pi\"") && js.contains("\"day\""), "{js}");
     drop(tr);
     // the daemon: moved aside, then stopped before it read anything
     let mo = || Opts { migrate: true, ..opts(&st) };
@@ -1550,6 +1558,12 @@ fn an_older_store_converts_once_from_the_logs() {
     assert_eq!(std::fs::read_to_string(backup.join(STATE_FILE)).unwrap(), state);
     assert_eq!(std::fs::read_to_string(backup.join(DAYS_FILE)).unwrap(), days);
     assert!(dir.join(MIGRATING_FILE).exists() && !dir.join(STATE_FILE).exists());
+    drop(tr);
+    // a crash before the new directory had its marker: the backup's own
+    // marker finds the conversion again
+    std::fs::remove_dir_all(&dir).unwrap();
+    let tr = Tracker::new(mo());
+    assert!(tr.migration.is_some() && dir.join(MIGRATING_FILE).exists());
     drop(tr);
     // its next start goes on: reads the log from its start
     let mut tr = Tracker::new(mo());
@@ -1567,6 +1581,7 @@ fn an_older_store_converts_once_from_the_logs() {
     assert_eq!(b, crate::tz::Zone::Local.day_start(now - 10 * 86400), "at the start of its local day");
     let saved = std::fs::read_to_string(dir.join(DAYS_FILE)).unwrap();
     assert!(saved.starts_with(&header()) && saved.contains("\tpi\t") && saved.lines().any(|l| l.ends_with("\t1")), "{saved}");
+    assert!(!backup.join(MIGRATING_FILE).exists(), "done: the backup is no longer one to go on with");
     drop(tr);
     // a restart: the same, nothing converted again
     let mut tr = Tracker::new(mo());
@@ -2701,4 +2716,22 @@ fn saved_context_strings_and_ids_are_capped() {
     assert_eq!(c.title.len(), 1024);
     assert_eq!(c.last_ids.len(), 8);
     assert_eq!(c.last_ids.last().map(String::as_str), Some("msg_19/req_19"));
+}
+
+/// A Claude cost correction smaller than one credited earlier comes off
+/// the rows it went to, latest first, never below zero.
+#[test]
+fn a_smaller_cost_correction_comes_off_earlier_buckets() {
+    let mut usage: BTreeMap<BucketKey, DayRow> = BTreeMap::new();
+    let key = |b: i64, m: &str| (b, Kind::Claude, m.to_string(), "/r".to_string());
+    let cost = |c: f64| DayRow { u: parse::Usage { cost: Some(c), ..Default::default() }, ..Default::default() };
+    usage.insert(key(0, "m"), cost(5.0));
+    usage.insert(key(900, "m"), cost(1.0));
+    usage.insert(key(900, "other"), cost(7.0));
+    usage.insert(key(1800, "m"), cost(0.5));
+    take_back_cost(&mut usage, 1800, "m", "/r", 3.0);
+    let got = |b: i64, m: &str| usage[&key(b, m)].u.cost.unwrap();
+    assert_eq!((got(1800, "m"), got(900, "m"), got(0, "m"), got(900, "other")), (0.0, 0.0, 3.5, 7.0));
+    take_back_cost(&mut usage, 1800, "m", "/r", 10.0);
+    assert!(usage.values().all(|r| r.u.cost.unwrap() >= 0.0));
 }

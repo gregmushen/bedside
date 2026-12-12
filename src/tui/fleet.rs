@@ -690,13 +690,15 @@ impl Fleet {
 
     /// Read the collector's copies of the hosts that do not answer (at
     /// most once a minute each, or at once for another period): their
-    /// recent history for the cards, and with `period` the energy since
-    /// that start for the period view.
-    pub(crate) fn refresh_copies(&mut self, period: Option<i64>) {
+    /// recent history for the cards, and with `period` the energy of that
+    /// many days for the period view.
+    pub(crate) fn refresh_copies(&mut self, period: Option<u16>) {
         #[cfg(feature = "collector")]
         if let Some(root) = &self.copies {
             let now_ns = sys::mono_ns();
+            let now = sys::now();
             for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed)) {
+                let period = period.map(|d| table::host_period_start(&h.info, d, now));
                 let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
                 if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
                     continue;

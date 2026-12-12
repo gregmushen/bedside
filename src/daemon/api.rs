@@ -469,7 +469,15 @@ impl Daemon<'_> {
                 let details = q.flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].session(), false);
                 let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_answer(s, sys::now(), details, &jlinks, &q));
+                self.text_buf.clear();
+                a.write_answer(&mut self.text_buf, sys::now(), details, &jlinks, &q);
+                // (years of per-day rows by model and repository)
+                if self.text_buf.len() > proto::MAX_FRAME as usize - 64 {
+                    return Err("TooLarge");
+                }
+                let at = proto::begin(out, resp::AGENTS);
+                out.extend_from_slice(self.text_buf.as_bytes());
+                proto::end(out, at);
             }
             req::SENSORS => {
                 use std::fmt::Write as _;

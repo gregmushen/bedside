@@ -258,9 +258,23 @@ fn backup(root: &Path, bdir: &Path, tier: &str, start: i64) -> io::Result<()> {
 pub(super) fn logical_state(cfg: &Config, adir: &std::path::Path, apply: bool) -> io::Result<(std::path::PathBuf, Option<RemoveOnDrop>)> {
     for name in super::STATE_FILES {
         let path = adir.join(name);
-        if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of).filter(|&v| v > super::FORMAT) {
-            return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+        match std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of) {
+            Some(v) if v > super::FORMAT => {
+                return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+            }
+            // its per-day rows are converted (and those of days without
+            // logs kept) by the daemon only: nothing here may write them
+            Some(v) if v < super::FORMAT => {
+                return Err(io::Error::other(format!(
+                    "{} is an older version's format {v}: the daemon converts it at its next start; run this after",
+                    path.display()
+                )));
+            }
+            _ => {}
         }
+    }
+    if adir.join(super::MIGRATING_FILE).exists() {
+        return Err(io::Error::other(format!("{} is being converted from an older version's store by the daemon; run this after", adir.display())));
     }
     if !adir.join(super::JOURNAL_FILE).exists() {
         return Ok((adir.to_path_buf(), None));

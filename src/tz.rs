@@ -103,7 +103,7 @@ impl Zone {
         if let Some(z) = name.filter(|n| n.trim() != "local").and_then(|n| Zone::parse(n).ok()) {
             return Some(z);
         }
-        offset.filter(|o| o.abs() <= MAX_OFF).map(Zone::Fixed)
+        offset.filter(|o| o.unsigned_abs() <= MAX_OFF.unsigned_abs()).map(Zone::Fixed)
     }
 
     /// "local", "UTC", "+05:30" (with seconds, "+00:01:15", when the offset
@@ -385,7 +385,7 @@ fn parse_tzif(name: &str, b: &[u8]) -> Result<Rules, String> {
         let p = ta + 6 * k;
         let off = be32(b, p).ok_or("truncated TZif data")? as i32;
         let dst = *b.get(p + 4).ok_or("truncated TZif data")?;
-        if off.abs() > MAX_OFF || dst > 1 {
+        if off.unsigned_abs() > MAX_OFF.unsigned_abs() || dst > 1 {
             return Err("bad TZif local time type".into());
         }
         types.push((off, dst == 1));
@@ -782,6 +782,7 @@ mod tests {
     fn of_host() {
         assert!(matches!(Zone::of_host(Some("UTC"), Some(3600)), Some(Zone::Utc)));
         assert!(matches!(Zone::of_host(Some("No/SuchZone"), Some(3600)), Some(Zone::Fixed(3600))));
+        assert!(Zone::of_host(None, Some(i32::MIN)).is_none(), "no overflow on a bad offset");
         assert!(matches!(Zone::of_host(None, Some(-18000)), Some(Zone::Fixed(-18000))));
         assert!(Zone::of_host(Some("No/SuchZone"), None).is_none());
         assert!(Zone::of_host(None, Some(999_999)).is_none());
