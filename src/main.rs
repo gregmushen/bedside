@@ -641,11 +641,11 @@ mod tests {
     #[test]
     fn version_output_marks_dev_builds() {
         use crate::sys::Build;
-        let release = Build { version: "0.3.0", dev: false, label: "" };
+        let release = Build { version: "0.3.0", dev: false, label: "", bar: "" };
         assert_eq!(release.version_lines("", true), "bedside 0.3.0\n");
         assert_eq!(release.version_lines("agents, jobs", false), "bedside 0.3.0 (without agents, jobs)\n");
         assert_eq!((release.version_text().as_str(), release.info_value()), ("0.3.0", None));
-        let dev = Build { version: "0.3.0", dev: true, label: "main" };
+        let dev = Build { version: "0.3.0", dev: true, label: "main", bar: "" };
         assert_eq!(dev.version_lines("", false), "bedside 0.3.0dev\nmain\n");
         assert_eq!(dev.version_lines("tui", true), "bedside 0.3.0\x1b[1;35mdev\x1b[0m (without tui)\nmain\n");
         assert_eq!((dev.version_text().as_str(), dev.info_value().as_deref()), ("0.3.0dev", Some("dev main")));

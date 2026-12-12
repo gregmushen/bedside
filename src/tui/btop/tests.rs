@@ -130,7 +130,7 @@ fn zoom_source_resamples_the_whole_window() {
 pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
     let mut st = State::new(cfg);
     // the same banner whether or not this checkout builds as a dev build
-    st.build = crate::sys::Build { dev: false, label: "", ..crate::sys::BUILD };
+    st.build = crate::sys::Build { dev: false, label: "", bar: "", ..crate::sys::BUILD };
     st.prefill_ns = 100_000_000;
     st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new(), ..Default::default() });
     let ncores = if mac { 10 } else { 12 };
@@ -966,14 +966,45 @@ fn screen_find(s: &Screen, needle: &str) -> Option<(usize, usize)> {
 }
 
 #[test]
+fn a_dev_build_has_its_bar_on_top_and_clicks_still_land() {
+    use crate::sys::Build;
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    s.resize(120, 40);
+    st.draw(&mut s);
+    let release_hits: Vec<(usize, usize)> = st.hits.items.iter().map(|h| (h.x, h.y)).collect();
+    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    assert!(!top.contains("DEV"), "a release has no bar");
+    st.build = Build { version: "0.3.0", dev: true, label: "main", bar: "main - 5abd27b - 2026-12-12 18:56 UTC" };
+    s.clear();
+    s.clipped = 0;
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    assert!(top.starts_with(" DEV  main - 5abd27b - 2026-12-12 18:56 UTC"), "{top:?}");
+    let amber = s.back[0].st.bg;
+    assert!(s.back[..s.w].iter().all(|c| c.st.bg == amber), "the whole row is the bar");
+    // the view sits a row lower, and so do its click targets
+    let dev_hits: Vec<(usize, usize)> = st.hits.items.iter().map(|h| (h.x, h.y)).collect();
+    assert!(!dev_hits.is_empty() && dev_hits.iter().all(|&(_, y)| y >= 1));
+    assert!(dev_hits.iter().any(|&(x, y)| release_hits.contains(&(x, y - 1))), "targets moved down with the view");
+    // too short a window keeps every row for the view
+    s.resize(120, 5);
+    st.draw(&mut s);
+    let top: String = s.back[..s.w].iter().map(|c| c.ch).collect();
+    assert!(!top.contains("DEV"));
+}
+
+#[test]
 fn help_banner_marks_a_dev_build_and_its_branch() {
     use crate::sys::Build;
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     let mut s = Screen::default();
     assert!(st.on_keys(b"?"));
-    let release = Build { version: "0.3.0", dev: false, label: "" };
-    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker" };
+    let release = Build { version: "0.3.0", dev: false, label: "", bar: "" };
+    let dev = Build { version: "0.3.0", dev: true, label: "fix/dev-marker", bar: "bar-text" };
     for (w, h) in [(160, 48), (120, 40), (40, 50), (56, 44)] {
         s.resize(w, h);
         // a release: the version alone, nothing under it
@@ -1008,13 +1039,15 @@ fn help_banner_marks_a_dev_build_and_its_branch() {
             // the wide banner: right-aligned under the version, which moved
             // left by the marker's width
             assert_eq!(lx + "fix/dev-marker".len(), x + "v0.3.0dev".len());
-            assert_eq!((x + 3, y), release_at);
+            // (its row moves: the dev bar holds the top row and the modal
+            // centres in what is left)
+            assert_eq!(x + 3, release_at.0);
         } else {
             assert_eq!(lx, x, "the compact banner: left-aligned text");
         }
     }
     // a long branch is cut to fit, with an ellipsis
-    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone" };
+    st.build = Build { version: "0.3.0", dev: true, label: "a-very-long-branch-name-for-a-phone", bar: "" };
     s.resize(40, 50);
     s.clear();
     s.clipped = 0;

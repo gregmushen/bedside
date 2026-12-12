@@ -92,6 +92,25 @@ pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64)
 }
 
 /// A rule across the screen on row y with a bold title: "── running 2 ───".
+/// The shortest window that still gets the dev bar: below it every row
+/// goes to the view.
+const DEV_BAR_MIN_H: usize = 6;
+
+/// A development build's bar over the top row (`branch - commit - time`,
+/// amber like Sheprd's worktree strip): moves the drawn frame and its
+/// click targets down a row, then writes the bar into row 0.
+fn dev_bar(s: &mut Screen, text: &str, hits: &mut Hits) {
+    let (w, h) = (s.w, s.h);
+    s.back.copy_within(0..(h - 1) * w, w);
+    for hit in &mut hits.items {
+        hit.y += 1;
+    }
+    let st = Style { fg: term::Ink::rgb(0x40, 0x2b, 0x08), bg: term::Ink::rgb(0xf6, 0xc4, 0x53), bold: false, dim: false };
+    s.repeat(0, 0, ' ', w, st);
+    let x = 1 + s.text(1, 0, "DEV", Style { bold: true, ..st }, w.saturating_sub(1)) + 2;
+    s.text(x.min(w), 0, text, st, w.saturating_sub(x));
+}
+
 pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
     let w = s.w;
     s.repeat(0, y, '─', w, Style::DIM);
@@ -100,6 +119,20 @@ pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
 
 impl State<'_> {
     pub(super) fn draw(&mut self, s: &mut Screen) {
+        // a development build gives its top row to the dev bar: the view is
+        // drawn a row shorter, then moved down under it
+        let bar = self.build.bar().filter(|_| s.h >= DEV_BAR_MIN_H && s.w >= 8);
+        if bar.is_some() {
+            s.h -= 1;
+        }
+        self.draw_frame(s);
+        if let Some(text) = bar {
+            s.h += 1;
+            dev_bar(s, text, &mut self.hits);
+        }
+    }
+
+    fn draw_frame(&mut self, s: &mut Screen) {
         // the palette and options this frame is drawn with: copied once, so
         // drawing borrows them while it changes the rest of the state
         let (th, o) = (*self.look.theme(), *self.look.opts());

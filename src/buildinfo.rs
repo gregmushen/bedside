@@ -41,6 +41,26 @@ pub fn label(git: Option<&GitState>, epoch: i64) -> String {
     git.and_then(|g| some(&g.branch).or_else(|| some(&g.sha))).unwrap_or_else(|| utc_minute(epoch))
 }
 
+/// A development build's bar: `branch - commit - time`, leaving out what
+/// is unknown (the label already is the commit or the time when there is
+/// no branch, so neither repeats).
+pub fn bar_text(label: &str, sha: Option<&str>, time: Option<i64>) -> String {
+    let mut parts = vec![clean(label)];
+    let mut add = |p: String| {
+        if !p.is_empty() && !parts.contains(&p) {
+            parts.push(p);
+        }
+    };
+    if let Some(s) = sha {
+        add(clean(s));
+    }
+    if let Some(t) = time {
+        add(utc_minute(t));
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" - ")
+}
+
 /// One line of printable text, at most LABEL_MAX characters.
 fn clean(s: &str) -> String {
     let s: String = s.trim().chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
@@ -128,5 +148,13 @@ mod tests {
         assert_eq!(utc_minute(951_782_400), "2000-02-29 00:00 UTC");
         assert_eq!(utc_minute(1_798_761_599), "2026-12-31 23:59 UTC");
         assert_eq!(utc_minute(-60), "1969-12-31 23:59 UTC");
+    }
+
+    #[test]
+    fn the_bar_is_branch_commit_time_without_repeats() {
+        assert_eq!(bar_text("main", Some("5abd27b"), Some(0)), "main - 5abd27b - 1970-01-01 00:00 UTC");
+        assert_eq!(bar_text("5abd27b", Some("5abd27b"), None), "5abd27b");
+        assert_eq!(bar_text("1970-01-01 00:00 UTC", None, Some(0)), "1970-01-01 00:00 UTC");
+        assert_eq!(bar_text("main", Some(" "), None), "main");
     }
 }
