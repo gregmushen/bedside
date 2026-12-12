@@ -67,6 +67,28 @@ impl Info {
         self.get("proto")?.trim().parse().ok()
     }
 
+    /// A stable id of the machine (`machine_id`, bedside after 0.3.0): a
+    /// lowercase hyphenated UUID that stays the same when the host is
+    /// renamed or reached under another name, so one machine is known as
+    /// one whatever a client calls it. It is the id Sheprd gives the
+    /// machine: the name-based UUID (version 5) of `sheprd-traces:` and the
+    /// machine's own id (Linux `/etc/machine-id`, macOS `IOPlatformUUID`,
+    /// Windows `MachineGuid`) in the OID namespace (docs/PROTOCOL.md, "Info
+    /// keys"). None from an older daemon, a machine without an id, or a
+    /// daemon with TCP authentication off, which sends it on the local
+    /// socket only.
+    ///
+    /// ```
+    /// use bedside_proto::info::Info;
+    ///
+    /// let info = Info::parse(b"host=nas\nmachine_id=e703c74a-317b-51a1-b5b2-c32f9879a681\n");
+    /// assert_eq!(info.machine_id(), Some("e703c74a-317b-51a1-b5b2-c32f9879a681"));
+    /// assert_eq!(Info::parse(b"host=nas\nmachine_id=\n").machine_id(), None);
+    /// ```
+    pub fn machine_id(&self) -> Option<&str> {
+        self.get("machine_id").map(str::trim).filter(|v| !v.is_empty())
+    }
+
     /// The daemon's bedside version (`version`), e.g. `0.3.0`; the same
     /// for a development build, whose `build` key says so
     /// ([`Info::dev_build`]).

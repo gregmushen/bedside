@@ -39,6 +39,16 @@ pub(super) fn disclose(setting: &str, s: Session, env: bool) -> bool {
     }
 }
 
+/// Whether the info carries `machine_id` to the session `s`: the local
+/// socket or pipe and every TCP client that authenticated with a token,
+/// encrypted or not; not a TCP client of a daemon with auth off. It names
+/// the machine, not a person, so it needs no `[api]` setting of its own
+/// (what [`disclose`] gives under "all", with `env`); with auth off anyone
+/// who can reach the port could read it.
+fn send_machine_id(s: Session) -> bool {
+    s.local || s.authenticated
+}
+
 /// A frame of type `ty` whose payload is the text `f` writes, through the
 /// reused buffer `buf`.
 fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut String)) {
@@ -389,6 +399,13 @@ impl Daemon<'_> {
             req::INFO => {
                 let at = proto::begin(out, resp::INFO);
                 out.extend_from_slice(&self.info);
+                if let Some(id) = &self.machine_id
+                    && send_machine_id(self.clients[ci].session())
+                {
+                    out.extend_from_slice(b"machine_id=");
+                    out.extend_from_slice(id.as_bytes());
+                    out.push(b'\n');
+                }
                 proto::end(out, at);
             }
             req::SUBSCRIBE => {
@@ -555,6 +572,8 @@ mod tests {
             let got: Vec<bool> = sessions.iter().map(|&s| disclose(setting, s, true)).collect();
             assert_eq!(got, env, "{setting} (proc_env)");
         }
+        // the machine id: everyone but TCP with auth off, whatever the settings
+        assert_eq!(sessions.map(send_machine_id), [true, false, true, true]);
     }
 
     /// A connection's [`Session`] comes from what it negotiated: TCP
@@ -892,8 +911,11 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (auth::resp::OK, &b"laptop"[..]));
         assert_eq!(d.clients[i].gate, Gate::Open);
         assert_eq!(d.clients[i].limit, MAX_REQ);
-        let (ty, _) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
+        // an authenticated TCP client gets the machine id
+        d.machine_id = Some("6f1c2b8e-0000-5000-8000-000000000001".into());
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
         assert_eq!(ty, resp::INFO);
+        assert_eq!(bedside_proto::info::Info::parse(&p).machine_id(), d.machine_id.as_deref());
         // a second challenge on the same connection is refused
         let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
@@ -991,6 +1013,18 @@ mod tests {
         assert!(d.tokens.is_none());
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.34");
         assert_eq!(hello(&mut d, i, &mut c), (Mode::Off, None));
+        // with auth off, TCP clients do not get the machine id; the local
+        // socket does
+        d.build_info();
+        d.machine_id = Some("6f1c2b8e-0000-5000-8000-000000000001".into());
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
+        assert_eq!(ty, resp::INFO);
+        let info = bedside_proto::info::Info::parse(&p);
+        assert!(info.proto().is_some() && info.machine_id().is_none(), "{info:?}");
+        let mut u = attach(&mut d);
+        let ui = d.clients.len() - 1;
+        let (_, p) = roundtrip(&mut d, ui, &mut u, &frame(req::INFO, b""));
+        assert_eq!(bedside_proto::info::Info::parse(&p).machine_id(), d.machine_id.as_deref());
     }
 
     #[cfg(feature = "net")]
@@ -1511,7 +1545,8 @@ mod tests {
                 d.read_client(i);
                 let (ty, body) = read_sealed(&mut d, i, &mut c, &mut ch);
                 assert_eq!(ty, resp::INFO);
-                assert_eq!(body, d.info);
+                // the info, then the machine id an authenticated client gets
+                assert!(body.starts_with(&d.info), "{:?}", String::from_utf8_lossy(&body));
                 let mut next = Vec::new();
                 ch.seal(&info, &mut next).unwrap();
                 let bad = match case {

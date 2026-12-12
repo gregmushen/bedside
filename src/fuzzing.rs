@@ -110,7 +110,7 @@ pub fn frames(data: &[u8]) {
             }
             resp::INFO => {
                 let i = proto::info::Info::parse(p);
-                let _ = (i.host(), i.proto(), i.interval(), i.serves_procs(), i.serves_agents(), i.tracks_jobs(), i.iter().count());
+                let _ = (i.host(), i.proto(), i.interval(), i.serves_procs(), i.serves_agents(), i.tracks_jobs(), i.machine_id(), i.iter().count());
             }
             _ => {}
         }

@@ -61,7 +61,8 @@
 //! (used, size and available space; [`Info::home_filesystem`] says which
 //! filesystem holds the home directory). [`Info`] reads the host's
 //! description the same way: [`Info::cores`], [`Info::boot`],
-//! [`Info::os`], [`Info::filesystems`], [`Info::interval_duration`].
+//! [`Info::os`], [`Info::filesystems`], [`Info::interval_duration`], and
+//! [`Info::machine_id`], one id for the machine whatever it is called.
 //!
 //! Times are Unix seconds in the protocol; a live sample's also has its
 //! milliseconds ([`Sample::time_ms`]) from a daemon after bedside 0.3.0,
