@@ -52,7 +52,12 @@ impl App<'_> {
         term::install_signals(wake_w.as_raw_fd());
         self.wake = wake_w.try_clone().ok();
         self.connect_host();
-        let mut next_local_ns = sys::mono_ns() + 300_000_000;
+        let mut next_local_ns = 0;
+        let mut had_local = false;
+        // the first local sample's process scan (slow when cold) waits until
+        // its numbers are on screen
+        let mut first_local = false;
+        let mut panels_due = false;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
         // a live sample held back by the update_ms limit, drawn at this time
@@ -123,6 +128,11 @@ impl App<'_> {
                     held_ns = 0;
                 }
                 dirty = false;
+                if std::mem::take(&mut panels_due) {
+                    self.st.local_panels();
+                    dirty = true;
+                    continue; // and draw them at once
+                }
             }
             // ask for what the frame just drawn shows (the drawing decides
             // which boxes are on screen) before waiting: right after connecting
@@ -165,6 +175,13 @@ impl App<'_> {
                 f.set_sub(sub, self.st.look.opts(), self.st.privacy);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
+            }
+            // local sampling just started (no daemon): the first values
+            // with rates come from a short first interval, not a full one
+            if self.st.local.is_some() != had_local {
+                had_local = self.st.local.is_some();
+                next_local_ns = sys::mono_ns() + FIRST_LOCAL_NS;
+                first_local = had_local;
             }
             if self.st.local.is_some() {
                 let now = sys::mono_ns();
@@ -282,8 +299,9 @@ impl App<'_> {
                 self.connect_host();
                 dirty = true;
             }
-            if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
-                self.st.local_sample();
+            if had_local && self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
+                panels_due = std::mem::take(&mut first_local);
+                self.st.local_sample(!panels_due);
                 let step_ns = if self.st.look.opts().update_ms > 0 {
                     self.st.look.opts().update_ms as u64 * 1_000_000
                 } else {
@@ -333,7 +351,7 @@ impl App<'_> {
             let lists = st.show_jobs || st.show_agents;
             while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
                 if st.local.is_some() {
-                    st.local_sample();
+                    st.local_sample(true);
                     if st.live_n - n0 < 2 || lists {
                         std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
                     }
@@ -488,6 +506,11 @@ pub(super) fn os_dark() -> Option<bool> {
 pub(super) fn os_dark() -> Option<bool> {
     None
 }
+
+/// Local sampling (no daemon): the first sample after the one that primes
+/// the rate counters, soon, so the first frame with numbers is not a whole
+/// interval away.
+const FIRST_LOCAL_NS: u64 = 100_000_000;
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
