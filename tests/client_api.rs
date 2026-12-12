@@ -277,15 +277,30 @@ fn requests_while_subscribed() {
     assert!(times.len() >= 5, "{times:?}");
     assert!(times.windows(2).all(|w| w[0] < w[1]), "samples in order, none repeated: {times:?}");
 
-    // a request blocked in another thread is cancelled with the connection
+    // a request blocked in another thread is cancelled with the connection.
+    // The thread asks until a request fails (no fixed count: a fast daemon
+    // could answer them all before the cancel lands), and says when the
+    // first answer came, so the cancel finds the loop running: in a
+    // request or between two, every call after it fails. The deadline
+    // only keeps a lost cancel from hanging the test.
     live.set_timeout(None);
     let h = live.cancel_handle().unwrap();
+    let (running, started) = std::sync::mpsc::channel();
     let t = std::thread::spawn(move || {
         // a big history answer keeps the request busy for a moment
         let t = now();
-        (0..1000).find_map(|_| live.history(t - 86400, t, 1, &["cpu"]).err())
+        let until = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < until {
+            let r = live.history(t - 86400, t, 1, &["cpu"]);
+            let _ = running.send(());
+            if let Err(e) = r {
+                return Some(e);
+            }
+        }
+        None
     });
-    std::thread::sleep(Duration::from_millis(50));
+    started.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
     h.cancel().unwrap();
     let e = t.join().unwrap();
     assert!(matches!(e, Some(ConnError::Closed) | Some(ConnError::Io(_))), "{e:?}");
@@ -397,3 +412,4 @@ fn storage_settings_over_the_socket_not_tcp() {
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
 }
+
