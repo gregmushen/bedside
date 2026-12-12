@@ -18,7 +18,10 @@ It has these views:
   in the `?` overlay, docs/STORAGE.md).
 
 `?` over any view lists the keys of that view and the options, which are
-saved to `[btop]` in the config file as you change them.
+saved to `[btop]` in the config file as you change them. Its banner shows
+the version; a development build shows `v0.3.0dev`, `dev` in the theme's
+highlight colour, with the branch it was built from under it (docs/CLI.md,
+`--version`).
 
 ## Keys
 

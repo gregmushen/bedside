@@ -47,6 +47,18 @@ Every command except `import-btop` and `macos-helper` also accepts
 file:PATH|env:VAR` (the token for that `--host`, else its `[hosts]`
 entry's).
 
+`bedside --version` prints `bedside 0.3.0`, with `(without …)` naming any
+Cargo features the build leaves out. A development build (built from a git
+checkout that is not at the release tag; INSTALL.md, "Build from source")
+prints `bedside 0.3.0dev`, `dev` in colour on a terminal unless `NO_COLOR`
+is set, and the branch it was built from on the next line (the commit on a
+detached HEAD, else the build time):
+
+```
+bedside 0.3.0dev
+dev-build-version
+```
+
 `--since` and `--until` accept `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a
 local time such as `2026-12-01` or `"2026-12-01 08:00"`.
 

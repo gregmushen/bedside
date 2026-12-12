@@ -1,6 +1,7 @@
 //! The `?` help and options overlay.
 
 use super::*;
+use crate::sys::Build;
 
 pub(crate) const HELP_OPT_COUNT: usize = 16;
 
@@ -100,21 +101,32 @@ const LOGO_GLYPHS: [(char, [&str; 8]); 5] = [
     ('i', ["..", "##", "..", "##", "##", "##", "##", "##"]),
 ];
 
-/// Rows of the help banner: a margin, the half-block art, the version and a
-/// margin above the lists.
-const BANNER_H: usize = 7;
+/// Rows of the help banner: a margin, the half-block art, the version (and a
+/// development build's label under it) and a margin above the lists.
+fn banner_h(b: &Build) -> usize {
+    7 + usize::from(b.label().is_some())
+}
 /// Columns of the help banner: bed, gap, wordmark.
 const BANNER_W: usize = 16 + 3 + 38;
-/// Rows and columns of the compact banner for phone widths: the bed with the
-/// name and version as text beside it.
+/// Rows of the compact banner for phone widths: the bed with the name,
+/// version and label as text beside it.
 const BANNER_SMALL_H: usize = 6;
-const BANNER_SMALL_W: usize = 16 + 2 + 8;
+/// Columns of the compact banner: bed, gap, text.
+fn banner_small_w(b: &Build) -> usize {
+    16 + 2 + small_text_w(b)
+}
+/// The compact banner's text: `bedside`, the version, and up to 16 columns
+/// of the label.
+fn small_text_w(b: &Build) -> usize {
+    let ver = 1 + b.version_text().len();
+    8.max(ver).max(b.label().map_or(0, |l| ulen(l).min(16)))
+}
 
 /// The bedside banner at the top of the `?` overlay, like btop's logo: the
 /// bed icon and the name in pixel letters shaded orange to blue, the version
 /// under the name's right end. `small` keeps the bed and puts the name and
 /// version beside it as text, for phone widths.
-fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
+fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool, build: &Build) {
     const WOOD: (u8, u8, u8) = (0xef, 0x8f, 0x2a);
     const BLUE: (u8, u8, u8) = (0x4d, 0x86, 0xf0);
     let ink = |(r, g, b): (u8, u8, u8)| Ink::rgb(r, g, b);
@@ -147,7 +159,7 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
         }
         x0 += g[0].len() + 1;
     }
-    let left = (rg.r.w - if small { BANNER_SMALL_W } else { BANNER_W }) / 2;
+    let left = (rg.r.w - if small { banner_small_w(build) } else { BANNER_W }) / 2;
     for (cy, pair) in px.chunks(2).enumerate() {
         for (x, (&top, &bot)) in pair[0].iter().zip(&pair[1]).enumerate() {
             let (ch, fg, cbg) = match (top, bot) {
@@ -159,12 +171,24 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool) {
             rg.put(s, left + x, 1 + cy, ch, Style { fg, bg: cbg, bold: false, dim: false });
         }
     }
-    let ver = sf!(24, "v{}", crate::sys::VERSION);
+    // `v0.3.0`, or `v0.3.0dev` with `dev` in the theme's highlight and the
+    // branch (commit, build time) under it
+    let ver = sf!(24, "v{}", build.version);
+    let mark = if build.dev { Build::DEV_MARK } else { "" };
+    let (x, y) = if small { (left + 18, 3) } else { (left + BANNER_W - ulen(&ver) - mark.len(), 5) };
     if small {
-        rg.text(s, left + 18, 2, "bedside", Style { bold: true, ..rg.cx.title_st() });
-        rg.text(s, left + 18, 3, &ver, rg.cx.gtext());
-    } else {
-        rg.text_r(s, left + BANNER_W, 5, &ver, rg.cx.gtext());
+        rg.text(s, x, 2, "bedside", Style { bold: true, ..rg.cx.title_st() });
+    }
+    let n = rg.text(s, x, y, &ver, rg.cx.gtext());
+    rg.text(s, x + n, y, mark, rg.cx.hi_st());
+    if let Some(l) = build.label() {
+        let dim = Style { dim: true, ..rg.cx.gtext() };
+        let fit = |w: usize| if ulen(l) > w { format!("{}…", cut(l, w - 1)) } else { l.to_string() };
+        if small {
+            rg.text(s, x, y + 1, &fit(small_text_w(build)), dim);
+        } else {
+            rg.text_r(s, left + BANNER_W, y + 1, &fit(BANNER_W - 19), dim);
+        }
     }
 }
 
@@ -184,9 +208,10 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     // the banner only when it fits beside a full list of options; a compact
     // one (bed and plain name) on phone widths
     let room = |w: usize, h: usize| mw >= w + 2 && s.h.saturating_sub(2) >= want_h + h;
-    let banner = if room(BANNER_W, BANNER_H) {
-        Some((BANNER_H, false))
-    } else if room(BANNER_SMALL_W, BANNER_SMALL_H) {
+    let build = &st.build;
+    let banner = if room(BANNER_W, banner_h(build)) {
+        Some((banner_h(build), false))
+    } else if room(banner_small_w(build), BANNER_SMALL_H) {
         Some((BANNER_SMALL_H, true))
     } else {
         None
@@ -204,7 +229,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     }
     let mut in_ = cx.reg(r).sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
     if let Some((bh, small)) = banner {
-        draw_banner(s, in_.sub(0, 0, in_.r.w, bh), bg, small);
+        draw_banner(s, in_.sub(0, 0, in_.r.w, bh), bg, small, build);
         in_ = in_.sub(0, bh, in_.r.w, in_.r.h - bh);
     }
     if in_.r.w < 10 || in_.r.h < 4 {

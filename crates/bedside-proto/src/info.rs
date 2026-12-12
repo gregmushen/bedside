@@ -67,6 +67,33 @@ impl Info {
         self.get("proto")?.trim().parse().ok()
     }
 
+    /// The daemon's bedside version (`version`), e.g. `0.3.0`; the same
+    /// for a development build, whose `build` key says so
+    /// ([`Info::dev_build`]).
+    pub fn version(&self) -> Option<&str> {
+        self.get("version")
+    }
+
+    /// Some when the daemon is a development build (`build=dev LABEL`,
+    /// bedside after 0.3.0): its label, the branch, commit or build time it
+    /// was built from (empty if it gave none). None for a release, which
+    /// sends no `build` key.
+    ///
+    /// ```
+    /// use bedside_proto::info::Info;
+    ///
+    /// assert_eq!(Info::parse(b"version=0.3.0\nbuild=dev main\n").dev_build(), Some("main"));
+    /// assert_eq!(Info::parse(b"version=0.3.0\n").dev_build(), None);
+    /// ```
+    pub fn dev_build(&self) -> Option<&str> {
+        let b = self.get("build")?.trim();
+        let rest = b.strip_prefix("dev")?;
+        if rest.is_empty() {
+            return Some("");
+        }
+        rest.strip_prefix(' ').map(str::trim)
+    }
+
     /// Raw sampling interval in seconds (`interval`).
     pub fn interval(&self) -> Option<f64> {
         self.num("interval")
@@ -382,6 +409,17 @@ mod tests {
         assert!(!Info::parse(b"listening=0\n").serves_listening());
         assert_eq!(Info::parse(b""), Info::default());
         assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
+    }
+
+    #[test]
+    fn version_and_dev_build() {
+        let i = Info::parse(b"version=0.3.0\nbuild=dev fix/x y\n");
+        assert_eq!((i.version(), i.dev_build()), (Some("0.3.0"), Some("fix/x y")));
+        assert_eq!(Info::parse(b"build=dev\n").dev_build(), Some(""));
+        // a release sends no build key; other values are not dev builds
+        for b in [&b"version=0.3.0\n"[..], b"build=release\n", b"build=devel\n"] {
+            assert_eq!(Info::parse(b).dev_build(), None);
+        }
     }
 
     #[test]

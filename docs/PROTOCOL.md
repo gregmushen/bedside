@@ -861,6 +861,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | bedside version |
+| `build` | `dev main` | only from a development build (bedside after 0.3.0; built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
 | `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | sampling interval, seconds; a fraction (`0.25`) when the daemon samples more than once a second (bedside after 0.3.0), whose store still keeps one sample a second |
