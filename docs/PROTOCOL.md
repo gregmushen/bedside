@@ -366,7 +366,7 @@ or newlines:
 |-----|---------|
 | `state` | `active` or `cleared` |
 | `rule` | the rule's name (`[alerts.rules]`) |
-| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`), a job that ended (`jobs.<lease>`) |
+| `subject` | what it fired on: a series (`cpu`, `t.cpu`), a percentage (`fs.root.free%`), `host.<name>.up`, `agents.cost.today` or `agents.<kind>.cost.today`, a waiting session (`agents.<kind>.<first 8 characters of its id>`; `agents.<kind>` to a client that does not get agent details, see below), a job that ended (`jobs.<lease>`) |
 | `since` | when it fired, Unix seconds (a job's: when the job started) |
 | `until` | when it cleared (cleared alerts only; a job's: when it ended) |
 | `value` | the value that fired it (a waiting session's: seconds waited; a job's: its run time in seconds) |
@@ -374,6 +374,12 @@ or newlines:
 | `limit`, `op` | the rule's limit and comparison (`>`, `>=`, `<`, `<=`); neither for a job |
 | `msg` | one line describing it |
 | `notified` | `1` when its firing was notified (desktop or command); absent: not |
+
+A waiting session's message names its place and title ("claude session
+in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
+client that `[api] agent_details` keeps the details from (as for `g`,
+below) the subject is `agents.<kind>` and the message "claude session
+waiting for input for 2m".
 
 ```
 t=1797069060
@@ -467,9 +473,15 @@ A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `mem` is resident memory (Linux `statm` resident pages; macOS
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
-and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
-(`"none"` never sends it): command lines can carry secrets, and a TCP client
-may be unauthenticated (auth off). More columns may be appended; clients must ignore
+and is sent where `[api] proc_args` allows: by default (`"auto"`) to
+local clients and to TCP clients that authenticated with a token over an
+encrypted session ([Encryption](#encryption)), and to no other TCP
+client; `"local"`, `"all"` and `"none"` as their names say
+(docs/CONFIG.md has the table). Command lines can carry secrets, so they
+do not cross a network in the clear or go to a client that has not
+authenticated unless the owner chose `"all"`. What counts is the session
+the connection set up: a plain client of an `encrypt = "on"` daemon is
+not encrypted. More columns may be appended; clients must ignore
 them.
 
 ### Listening sockets (`t` → `T`)
@@ -499,8 +511,8 @@ unreadable=0          processes whose sockets could not be listed
 more=12               rows left out past the limit (only then)
 source=procfs         procfs (Linux), libproc (macOS, the daemon's user), helper (macOS,
                       every user, through the root helper), iphlpapi (Windows)
-env=sent              only when the request named variables: sent, withheld (a TCP
-                      client, or proc_args = "none"), unsupported (Windows)
+env=sent              only when the request named variables: sent, withheld (not to
+                      this client: [api] proc_env), unsupported (Windows)
 
 proto  addr  port  pid  ppid  uid  name  args  env
 ```
@@ -513,16 +525,16 @@ proto  addr  port  pid  ppid  uid  name  args  env
   `-` when not known. A socket several processes share (inherited across
   `fork`) is one row per process.
 - `args`: the command line, at most 512 bytes; the same rule as for `p`
-  (`[api] proc_args`): sent to local clients only by default, `-` when
-  withheld.
+  (`[api] proc_args`), `-` when withheld.
 - `env`: only in answers with `env=sent`: the named variables the process
   has, in the order asked, as `NAME=value` separated by spaces; in each
   value `%`, spaces and ASCII control characters are `%XX` (hex), and a
   value is at most 1024 bytes (cut on a character boundary; bytes that
   are not UTF-8 become U+FFFD). Empty: none of them set; `-`: the
-  environment could not be read. Environments are sent to local clients
-  under the same `[api] proc_args` rule as command lines, but never to
-  TCP clients, whatever it says. Linux reads `/proc/<pid>/environ`
+  environment could not be read. Environments are sent where `[api]
+  proc_env` allows, which has the values of `proc_args` and the same
+  default (local clients, and authenticated encrypted TCP clients), except
+  that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
   helper only the daemon's own row has one; the helper (its `E` query)
@@ -802,8 +814,10 @@ included), `kinds` (agents with logs on the host), and:
   (its agents files are a newer build's format, FORMAT.md); it counts
   from scratch in memory.
 
-Details are sent to Unix-socket clients and withheld from TCP clients
-unless `[api] agent_details = "all"`; `"none"` withholds them from both.
+Details are sent where `[api] agent_details` allows (the values and
+default of `proc_args`, above: local clients, and TCP clients that
+authenticated over an encrypted session); `"none"` withholds them from
+every client. The same rule covers the agents `j` links onto jobs.
 Flag 1 withholds them for this request (the TUI's privacy levels).
 A daemon with tracking off answers `E` `NoAgents`.
 

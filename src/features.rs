@@ -240,7 +240,7 @@ mod alerts_off {
         pub fn tick(&mut self, _t: i64, _reg: &crate::series::Registry, _s: &crate::series::Sample, _feeds: super::AlertFeeds<'_>) {
             match *self {}
         }
-        pub fn write_answer(&self, _out: &mut String, _now: i64) {
+        pub fn write_answer(&self, _out: &mut String, _now: i64, _details: bool) {
             match *self {}
         }
         pub fn shutdown(&mut self) {

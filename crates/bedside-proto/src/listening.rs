@@ -61,7 +61,8 @@ pub fn valid_env_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_ENV_NAME && name.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
 }
 
-/// A `t` request frame. With `env` names, local clients also get those
+/// A `t` request frame. With `env` names, clients the daemon's `[api]
+/// proc_env` allows (by default local ones) also get those
 /// environment variables of each process ([`Listener::env`]); without,
 /// the frame has no payload, as before. Names that are not
 /// [`valid_env_name`]s are left out, and names past [`MAX_ENV_NAMES`].
@@ -121,8 +122,9 @@ pub enum EnvStatus {
     /// read where the daemon could (`env=sent`): [`Listener::env`] is None
     /// for a process whose environment it could not read
     Sent,
-    /// withheld from this client (`env=withheld`): a TCP client, or a
-    /// daemon with `[api] proc_args = "none"`
+    /// withheld from this client (`env=withheld`): the daemon's `[api]
+    /// proc_env` keeps them from it (by default: a TCP client that did not
+    /// authenticate over an encrypted session)
     Withheld,
     /// the daemon's OS gives no other process's environment
     /// (`env=unsupported`: Windows), or a value this crate does not know
@@ -235,9 +237,9 @@ pub struct Listener {
     /// the process's name (empty: not known)
     pub name: String,
     /// its command line, arguments joined by spaces (at most
-    /// [`MAX_ARGS`] bytes); None when the daemon withholds it, as it does
-    /// from TCP clients unless `[api] proc_args = "all"`, or could not read
-    /// it
+    /// [`MAX_ARGS`] bytes); None when the daemon withholds it (`[api]
+    /// proc_args`; by default from TCP clients that did not authenticate
+    /// over an encrypted session), or could not read it
     pub args: Option<String>,
     /// the environment variables the request named that the process has,
     /// as (name, value) in the order asked, each value at most

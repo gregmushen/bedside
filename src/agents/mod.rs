@@ -1323,7 +1323,7 @@ impl Tracker {
     /// The JSON answer to `g`: live sessions, today's totals per kind, plan
     /// limits, the last hour's tokens per minute and (since > 0) the per-day
     /// table from that time. `details`: session ids, paths, branches and
-    /// titles are included (the Unix socket, or `agent_details = "all"`).
+    /// titles are included (`[api] agent_details` allows them to this client).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
         self.write_json_with_jobs(out, now, since, details, &[], 0, 0);
     }

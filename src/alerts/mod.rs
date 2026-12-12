@@ -156,7 +156,7 @@ pub fn fmt_dur(s: i64) -> String {
 fn fire_msg(r: &Rule, subject: &str, v: f64, about: Option<&str>) -> String {
     let dur = if r.for_s > 0 { format!(" for {}", fmt_dur(r.for_s)) } else { String::new() };
     match &r.source {
-        Source::AgentWaiting(_) => format!("{} waiting for input for {}", about.unwrap_or(subject), fmt_dur(v.max(0.0) as i64)),
+        Source::AgentWaiting(_) => format!("{}{WAITING_FOR}{}", about.unwrap_or(subject), fmt_dur(v.max(0.0) as i64)),
         Source::Host(_) => format!("{} is not answering{dur}", subject.trim_start_matches("host.").trim_end_matches(".up")),
         Source::AgentCost(_) => format!("{subject} ${} {} ${}", fmt_num(v), r.op.name(), fmt_num(r.limit)),
         _ => format!("{subject} {} {} {}{dur}", fmt_num(v), r.op.name(), fmt_num(r.limit)),
@@ -817,13 +817,23 @@ impl Engine {
     }
 
     /// The `W` answer: the time, the active alerts, the cleared ones.
-    pub fn write_answer(&self, out: &mut String, now: i64) {
+    /// Without `details` (`[api] agent_details` keeps them from this
+    /// client) a waiting session's id, place and title are left out.
+    pub fn write_answer(&self, out: &mut String, now: i64, details: bool) {
         let _ = writeln!(out, "t={now}");
-        self.write_list(out);
+        self.write_list(out, details);
     }
 
-    fn write_list(&self, out: &mut String) {
+    fn write_list(&self, out: &mut String, details: bool) {
         for a in self.active().iter().chain(self.history.iter()) {
+            let redacted;
+            let a = match (details, without_details(a)) {
+                (false, Some(r)) => {
+                    redacted = r;
+                    &redacted
+                }
+                _ => a,
+            };
             if a.rule.len() + a.subject.len() + a.msg.len() > 3 * MAX_TEXT {
                 let mut b = a.clone();
                 for s in [&mut b.rule, &mut b.subject, &mut b.msg] {
@@ -839,7 +849,7 @@ impl Engine {
 
     fn save(&mut self) {
         let mut s = String::from(HEADER);
-        self.write_list(&mut s);
+        self.write_list(&mut s, true);
         match sys::write_atomic(&self.dir, FILE, s.as_bytes()) {
             Ok(()) => self.dirty = false,
             Err(e) => {
@@ -915,6 +925,22 @@ fn parse_rules(cfg: &Config) -> Vec<RuleState> {
 /// `agents.KIND.SESSION` (the session id's first 8 characters).
 fn waiting_subject(w: &AgentWaiting) -> String {
     format!("agents.{}.{}", w.kind, sys::str_prefix(&w.session, 8))
+}
+
+/// What follows a waiting session's description in its messages.
+const WAITING_FOR: &str = " waiting for input for ";
+
+/// An `agents.waiting` alert without the session's details: subject
+/// `agents.KIND`, and "KIND session waiting for input for 5m" in place of
+/// the place and title (cleared: and of the subject). None: not such an
+/// alert (one of a rule since removed is told by its subject and message).
+fn without_details(a: &Alert) -> Option<Alert> {
+    let mut parts = a.subject.split('.');
+    let (Some("agents"), Some(kind), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
+    let at = a.msg.find(WAITING_FOR)?;
+    let subject = format!("agents.{kind}");
+    let msg = format!("{kind} session{}", &a.msg[at..]).replace(&a.subject, &subject);
+    Some(Alert { subject, msg, ..a.clone() })
 }
 
 /// "claude session in bedside/wt1 (fix the flake)".
@@ -1096,10 +1122,12 @@ pub fn fuzz_input(data: &[u8], dir: &std::path::Path) {
     s.reset(reg.count(), t);
     s.set_f(0, 10, 95.0);
     e.tick(t, &reg, &s, AlertFeeds::default());
-    let mut ans = String::new();
-    e.write_answer(&mut ans, t);
     let n = e.active().len() + e.history.len();
-    assert_eq!(wire::parse(ans.as_bytes()).list.len(), n, "{ans}");
+    for details in [true, false] {
+        let mut ans = String::new();
+        e.write_answer(&mut ans, t, details);
+        assert_eq!(wire::parse(ans.as_bytes()).list.len(), n, "{ans}");
+    }
     e.shutdown();
     let back = std::fs::read_to_string(dir.join(FILE)).expect("written");
     assert_eq!(read_alerts(&back).len(), n, "{back}");

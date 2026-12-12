@@ -1,5 +1,6 @@
 //! Connections: the listeners, each client's buffered input and output,
 //! and the limits that keep one client from holding up the rest.
+use super::api::Peer;
 use super::{Daemon, MAX_OUT, MAX_REQ};
 use crate::auth::{self, Mode};
 use crate::proto::{self, resp};
@@ -170,6 +171,24 @@ impl Client {
             #[cfg(feature = "encrypt")]
             caps: None,
         }
+    }
+
+    /// Who this client is to the `[api]` disclosure settings: from the
+    /// session it negotiated (an `encrypt = "on"` daemon serving a plain
+    /// client sees [`Peer::Authed`]).
+    pub(super) fn peer(&self) -> Peer {
+        if !self.tcp {
+            return Peer::Local;
+        }
+        // a token name is set only by a successful handshake (`A`/`X`)
+        if self.user.is_empty() || self.gate != Gate::Open {
+            return Peer::Open;
+        }
+        #[cfg(feature = "encrypt")]
+        if self.sec.is_some() {
+            return Peer::Secure;
+        }
+        Peer::Authed
     }
 
     /// A TCP client must authenticate first unless auth is off; only the

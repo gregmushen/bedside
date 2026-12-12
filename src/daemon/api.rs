@@ -9,13 +9,42 @@ use crate::proto::{self, check_query, req, resp};
 use crate::{elog, procs, sys};
 use std::net::{IpAddr, Ipv4Addr};
 
-/// A `[api] proc_args` / `agent_details` setting: "all", "none", or
-/// "local" (the default: the Unix socket only, not TCP clients).
-fn disclose(setting: &str, tcp: bool) -> bool {
+/// Who is at the other end of a connection, as the `[api]` disclosure
+/// settings (`proc_args`, `proc_env`, `agent_details`) see it: from the
+/// session the connection actually negotiated, not from the config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Peer {
+    /// the local socket or named pipe (the CLI, the TUI, `connect --stdio`)
+    Local,
+    /// TCP without a token (`auth = "off"`)
+    Open,
+    /// TCP, authenticated with a token (the HMAC handshake), in the clear
+    Authed,
+    /// TCP, authenticated with a token over an encrypted (Noise) session
+    Secure,
+}
+
+/// Whether a `[api] proc_args` / `agent_details` setting gives `peer` the
+/// details: "auto" (the default) to local clients and to authenticated,
+/// encrypted TCP clients; "local" to local clients; "all" to everyone;
+/// "none" to no one. An unknown value (the config refuses them) is "auto".
+pub(super) fn disclose(setting: &str, peer: Peer) -> bool {
     match setting {
         "all" => true,
         "none" => false,
-        _ => !tcp,
+        "local" => peer == Peer::Local,
+        _ => matches!(peer, Peer::Local | Peer::Secure),
+    }
+}
+
+/// Whether `[api] proc_env` gives `peer` the environment variables it
+/// names: as [`disclose`], except that "all" still keeps them from a
+/// client that has not authenticated (`auth = "off"`): environments hold
+/// secrets more often than command lines do.
+pub(super) fn disclose_env(setting: &str, peer: Peer) -> bool {
+    match setting {
+        "all" => peer != Peer::Open,
+        _ => disclose(setting, peer),
     }
 }
 
@@ -147,7 +176,7 @@ impl Daemon<'_> {
     /// Answer a process request. A cold start (nobody asked in the last
     /// 10 s) scans once and answers without rates (window=0); clients ask
     /// again a second later. The daemon never sleeps for a client.
-    fn answer_procs(&mut self, tcp: bool, payload: &[u8], out: &mut Vec<u8>) {
+    fn answer_procs(&mut self, peer: Peer, payload: &[u8], out: &mut Vec<u8>) {
         let mut r = Reader::new(payload);
         let kraw = r.byte().unwrap_or(0);
         let n = r.u16le().unwrap_or(20);
@@ -169,7 +198,7 @@ impl Daemon<'_> {
             self.procs.scan(now, mean);
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
-        let args = disclose(&self.cfg.proc_args, tcp);
+        let args = disclose(&self.cfg.proc_args, peer);
         text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write(s, procs::Opts { key, n: (n as usize).max(1), args }));
     }
 
@@ -397,7 +426,7 @@ impl Daemon<'_> {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let groups = r.byte().unwrap_or(0) & proto::JOBS_GROUPS != 0;
-                let details = disclose(&self.cfg.agent_details, self.clients[ci].tcp);
+                let details = disclose(&self.cfg.agent_details, self.clients[ci].peer());
                 text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &mut self.jobs {
                     Some(j) => {
                         let links = crate::links::agents_for_jobs(self.agents.as_mut(), j, sys::now(), details);
@@ -416,15 +445,15 @@ impl Daemon<'_> {
                 proto::encode_result_compact(out, &j.series(key), None);
             }
             req::PROCS => {
-                let tcp = self.clients[ci].tcp;
-                self.answer_procs(tcp, payload, out);
+                let peer = self.clients[ci].peer();
+                self.answer_procs(peer, payload, out);
             }
             req::AGENTS => {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let flags = r.byte().unwrap_or(0);
                 let days = r.u16le().unwrap_or(0);
-                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
+                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].peer());
                 let jlinks = crate::links::jobs_for_agents(self.jobs.as_ref());
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
                 text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags, days));
@@ -437,11 +466,11 @@ impl Daemon<'_> {
                 });
             }
             req::LISTENING => {
-                let tcp = self.clients[ci].tcp;
-                let args = disclose(&self.cfg.proc_args, tcp);
+                let peer = self.clients[ci].peer();
+                let args = disclose(&self.cfg.proc_args, peer);
                 let names = proto::listening::decode_request(payload).map_err(|_| "Corrupt")?;
-                // environments as command lines, but never over TCP
-                let env_ok = args && !tcp;
+                // only the variables asked for, where proc_env allows
+                let env_ok = disclose_env(&self.cfg.proc_env, peer);
                 let got = self.listening.collect_with(args, if env_ok { &names } else { &[] });
                 let mut l = got.map_err(|e| {
                     elog!("listening sockets: {e}");
@@ -467,7 +496,9 @@ impl Daemon<'_> {
             }
             req::ALERTS => {
                 let a = self.alerts.as_ref().ok_or(proto::err::NO_ALERTS)?;
-                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now()));
+                // waiting sessions' places and titles as agent details
+                let details = disclose(&self.cfg.agent_details, self.clients[ci].peer());
+                text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now(), details));
             }
             _ => return Err("UnknownRequest"),
         }
@@ -485,6 +516,49 @@ mod tests {
     use std::io::{Read, Write};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// The disclosure rule: "auto" gives the details to local clients and
+    /// to authenticated, encrypted TCP clients; "local", "all" and "none"
+    /// keep their meaning; environments never go to a client that has not
+    /// authenticated.
+    #[test]
+    fn disclosure_by_setting_and_session() {
+        use Peer::*;
+        let peers = [Local, Open, Authed, Secure];
+        for (setting, want) in [
+            ("auto", [true, false, false, true]),
+            ("local", [true, false, false, false]),
+            ("all", [true, true, true, true]),
+            ("none", [false, false, false, false]),
+            // refused by the config; the safe reading if it got here
+            ("bogus", [true, false, false, true]),
+        ] {
+            let got: Vec<bool> = peers.iter().map(|&p| disclose(setting, p)).collect();
+            assert_eq!(got, want, "{setting}");
+        }
+        for (setting, want) in
+            [("auto", [true, false, false, true]), ("local", [true, false, false, false]), ("all", [true, false, true, true]), ("none", [false; 4])]
+        {
+            let got: Vec<bool> = peers.iter().map(|&p| disclose_env(setting, p)).collect();
+            assert_eq!(got, want, "proc_env {setting}");
+        }
+    }
+
+    /// A connection's [`Peer`] comes from its session: TCP without a
+    /// token, after the plain handshake, and (with `encrypt`) after `x`.
+    #[test]
+    fn peer_follows_the_session() {
+        let (_root, cfg) = test_cfg("dpeer");
+        let mut d = test_daemon(&cfg);
+        let _c = attach(&mut d);
+        assert_eq!(d.clients[0].peer(), Peer::Local);
+        d.clients[0].tcp = true;
+        assert_eq!(d.clients[0].peer(), Peer::Open);
+        d.clients[0].user = "laptop".into();
+        assert_eq!(d.clients[0].peer(), Peer::Authed);
+        d.clients[0].gate = Gate::Pending;
+        assert_eq!(d.clients[0].peer(), Peer::Open, "not through the gate");
+    }
 
     /// `p` scans on demand (rates on a later request), falls back to cpu for
     /// an unknown key, sends command lines only where proc_args allows; `n`
@@ -566,7 +640,8 @@ mod tests {
             assert_eq!(me.args.is_some(), want_args, "{proc_args} tcp={tcp}");
             assert!(!me.name.is_empty());
             assert_eq!((ls.env, me.env.as_ref()), (proto::listening::EnvStatus::NotAsked, None));
-            // environment variables: as command lines, but never over TCP
+            // environment variables (proc_env = "auto"): local clients
+            // only here (the TCP client has not authenticated)
             let mut b = Vec::new();
             proto::listening::encode_request(&mut b, &["PATH"]);
             c.write_all(&b).unwrap();
@@ -575,7 +650,7 @@ mod tests {
             assert_eq!(ty, resp::LISTENING, "{}", String::from_utf8_lossy(&body));
             let ls = proto::listening::parse(&body).unwrap();
             let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id())).expect("our listener");
-            let want_env = want_args && !tcp;
+            let want_env = !tcp;
             use proto::listening::EnvStatus;
             let want = if !want_env {
                 EnvStatus::Withheld

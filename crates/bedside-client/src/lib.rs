@@ -507,8 +507,9 @@ impl Client {
     /// The host's listening sockets: each TCP socket in the listen state
     /// and each unconnected UDP socket, with the process holding it
     /// (docs/PROTOCOL.md, "Listening sockets"). Command lines
-    /// ([`Listener::args`]) come over the local socket only, unless the
-    /// daemon's `[api] proc_args` says otherwise.
+    /// ([`Listener::args`]) come where the daemon's `[api] proc_args`
+    /// allows: by default to local clients and to TCP clients
+    /// authenticated over an encrypted session.
     ///
     /// A daemon older than this request answers
     /// [`ServerError::UnknownRequest`]; [`Info::serves_listening`] tells

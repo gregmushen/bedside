@@ -205,12 +205,25 @@ encrypts the traffic. It ends when the client closes its end.
   trusted not to flood the daemon with expensive queries.
 - **What it serves.** The API is read-only: no request names a file or
   writes data; `reload` re-reads the daemon's own config file and is
-  refused over TCP. Command lines and agent session details go to TCP
-  clients only if `proc_args` / `agent_details` say `all`. Environment
-  variables of processes (the ones a listening-sockets request names) go
-  to local clients only, never over TCP; with `proc_args = "none"` to
-  nobody. The macOS root helper reads them only for processes of the
-  user that asks it (any for root).
+  refused over TCP. Process command lines (`proc_args`), the
+  environment variables a listening-sockets request names (`proc_env`)
+  and coding-agent session ids, repositories, paths and titles
+  (`agent_details`, also in waiting-for-input alerts) go by default
+  (`"auto"`) to local clients and to TCP clients that authenticated with
+  a token over an [encrypted](#encryption) session, and to no other TCP
+  client: those get program names, `env=withheld` and agent totals.
+  Command lines and environments carry secrets (passwords in arguments,
+  API keys in variables), and the defaults are for the owner of the
+  machine and their own clients: such secrets never cross a network in
+  the clear, nor go to a client that did not prove who it is. The
+  decision looks at the session each connection actually set up, not at
+  the config: a plain client of an `encrypt = "on"` daemon gets the safe
+  view. `"local"` keeps the details to local clients, `"none"` from
+  everyone, and `"all"` sends them to every client, in the clear too,
+  as the owner's explicit choice; even then environments never go to a
+  client of `auth = "off"`. docs/CONFIG.md has the table. The macOS root
+  helper reads environments only for processes of the user that asks it
+  (any for root).
 - **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
   also checks that each connecting process runs as its own user (or
   root); on Windows the pipe admits only its user and SYSTEM and refuses
