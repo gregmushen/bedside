@@ -44,10 +44,10 @@ EOF
   # the container has no git: tell its build script what this checkout is
   # (a dev build, and its branch or commit) unless HEAD is the release tag
   version=$(sed -n 's/^version = "\(.*\)"/\1/p' "$here/Cargo.toml" | head -1)
-  if git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qx "v$version"; then
-    buildenv="-e BEDSIDE_BUILD=release"
-  else
-    label=$(git -C "$here" symbolic-ref --short -q HEAD || git -C "$here" rev-parse --short HEAD)
+  # no git or no checkout (a source archive): a release, as build.rs says
+  buildenv="-e BEDSIDE_BUILD=release"
+  if label=$(git -C "$here" symbolic-ref --short -q HEAD 2>/dev/null || git -C "$here" rev-parse --short HEAD 2>/dev/null) \
+    && ! git -C "$here" tag --points-at HEAD 2>/dev/null | grep -qxF "v$version"; then
     buildenv="-e BEDSIDE_BUILD=dev -e BEDSIDE_BUILD_LABEL=$label"
   fi
   # shellcheck disable=SC2086 # $buildenv is two or three words on purpose
