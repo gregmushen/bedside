@@ -194,9 +194,10 @@ fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
 /// A `p` request frame for `pids`; more than
 /// [`proto::procs::MAX_PIDS`] is refused before anything is sent.
 fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
-    let mut b = Vec::with_capacity(12 + 4 * pids.len());
-    // at most MAX_PIDS (256) rows: n fits
-    let n = pids.len().min(proto::procs::MAX_PIDS) as u16;
+    // sized by what can be sent: a longer list is refused below
+    let n = pids.len().min(proto::procs::MAX_PIDS);
+    let mut b = Vec::with_capacity(12 + 4 * n);
+    let n = n as u16;
     proto::procs::encode_request_pids(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
         let m = format!("{} pids asked for; at most {}", pids.len(), proto::procs::MAX_PIDS);
         ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, m))
