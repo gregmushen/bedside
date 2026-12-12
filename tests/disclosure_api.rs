@@ -273,7 +273,14 @@ fn explicit_settings() {
 fn command_of(b: &str, dir: &Path, args: &[&str]) -> Command {
     let cmd = command(dir, args);
     let mut c = Command::new(b);
-    c.args(cmd.get_args()).envs(cmd.get_envs().filter_map(|(k, v)| v.map(|v| (k, v)))).stdin(Stdio::null());
+    c.args(cmd.get_args()).stdin(Stdio::null());
+    // the variables `command` sets, and those it removes
+    for (k, v) in cmd.get_envs() {
+        match v {
+            Some(v) => c.env(k, v),
+            None => c.env_remove(k),
+        };
+    }
     c
 }
 

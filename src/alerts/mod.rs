@@ -937,7 +937,9 @@ const WAITING_FOR: &str = " waiting for input for ";
 fn without_details(a: &Alert) -> Option<Alert> {
     let mut parts = a.subject.split('.');
     let (Some("agents"), Some(kind), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
-    let at = a.msg.find(WAITING_FOR)?;
+    // the last one: a title may hold the words too, and only the
+    // generated duration and clear text come after ours
+    let at = a.msg.rfind(WAITING_FOR)?;
     let subject = format!("agents.{kind}");
     let msg = format!("{kind} session{}", &a.msg[at..]).replace(&a.subject, &subject);
     Some(Alert { subject, msg, ..a.clone() })
