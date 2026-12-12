@@ -263,7 +263,9 @@ impl<'c> State<'c> {
         self.local = Some(l);
     }
 
-    pub(super) fn local_sample(&mut self) {
+    /// A local sample; with `panels`, the process and sensors boxes too
+    /// (without: the caller refreshes them, after drawing the numbers).
+    pub(super) fn local_sample(&mut self, panels: bool) {
         let Some(l) = self.local.as_mut() else { return };
         l.sample.reset(l.reg.count(), sys::now());
         l.col.sample(&mut l.reg, &mut l.sample);
@@ -278,7 +280,9 @@ impl<'c> State<'c> {
         self.last_t = l.sample.t;
         self.live_n += 1;
         self.push_hist();
-        self.local_panels();
+        if panels {
+            self.local_panels();
+        }
     }
 
     /// Standalone mode: the process and sensors boxes from in-process readers.
@@ -298,8 +302,9 @@ impl<'c> State<'c> {
     /// Fill in the history since the cached snapshot (or the whole graph
     /// width) once the host's info and directory have arrived: no waiting,
     /// the steps run as their frames come in (`drain_frames`). Live samples
-    /// meanwhile are held so the history stays in time order.
-    fn start_prefill(&mut self, since: Option<i64>) {
+    /// meanwhile show their numbers at once; their graph points are held so
+    /// the history stays in time order.
+    pub(super) fn start_prefill(&mut self, since: Option<i64>) {
         self.prefill = Some(Prefill { since, sent: false, info: false, at_ns: sys::mono_ns() });
     }
 
@@ -369,7 +374,7 @@ impl<'c> State<'c> {
                     self.on_directory(&p);
                     self.prefill_step();
                 }
-                resp::LIVE if self.prefill.is_some() => self.pend_live = p.clone(),
+                resp::LIVE if self.prefill.is_some() => self.peek_live(&p),
                 resp::LIVE => self.on_live(&p),
                 resp::INFO => {
                     self.info.set(&p);
@@ -398,6 +403,23 @@ impl<'c> State<'c> {
     pub(super) fn on_directory(&mut self, p: &[u8]) {
         let _ = self.dir.on_directory(p);
         self.tracks.sync(&self.dir.names);
+    }
+
+    /// A live sample while the history fill-in runs: its numbers show at
+    /// once (the first frame never waits for the history query), and its
+    /// point in the graphs waits in `pend_live` until the history is in,
+    /// so the graphs stay in time order.
+    fn peek_live(&mut self, p: &[u8]) {
+        if self.dir.on_live(p).is_ok() {
+            self.have_data = true;
+            self.cached_at = 0;
+            if self.await_live {
+                self.await_live = false;
+                self.status.clear();
+            }
+        }
+        self.pend_live.clear();
+        self.pend_live.extend_from_slice(p);
     }
 
     pub(super) fn on_live(&mut self, p: &[u8]) {
@@ -501,7 +523,7 @@ impl App<'_> {
 }
 
 /// How long the history fill-in after connecting may take before it is
-/// given up (live samples are held meanwhile).
+/// given up (live samples' graph points are held meanwhile).
 pub(super) const PREFILL_NS: u64 = 5_000_000_000;
 
 pub(super) struct Prefill {
