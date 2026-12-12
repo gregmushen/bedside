@@ -452,29 +452,32 @@ mod tests {
         r.use_helpers(vec![missing.clone(), script.clone()], 0);
         assert_eq!(r.mode, Mode::None);
         assert_eq!(r.problem, NO_HELPER);
-        assert_eq!(spawns_at_least(&dir, 1), 1);
+        // This helper answers "-", so a busy runner may kill it at the 500 ms
+        // deadline before it counts itself (#191): it counts as 0 or 1 spawn.
+        let n0 = spawns_at_least(&dir, 1);
+        assert!(n0 <= 1, "{n0} spawns");
 
         // nothing changed: no spawn, whenever asked
         for t in [1, 30, 59, 60, 61, 120, 180] {
             assert!(!r.retry(t * S));
         }
-        assert_eq!(spawns_at_least(&dir, 1), 1);
+        assert_eq!(spawns_at_least(&dir, n0), n0);
 
         // "setcap": the file's ctime changes, content does not
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(dir.join("cap"), "").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(!r.retry(200 * S), "checked at 180 s, next look at 240 s");
-        assert_eq!(spawns_at_least(&dir, 1), 1);
+        assert_eq!(spawns_at_least(&dir, n0), n0);
         assert!(r.retry(240 * S));
-        assert_eq!(spawns_at_least(&dir, 2), 2);
+        assert_eq!(spawns_at_least(&dir, n0 + 1), n0 + 1);
         assert_eq!(r.mode, Mode::Helper);
         assert_eq!(r.problem, "");
         let _ = r.watts(241 * S);
         assert_eq!(r.watts(242 * S)[0], Some(0.0));
         // working: retry does nothing at all
         assert!(!r.retry(400 * S));
-        assert_eq!(spawns_at_least(&dir, 2), 2);
+        assert_eq!(spawns_at_least(&dir, n0 + 1), n0 + 1);
 
         // a helper appearing at another candidate path is noticed too
         let mut r2 = Rapl::new_inactive();
@@ -547,25 +550,32 @@ mod tests {
 
     /// The collector's minute gate and retry's own share one timestamp, so a
     /// rescan that comes exactly 60 s (or a little more) after the previous
-    /// one is always a check, however its timing jitters.
+    /// one is always a check, however its timing jitters. A check is seen by
+    /// its effect on the candidate's stored signature, not by a fake helper
+    /// starting: a helper that misses the 500 ms answer deadline on a busy
+    /// runner is killed before it can count itself (#191). The candidate is
+    /// not executable, so nothing runs, and no ctime has to change.
     #[test]
     fn retry_checks_at_every_minute_rescan() {
         let dir = scratch("gate");
-        let d = dir.display();
-        let script = write_script(&dir, "fake-rapl", &format!("#!/bin/sh\necho x >> {d}/count\nwhile read -r line; do echo \"- - - -\"; done\n"));
+        let file = dir.join("fake-rapl");
+        std::fs::write(&file, "").unwrap();
         let mut r = Rapl::new_inactive();
         let t0 = 5 * S + 37_000_000;
-        r.use_helpers(vec![script.clone()], t0);
-        assert_eq!(spawns_at_least(&dir, 1), 1);
+        r.use_helpers(vec![file.clone()], t0);
+        assert_eq!(r.mode, Mode::None);
+        assert!(r.sigs[0].is_some());
         // as Linux::sample does: rescan when now - last >= 60 s, with that now
         let mut last = t0;
         for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
+            // the file "changes" before every rescan: forget its signature,
+            // which every check notes again
+            r.sigs[0] = None;
+            assert!(!r.retry(last + RETRY_NS - 1));
+            assert!(r.sigs[0].is_none(), "rescan {k}: checked before the minute was up");
             let now = last + RETRY_NS + late_ns;
-            // the file changes before every rescan (chmod: new ctime)
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(!r.retry(now));
-            assert_eq!(spawns_at_least(&dir, k + 2), k + 2, "rescan {k} at +{late_ns} ns did not check");
+            assert!(r.sigs[0].is_some(), "rescan {k} at +{late_ns} ns did not check");
             last = now;
         }
         drop(r);
