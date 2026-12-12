@@ -18,7 +18,7 @@ time span and step asked for.
   daemon API in [PROTOCOL.md](PROTOCOL.md).
 
 Measured sizes, CPU and memory use are in
-[DEV-NOTES.md](DEV-NOTES.md). The reasoning behind the encoding
+[the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md). The reasoning behind the encoding
 (including why there is no general-purpose compressor) was written with the
 Zig version, in
 [testlangs/zig/docs/DEV-NOTES.md](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/zig/docs/DEV-NOTES.md#storage-size).
@@ -66,7 +66,7 @@ how fast each category grows:
 - `need`: the size the history settles at under the default retention
   (raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) at the growth measured. Until a
   category has complete files to measure, its growth is estimated from
-  raw's (1m a tenth of it, 15m 0.7%, from the sizes in DEV-NOTES.md), and
+  raw's (1m a tenth of it, 15m 0.7%, from the sizes in the Rust port's DEV-NOTES), and
   raw's as 3 MiB a day; the page says so.
 - `cap`: what the filesystem holding the data directory can spare, the
   smaller of 2% of its size and 10% of its free space (`statvfs`, or

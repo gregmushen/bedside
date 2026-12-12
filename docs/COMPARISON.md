@@ -174,7 +174,7 @@ Found in the third round (catch-up to `main`):
 
 ### Bugs in the Rust port, and how they were found
 
-See [DEV-NOTES.md](DEV-NOTES.md#bugs-found-while-writing-vitals-rs-and-how).
+See [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md#bugs-found-while-writing-vitals-rs-and-how).
 In short:
 
 - **Three logic bugs that neither language would catch:** a monotonic-clock

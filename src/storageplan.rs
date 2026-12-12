@@ -53,11 +53,12 @@ pub const FLOOR_DAYS: [i64; 4] = [7, 90, 365, 30];
 pub const KEEP_ORDER: [usize; 4] = [2, 3, 1, 0];
 /// Headroom over the need at default retention the recommendation keeps.
 pub const HEADROOM: f64 = 1.1;
-/// Raw growth per day assumed before any is measured: DEV-NOTES has 1.3 MB
+/// Raw growth per day assumed before any is measured: the Rust port's
+/// DEV-NOTES (bedside-testlangs, testlangs/rust/docs) has 1.3 MB
 /// (macOS, a sample every 2 s) to 3.1 MB (a Linux box with a GPU).
 pub const TYPICAL_RAW_PER_DAY: f64 = 3.0 * MB as f64;
 /// Growth per day of each category as a share of raw's, for those not
-/// measured yet (1m ≈ 316 KB/day against raw's 3.1 MB in DEV-NOTES; 15m
+/// measured yet (1m ≈ 316 KB/day against raw's 3.1 MB in the port's DEV-NOTES; 15m
 /// has a fifteenth of 1m's buckets). Jobs depend on the jobs run: none.
 pub const ESTIMATE_RATIO: [f64; 4] = [1.0, 0.1, 0.007, 0.0];
 
