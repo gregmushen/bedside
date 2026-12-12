@@ -18,9 +18,9 @@
 //! - Windows: NtQuerySystemInformation lists every process of every user:
 //!   CPU time, private working set, I/O bytes (all reads and writes, not
 //!   only disk). No per-process network or energy.
-// Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
-// SMC on macOS) are unused on the other; their tests run everywhere.
-#![allow(dead_code)]
+// The Linux readers (procfs, hwmon) are compiled everywhere so their
+// tests run on any host; the few macOS-only items say so one by one.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::sensors::field;
 use crate::sys;
 use std::collections::HashMap;
@@ -311,6 +311,7 @@ pub(crate) fn no_controls(s: String, with: char) -> String {
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
 /// Returns argc and the bytes from the first argument on.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
     if raw.len() < 4 {
         return None;
@@ -329,6 +330,7 @@ pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
 /// The environment block of a KERN_PROCARGS2 buffer: the `NAME=value`
 /// strings after the arguments (empty when the kernel left them out, as
 /// current macOS does for any process but the caller's own unless root).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn procargs2_env(raw: &[u8]) -> &[u8] {
     let Some((argc, mut rest)) = procargs2_split(raw) else { return &[] };
     for _ in 0..argc.max(0) {
@@ -364,6 +366,7 @@ pub(crate) fn mac_env(pid: i32, buf: &mut Vec<u8>, names: &[String]) -> Option<V
 
 /// The arguments of a KERN_PROCARGS2 buffer joined by spaces, at most
 /// `max` bytes.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn proc_args2(raw: &[u8], max: usize) -> String {
     let Some((argc, raw)) = procargs2_split(raw) else { return String::new() };
     let mut i = 0;
@@ -772,7 +775,9 @@ impl PowerMean {
 struct ProcMeta {
     start: u64,
     epoch: u32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     ppid: i32,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     state: char,
     name: String,
     user: String,

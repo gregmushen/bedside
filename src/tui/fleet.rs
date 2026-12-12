@@ -902,7 +902,7 @@ impl Fleet {
             let mut done = true;
             let mut resolving = false;
             for h in &mut self.hosts {
-                if !h.dup && !h.no_token && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+                if !h.dup && !h.no_token && (!h.live_seen || !h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
                     done = false;
                 }
                 if h.res.is_some() {

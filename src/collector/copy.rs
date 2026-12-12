@@ -30,7 +30,7 @@ pub fn dir_name(name: &str) -> String {
     s
 }
 
-pub use crate::sys::ago;
+use crate::sys::ago;
 
 /// `key=value` lines: the value of `key`.
 pub fn kv<'a>(text: &'a str, key: &str) -> Option<&'a str> {

@@ -72,7 +72,7 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
         o,
         "collector  {} host(s) every {}, {} at once, {} in {} ({budget})",
         opts.targets.len(),
-        copy::ago(c.every),
+        sys::ago(c.every),
         c.concurrency,
         sys::human_bytes(total as f64),
         opts.dir.display()
@@ -99,7 +99,7 @@ fn collector(o: &mut String, cfg: &Config, now: i64) {
             o,
             "  {:<16} {:>10} {:>6} {:>10} {:>17}  {note}",
             n,
-            if st.ok > 0 { format!("{} ago", copy::ago(now - st.ok)) } else { "never".into() },
+            if st.ok > 0 { format!("{} ago", sys::ago(now - st.ok)) } else { "never".into() },
             files,
             sys::human_bytes(bytes as f64),
             if until > 0 { sys::fmt_local(until) } else { "-".into() }

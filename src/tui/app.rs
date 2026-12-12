@@ -331,7 +331,7 @@ impl App<'_> {
             // take the whole time (their answers and totals come later)
             let until = sys::mono_ns() + 2_500_000_000;
             let lists = st.show_jobs || st.show_agents;
-            while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
+            while sys::mono_ns() < until && (lists || st.live_n - n0 < 2) {
                 if st.local.is_some() {
                     st.local_sample();
                     if st.live_n - n0 < 2 || lists {

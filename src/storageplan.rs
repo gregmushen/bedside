@@ -420,7 +420,7 @@ pub fn step_retention(c: usize, cur: Option<i64>, planned: i64, dir: i32) -> Opt
 /// for no limit, in between on a log scale between neighbouring notches.
 pub fn slider_pos(v: Option<f64>) -> f64 {
     let Some(v) = v else { return NO_LIMIT as f64 };
-    if !(v > NOTCHES[0] as f64) {
+    if v.is_nan() || v <= NOTCHES[0] as f64 {
         return 0.0;
     }
     for i in 0..NOTCHES.len() - 1 {

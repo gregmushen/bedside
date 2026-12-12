@@ -297,8 +297,7 @@ fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>
 /// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
 /// zero in `summary`, and a huge value is not an interval.
 fn remote_interval(v: Option<f64>) -> u32 {
-    // f64::max/min ignore NaN
-    v.unwrap_or(1.0).max(1.0).min(86400.0) as u32
+    v.filter(|v| !v.is_nan()).unwrap_or(1.0).clamp(1.0, 86400.0) as u32
 }
 
 pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {

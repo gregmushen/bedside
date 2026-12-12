@@ -163,7 +163,7 @@ pub fn start(cfg: &Config) {
         elog!("collector: no hosts to pull (every [hosts] entry is this machine, or none is configured)");
         return;
     }
-    elog!("collector: {} host(s) every {}, {} at once, into {}", opts.targets.len(), copy::ago(opts.every), opts.concurrency, opts.dir.display());
+    elog!("collector: {} host(s) every {}, {} at once, into {}", opts.targets.len(), sys::ago(opts.every), opts.concurrency, opts.dir.display());
     let r = std::thread::Builder::new().name("collector".into()).spawn(move || run(&opts, crate::daemon::stopping));
     if let Err(e) = r {
         elog!("collector: cannot start its thread: {e}");
