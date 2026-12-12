@@ -127,6 +127,14 @@ impl Info {
         self.get("procs").is_some_and(|v| !v.is_empty())
     }
 
+    /// The daemon answers `p` with a pid list for those processes only
+    /// (`proc_pids=1`, bedside after 0.3.0;
+    /// [`crate::procs::encode_request_pids`]). An older daemon ignores the
+    /// list and answers its top processes.
+    pub fn serves_procs_by_pid(&self) -> bool {
+        self.serves_procs() && self.get("proc_pids") == Some("1")
+    }
+
     /// The daemon answers `n` (sensors).
     pub fn serves_sensors(&self) -> bool {
         self.get("sensors") == Some("1")

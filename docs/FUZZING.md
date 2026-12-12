@@ -21,7 +21,7 @@ nothing.
 |---|---|
 | `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `R`, `C`, `I`, the handshake |
 | `query` | a history query (`c`): the daemon's check, then its answer encoded and decoded |
-| `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating |
+| `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating; a process request's payload (its pid list) is decoded but not answered |
 | `tokens` | the daemon's tokens file and a client's key |
 | `chunk` | a chunk file: `fsck`, queries with and without the chunk cache, a seal's rollups |
 | `column` | one encoded column |

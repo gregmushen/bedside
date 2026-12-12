@@ -347,7 +347,8 @@ impl<'a> Daemon<'a> {
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
         s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
-        s += &format!("procs={}\n", self.procs.keys_text());
+        // `p` takes a pid list (bedside after 0.3.0)
+        s += &format!("procs={}\nproc_pids=1\n", self.procs.keys_text());
         s += "listening=1\n";
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
@@ -999,6 +1000,18 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
     let mut inbuf = Vec::new();
     while let (Ok(ty), Ok(len)) = (r.byte(), r.u16le()) {
         let payload = r.take((len as usize).min(r.rest())).unwrap_or(&[]);
+        // a process request is not answered (a scan per input is too
+        // slow), but its payload is decoded as the daemon decodes it: a
+        // pid list it takes encodes back to the same bytes
+        if ty == proto::req::PROCS
+            && let Ok((key, n, pids)) = proto::procs::decode_request(payload)
+            && !pids.is_empty()
+            && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
+        {
+            let mut b = Vec::new();
+            proto::procs::encode_request_pids(&mut b, k, n, &pids).expect("at most MAX_PIDS");
+            assert!(payload.starts_with(&b[5..]), "a pid list reads back");
+        }
         let ty = match ty {
             proto::req::PROCS | proto::req::SENSORS | proto::req::RELOAD | proto::req::SET_STORAGE | proto::req::STORAGE => proto::req::INFO,
             t => t,

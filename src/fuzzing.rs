@@ -776,6 +776,9 @@ mod seeds {
         jobs.push(proto::JOBS_GROUPS);
         let mut key = Vec::new();
         proto::str16(&mut key, "lease-1");
+        let mut pids = Vec::new();
+        proto::procs::encode_request_pids(&mut pids, proto::procs::SortKey::Mem, 3, &[1, 42, 65536]).expect("3 pids");
+        let pids = pids[5..].to_vec();
         let mut resp = Vec::new();
         proto::str16(&mut resp, "fuzz");
         resp.extend_from_slice(&[0; 32]);
@@ -789,6 +792,8 @@ mod seeds {
             req(1, &[(b'a', vec![]), (b'a', vec![]), (b'h', resp)]),
             // subscribe with milliseconds (SUBSCRIBE_MS), then other flags
             req(0, &[(b's', vec![proto::SUBSCRIBE_MS]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
+            // processes: plain, by pid (bedside after 0.3.0), a list cut short
+            req(0, &[(b'p', vec![1, 20, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
         ]
     }
 
