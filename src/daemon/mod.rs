@@ -1151,7 +1151,7 @@ mod tests {
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
         // raw's retention by hand; the total is auto (no line)
-        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.limit=auto\n"), "{info}");
+        assert!(info.contains("\nstore.raw=0,,2592000,") && info.contains("\nstore.limit=auto\n"), "{info}");
         std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
         let mut reload = Vec::new();
         proto::simple(&mut reload, req::RELOAD);
@@ -1288,13 +1288,13 @@ mod tests {
         }
         let mut d = test_daemon(&cfg);
         let r = d.resolved.unwrap();
-        assert!(r.auto.total && r.rec.notch == 0, "{r:?}");
-        assert_eq!(d.db.budgets.total, Some(50 << 20), "the smallest notch holds this need");
+        assert!(r.auto.total && r.rec.notch == 1, "{r:?}");
+        assert_eq!(d.db.budgets.total, Some(16 << 20), "16M holds this need (~12 MiB) and 10%");
         assert!(d.db.tiers.raw.retention > 30 * 86400, "spare room extends raw: {} d", d.db.tiers.raw.retention / 86400);
         assert_eq!(d.db.time_retention.map(|t| t[0]), Some(365 * 86400));
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
-        assert!(info.contains("\nstore.limit=auto\n") && info.contains("\nstore.total=") && info.contains(",52428800,"), "{info}");
+        assert!(info.contains("\nstore.limit=auto\n") && info.contains("\nstore.total=") && info.contains(",16777216,"), "{info}");
         // the hourly pass: the 400-day hour goes (past the ceiling); the
         // 200-day one stays, though past raw's planned retention: the
         // total has room for it
@@ -1305,7 +1305,7 @@ mod tests {
         // a reload with the retention by hand makes it a time limit again
         std::fs::write(&cfg.config_path, "[retention]\nraw = 30\n").unwrap();
         let msg = d.reload().unwrap();
-        assert!(msg.contains("retention raw 30 d,") && msg.contains("total 50M (auto)"), "{msg}");
+        assert!(msg.contains("retention raw 30 d,") && msg.contains("total 16M (auto)"), "{msg}");
         d.db.retention(now);
         assert_eq!(crate::store::list_chunks(&raw).len(), 8 * 24);
     }

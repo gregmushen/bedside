@@ -320,10 +320,10 @@ fn storage_settings_over_the_socket_not_tcp() {
     assert!(info.serves_storage_cfg(), "{info:?}");
     let f = c.storage().unwrap();
     assert_eq!(f.config, file.to_str().unwrap());
-    // no [budget]: the auto total (a recommended notch) and the planner's
-    // retention, at least the default
+    // no [budget]: the auto total (a recommended notch, at most 256M) and
+    // the planner's retention, at least the default
     assert!(f.fs_size.is_some_and(|n| n > 0) && f.categories[0].retention >= 30 * 86400, "{f:?}");
-    assert!(f.total_auto && f.total.budget.is_some_and(|b| b >= 50 << 20) && f.retention_auto == [true; 4], "{f:?}");
+    assert!(f.total_auto && f.total.budget.is_some_and(|b| (8 << 20..=256 << 20).contains(&b)) && f.retention_auto == [true; 4], "{f:?}");
     assert_eq!(info.get("store.limit"), Some("auto"));
     // bedside storage: the plan, a dry run, then the total set
     let run = |args: &[&str]| {
@@ -335,10 +335,16 @@ fn storage_settings_over_the_socket_not_tcp() {
         String::from_utf8_lossy(&o.stdout).into_owned()
     };
     let o = run(&[]);
-    assert!(o.contains("\ntotal        auto ") && o.contains("(a limit, not reserved)") && o.contains("--target auto|SIZE|off"), "{o}");
-    // 5G: every keep of the planner's grows to its ceiling
-    let o = run(&["--target", "5G", "--dry-run"]);
-    assert!(o.contains("\ntotal        auto ") && o.contains(" → 5G, settles at") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
+    assert!(
+        o.contains("\ntotal        auto ")
+            && o.contains("(a limit, not reserved)")
+            && o.contains("--target auto|SIZE|off")
+            && o.contains("auto is the recommendation capped at 256M (here "),
+        "{o}"
+    );
+    // 4G: every keep of the planner's grows to its ceiling
+    let o = run(&["--target", "4G", "--dry-run"]);
+    assert!(o.contains("\ntotal        auto ") && o.contains(" → 4G, projected ~") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
     assert!(o.ends_with("\ndry run: nothing written\n") && std::fs::read_to_string(&file).unwrap() == before, "{o}");
     let mut set = proto::storage::Settings::default();
     set.retention[0] = Some(7 * 86400);
@@ -349,14 +355,18 @@ fn storage_settings_over_the_socket_not_tcp() {
     let info = c.info().unwrap();
     assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
     let o = run(&[]);
-    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, settles at") && o.contains("bedside storage --target "), "{o}");
-    let o = run(&["--target", "250M", "--dry-run"]);
-    assert!(o.contains("\ntotal        1G → 250M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
+    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, projected ~") && o.contains("bedside storage --target "), "{o}");
+    // raw kept 7 d by hand (~21M at the estimated 3 MiB a day): a 16M
+    // total is raised to hold it, and the dry run says so
+    let o = run(&["--target", "16M", "--dry-run"]);
+    assert!(o.contains("\ntotal        1G → 32M (raised to fit raw 7 d), projected ~"), "{o}");
+    let o = run(&["--target", "256M", "--dry-run"]);
+    assert!(o.contains("\ntotal        1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"1G\""));
-    let o = run(&["--target", "250M"]);
-    assert!(o.contains("\nset 250M: reloaded "), "{o}");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"250M\""));
-    let o = run(&["--target", "250M"]);
+    let o = run(&["--target", "256M"]);
+    assert!(o.contains("\nset 256M: reloaded "), "{o}");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""));
+    let o = run(&["--target", "256M"]);
     assert!(o.ends_with("\nnothing to change\n"), "{o}");
     // a --dump of the page through this daemon writes nothing, even asked to
     if cfg!(feature = "tui") {
@@ -385,5 +395,5 @@ fn storage_settings_over_the_socket_not_tcp() {
         t.read_exact(&mut b).unwrap();
         assert_eq!((b[0], &b[1..]), (resp::ERR, &b"LocalOnly"[..]));
     }
-    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"250M\""), "unchanged");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
 }
