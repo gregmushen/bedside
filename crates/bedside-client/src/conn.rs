@@ -49,7 +49,7 @@ impl CancelHandle {
 
 /// Buffered client connection with frame parsing.
 ///
-/// After an encrypted handshake ([`crate::auth`], the `encrypt` feature)
+/// After an encrypted handshake ([`crate::auth`], with a token)
 /// it seals what it sends and opens what it reads: write and read through
 /// it ([`Conn::send`], [`Conn::fill`]), not through its stream.
 pub struct Conn {
@@ -58,7 +58,7 @@ pub struct Conn {
     start: usize,
     read_buf: Box<[u8; 65536]>,
     /// the encrypted session, once the handshake set one up
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "remote")]
     sec: Option<Box<crate::secure::Channel>>,
 }
 
@@ -70,16 +70,16 @@ impl Conn {
             inbuf: Vec::with_capacity(64 * 1024),
             start: 0,
             read_buf: Box::new([0u8; 65536]),
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "remote")]
             sec: None,
         }
     }
 
     /// Whether the connection is encrypted (an encrypted handshake ran on it).
     pub fn is_encrypted(&self) -> bool {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "remote")]
         return self.sec.is_some();
-        #[cfg(not(feature = "encrypt"))]
+        #[cfg(not(feature = "remote"))]
         false
     }
 
@@ -87,7 +87,7 @@ impl Conn {
     /// (the session [`auth::Handshake::finish`](crate::auth::Handshake::finish)
     /// set up; called for you there). Bytes already read past the
     /// handshake's last frame are the first records.
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "remote")]
     pub fn start_encryption(&mut self, mut ch: crate::secure::Channel) -> Result<(), ConnError> {
         ch.push(&self.inbuf[self.start..]);
         self.inbuf.clear();
@@ -152,7 +152,7 @@ impl Conn {
 
     /// Write `data` (whole frames) to the connection.
     pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "remote")]
         if let Some(ch) = self.sec.as_mut() {
             let mut wire = Vec::new();
             ch.seal(data, &mut wire)?;
@@ -236,7 +236,7 @@ impl Conn {
         match self.stream.read(&mut self.read_buf[..]) {
             Ok(0) => Ok(Fill::Eof),
             Ok(k) => {
-                #[cfg(feature = "encrypt")]
+                #[cfg(feature = "remote")]
                 if let Some(ch) = self.sec.as_mut() {
                     // every complete record is opened at once: what stays
                     // sealed is less than one record, which waits for more

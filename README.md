@@ -26,7 +26,8 @@ Codex, Pi, GitHub Copilot CLI, Antigravity, Grok Build, OpenCode) from the
 logs they already write, tracks [agent-coord](https://github.com/theontho/skill-dump)
 jobs and the GPU they use, and evaluates alert rules you write. It needs no
 root, no provider login and no service beyond its own daemon; its
-dependencies are `libc`, `hmac` and `sha2`.
+dependencies are `libc`, `getrandom` and, for the encrypted TCP API,
+`snow` and `sha2`.
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -109,9 +110,8 @@ network needs tokens unless you write `auth = "off"`. The history
 collector and programs built on bedside-client can also use `ssh HOST
 bedside connect --stdio`, which needs no TCP listener. Daemons can advertise themselves on the local network (`[discovery]`,
 `bedside discover`), and one daemon can keep a copy of every host's
-history (`[collector]`). TCP connections with a token are encrypted
-by default where both sides can, keyed by the same tokens (`encrypt =
-"required"` on both sides keeps out an attacker on the path). See [docs/FLEET.md](docs/FLEET.md),
+history (`[collector]`). TCP connections with a token are always
+encrypted, keyed by the same tokens. See [docs/FLEET.md](docs/FLEET.md),
 [docs/SECURITY.md](docs/SECURITY.md) and
 [docs/COLLECTOR.md](docs/COLLECTOR.md).
 

@@ -70,7 +70,7 @@ table's totals, and `bedside agents --live` the running sessions; both take
 `--json`, `--host` and `--privacy 1`. With privacy on (`p`, `--privacy`),
 repository paths, worktrees, branches and session titles are not sent by
 the daemon at all, and over TCP, by default, only to a client that
-authenticated with a token over an encrypted session (the daemon's
+authenticated with a token (the daemon's
 `[api] agent_details`, docs/CONFIG.md).
 
 ## Cost and prices

@@ -41,7 +41,7 @@ fn hist_ring_pads_left() {
 fn keys_zoom_direction() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::H1);
     st.on_keys(b"--+");
@@ -222,7 +222,7 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(st.storage.choice.unwrap().pinned[0].is_some());
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
-    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
     st.host_i = 1;
     let mut info = st.info.as_str().to_string();
     info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.jobs=223129,42803,15552000,,5\nstore.total=12416613,2563787,,,144\n");
@@ -356,7 +356,7 @@ fn storage_page_of_a_live_only_daemon_is_read_only() {
     s.resize(100, 30);
     for remote in [false, true] {
         if remote {
-            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new(), ..Default::default() });
+            st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
             st.host_i = 1;
         }
         for late in [false, true] {
@@ -408,7 +408,7 @@ fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
     for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
         let mut st = State::new(&cfg);
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
         let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
         let mut vals = vec![42, 4096, 16384, 30, 61];
@@ -435,7 +435,7 @@ fn disk_rates_use_the_real_device_at_privacy_2() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
     st.have_data = true;
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
     st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
     // two disks under no filesystem: each gets an I/O entry
     let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w"];
@@ -492,8 +492,8 @@ fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
     // shift+right (ESC [ 1 ; 2 C) switched to host 2
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new(), ..Default::default() });
-    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
+    st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
     let priv0 = st.privacy;
     for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
         st.on_keys(seq);
@@ -525,10 +525,25 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
     // daemon showed a plain "loading…"
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    // a daemon that accepts and never answers
+    // a daemon that answers the hello and then nothing
     let path = format!("/tmp/bedside-test-stall-{}.sock", std::process::id());
     let _ = std::fs::remove_file(&path);
-    let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let _t = std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let mut hello = [0u8; 9];
+            if std::io::Read::read_exact(&mut s, &mut hello).is_err() {
+                return;
+            }
+            let mut ch = Vec::new();
+            crate::proto::auth::encode_challenge(&mut ch, crate::proto::auth::Mode::Off, None);
+            let _ = std::io::Write::write_all(&mut s, &ch);
+            held.push(s);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
     st.hosts[0].addr = path.clone();
     st.loaded = Some(0);
     st.have_data = true;
@@ -538,7 +553,7 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
     assert!(st.status.contains("waiting for data"), "{}", st.status);
     // the first live frame clears it
     let mut lb = [0u8; 10];
-    lb[..8].copy_from_slice(&1_800_000_000i64.to_le_bytes());
+    lb[..8].copy_from_slice(&1_800_000_000_000i64.to_le_bytes());
     st.on_live(&lb);
     assert!(st.status.is_empty());
     // a host switch (not a retry) starts with an empty status line
@@ -650,7 +665,7 @@ fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
     // cut by a read or a whole burst of them must not type any of it
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
-    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
     let priv0 = st.privacy;
     let mut s = Screen::default();
     s.resize(120, 40);
@@ -754,7 +769,7 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new(), ..Default::default() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -978,7 +993,7 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
     let cfg = Config::default();
     let mut st = fake_state(&cfg, false);
     for i in 1..30 {
-        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new(), ..Default::default() });
+        st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
@@ -1012,10 +1027,10 @@ fn fleet_table_and_period_view_keep_their_last_rows_above_the_touch_dock() {
 fn a_found_host_without_a_token_is_not_connected_from_the_host_view() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
     // the fleet hands over a found host without a token, then the same
     // one with its token
-    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new(), ..Default::default() };
+    let h = Host { name: "pi".into(), addr: "192.0.2.40:7777".into(), token: String::new() };
     st.take_found(vec![(1, h.clone(), true), (5, h.clone(), false)]);
     assert_eq!((st.hosts.len(), st.no_token.as_slice()), (2, &[1][..]), "a number past the end is dropped");
     st.host_i = 1;
@@ -1035,7 +1050,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     use std::io::Write as _;
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
     let (a, mut b) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st.start_prefill(None);
@@ -1049,12 +1064,8 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     proto::str16(&mut w, "cpu.busy");
     w.extend_from_slice(&10u32.to_le_bytes());
     proto::end(&mut w, at);
-    let at = proto::begin(&mut w, resp::LIVE);
     let t = sys::now();
-    w.extend_from_slice(&t.to_le_bytes());
-    w.extend_from_slice(&1u16.to_le_bytes());
-    w.extend_from_slice(&425i32.to_le_bytes());
-    proto::end(&mut w, at);
+    proto::encode_live(&mut w, t * 1000, [425i32].into_iter());
     b.write_all(&w).unwrap();
     let cn = st.conn.as_mut().unwrap();
     assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
@@ -1077,4 +1088,33 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     assert!(st.prefill.is_none());
     assert_eq!(st.live_n, 1);
     assert_eq!((st.last_t, st.dir.get("cpu.busy")), (t, Some(42.5)));
+}
+
+/// A daemon of protocol 3 (its `A` starts with the mode byte): the host
+/// says which side to upgrade, is not retried on its own, and the local
+/// host does not fall back to sampling here.
+#[test]
+#[cfg(unix)]
+fn a_daemon_of_another_protocol_says_to_upgrade_it() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let path = format!("/tmp/bedside-test-v3-{}.sock", std::process::id());
+    let _ = std::fs::remove_file(&path);
+    let l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let mut hello = [0u8; 9];
+        std::io::Read::read_exact(&mut s, &mut hello).unwrap();
+        // protocol 3's answer on the local socket: mode 0, nothing more
+        std::io::Write::write_all(&mut s, &[2, 0, 0, 0, b'A', 0]).unwrap();
+    });
+    st.hosts[0].addr = path.clone();
+    st.connect_host();
+    t.join().unwrap();
+    assert!(st.conn.is_none() && st.local.is_none());
+    assert_eq!(st.version_err, Some(3));
+    assert!(st.status.contains("protocol 3") && st.status.contains("upgrade bedside on the daemon's host"), "{}", st.status);
+    assert_eq!(st.reconnect_at_ns, 0, "no retry on its own");
+    assert!(st.loading_msg().is_some_and(|m| m.contains("upgrade bedside there")));
+    let _ = std::fs::remove_file(&path);
 }

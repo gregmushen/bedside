@@ -61,10 +61,6 @@ pub struct Collector {
     unreadable: u32,
     #[cfg(target_os = "macos")]
     helper: crate::macos_helper::Client,
-    /// a helper that answered without knowing `S` (an older one) is not
-    /// asked again before this
-    #[cfg(target_os = "macos")]
-    helper_skip_ns: u64,
     /// whole walks done (Linux; for tests)
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub walks: u64,
@@ -91,8 +87,6 @@ impl Collector {
             unreadable: 0,
             #[cfg(target_os = "macos")]
             helper: crate::macos_helper::Client::default_path(),
-            #[cfg(target_os = "macos")]
-            helper_skip_ns: 0,
             walks: 0,
         }
     }
@@ -509,19 +503,12 @@ impl Collector {
     fn collect_os(&mut self, args: bool, env: &[String]) -> Result<Listening, String> {
         // the root helper sees every process; without it, our own
         let mut socks = Vec::new();
-        let now = crate::sys::mono_ns();
-        let asked = (now >= self.helper_skip_ns).then(|| self.helper.listening()).flatten();
-        let (unreadable, source) = match asked {
-            Some(Some((s, u))) => {
+        let (unreadable, source) = match self.helper.listening() {
+            Some((s, u)) => {
                 socks = s;
                 (u, "helper")
             }
-            other => {
-                if matches!(other, Some(None)) {
-                    self.helper_skip_ns = now + 600_000_000_000;
-                }
-                (mac::scan(&mut socks), "libproc")
-            }
+            None => (mac::scan(&mut socks), "libproc"),
         };
         let mut pids: Vec<i32> = socks.iter().filter_map(|s| s.pid).map(|p| p as i32).collect();
         pids.sort_unstable();
@@ -555,7 +542,7 @@ impl Collector {
         // own; the root helper (`E`) those of the daemon's user
         let mut envs = crate::macos_helper::Envs::new();
         if !env.is_empty() {
-            if let Some(Some(m)) = self.helper.env(&pids, env) {
+            if let Some(m) = self.helper.env(&pids, env) {
                 envs = m;
             }
             let me = std::process::id() as i32;
@@ -595,8 +582,7 @@ pub fn format_helper(out: &mut String, socks: &[Sock], unreadable: u32) {
     let _ = writeln!(out, "unreadable\t{unreadable}");
 }
 
-/// Parse the helper's `S` answer; None when it is not one (an older
-/// helper answers `err unknown`).
+/// Parse the helper's `S` answer; None when it is not one (an error).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn parse_helper(text: &str) -> Option<(Vec<Sock>, u32)> {
     let mut socks = Vec::new();

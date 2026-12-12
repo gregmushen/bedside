@@ -168,11 +168,11 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
     let mut b = Vec::with_capacity(256);
     let mut pend = 0;
     if h.info.get("agents").is_some() {
-        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | proto::AGENTS_NO_DETAILS, agent_days);
+        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | proto::AGENTS_NO_DETAILS, agent_days);
         pend |= PEND_AGENTS;
     }
-    if h.info.get("job_groups") == Some("1") {
-        proto::encode_jobs_flags(&mut b, start, proto::JOBS_GROUPS);
+    if h.info.get("jobs") == Some("1") {
+        proto::encode_jobs(&mut b, start, proto::JOBS_GROUPS);
         pend |= PEND_JOBS;
     }
     let mut names = crate::energy::inputs(&h.dir.names);
@@ -474,7 +474,7 @@ fn state_rank(h: &FHost) -> u8 {
         return 4;
     }
     match h.state {
-        HostState::AuthFailed => 4,
+        HostState::AuthFailed | HostState::Version(_) => 4,
         HostState::Down => 3,
         HostState::Live if h.have && h.live_seen => {
             let age = sys::mono_ns().saturating_sub(h.last_frame_ns) / 1_000_000_000;
@@ -538,6 +538,7 @@ fn state_short(h: &FHost) -> (SBuf<16>, bool) {
         }
         HostState::Live | HostState::Connecting => (sf!(16, "conn"), false),
         HostState::AuthFailed => (sf!(16, "auth"), true),
+        HostState::Version(_) => (sf!(16, "vers"), true),
         HostState::Down => (sf!(16, "down"), true),
         HostState::Idle => (sf!(16, "idle"), false),
     }
@@ -1139,8 +1140,7 @@ mod tests {
     use super::*;
 
     fn fleet(n: usize) -> Fleet {
-        let list: Vec<CfgHost> =
-            (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new(), ..Default::default() }).collect();
+        let list: Vec<CfgHost> = (0..n).map(|i| CfgHost { name: format!("h{i:02}"), addr: "/nonexistent".into(), token: String::new() }).collect();
         Fleet::new(&list)
     }
 
@@ -1492,7 +1492,7 @@ mod tests {
         let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
         srv.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
         let h = &mut f.hosts[0];
-        h.info.set(b"host=box\nagents=claude\njob_groups=1\njobs=1\n");
+        h.info.set(b"host=box\nagents=claude\njobs=1\n");
         h.conn = Some(Conn::new(Stream::Local(a)));
         f.open = true;
         let read = |srv: &mut crate::sys::LocalStream| {

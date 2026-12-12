@@ -241,7 +241,7 @@ impl State<'_> {
                 let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
-                self.jobs.groups_supported = self.info.get("job_groups") == Some("1");
+                self.jobs.groups_supported = self.info.get("jobs") == Some("1");
                 let (host, conn, price) = (self.host_name(), self.conn.is_some(), self.info.num("price_per_kwh"));
                 above_dock(s, |s| self.jobs.draw(cx, s, &host, conn, tracked, price, cur, macos));
                 b'j'

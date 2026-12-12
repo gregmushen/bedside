@@ -171,7 +171,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
         let _ = cn.send(&b);
     }
 

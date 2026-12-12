@@ -193,8 +193,6 @@ pub struct Daemon<'a> {
     procs_w: procs::PowerMean,
     /// TCP authentication ([api] auth) and the tokens it checks
     mode: Mode,
-    /// [api] encrypt: encrypted sessions for TCP clients
-    encrypt: auth::Encrypt,
     tokens: Option<auth::Tokens>,
     limiter: auth::Limiter,
     tokens_check_ns: u64,
@@ -204,8 +202,6 @@ pub struct Daemon<'a> {
     /// reusable scratch buffers (avoids per-tick / per-request allocations)
     dir_buf: Vec<u8>,
     live_buf: Vec<u8>,
-    /// the same `L` frame with milliseconds (`SUBSCRIBE_MS`)
-    live_ms_buf: Vec<u8>,
     text_buf: String,
     read_buf: Vec<u8>,
 }
@@ -230,7 +226,6 @@ impl<'a> Daemon<'a> {
         let agents = crate::features::agents_tracker(cfg);
         let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-        let encrypt = api::encrypt_setup(cfg, mode).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
         let mut d = Daemon {
             cfg,
@@ -273,14 +268,12 @@ impl<'a> Daemon<'a> {
             listening: crate::listening::Collector::new(),
             procs_w: procs::PowerMean::default(),
             mode,
-            encrypt,
             tokens,
             limiter: auth::Limiter::default(),
             tokens_check_ns: 0,
             refused_local: false,
             dir_buf: Vec::new(),
             live_buf: Vec::new(),
-            live_ms_buf: Vec::new(),
             text_buf: String::new(),
             read_buf: vec![0u8; 16384],
         };
@@ -336,7 +329,7 @@ impl<'a> Daemon<'a> {
     fn build_info(&mut self) {
         self.info_gen = self.reg.generation;
         let c = self.cfg;
-        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, interval_text(c));
+        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\n", self.host, proto::VERSION, interval_text(c));
         // a development build says so after the version (absent on a release)
         if let Some(b) = sys::BUILD.info_value() {
             s += &format!("build={b}\n");
@@ -346,10 +339,8 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
-        s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
-        // `p` takes a pid list (bedside after 0.3.0)
-        s += &format!("procs={}\nproc_pids=1\n", self.procs.keys_text());
-        s += "listening=1\n";
+        s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
+        s += &format!("procs={}\n", self.procs.keys_text());
         // the local socket answers `v` and `u` (storage settings)
         #[cfg(feature = "storage")]
         {
@@ -721,10 +712,8 @@ impl<'a> Daemon<'a> {
         let generation = self.reg.generation;
         let mut dir = std::mem::take(&mut self.dir_buf);
         let mut live = std::mem::take(&mut self.live_buf);
-        let mut live_ms = std::mem::take(&mut self.live_ms_buf);
         dir.clear();
         live.clear();
-        live_ms.clear();
         for i in 0..self.clients.len() {
             if !self.clients[i].subscribed || self.clients[i].dead {
                 continue;
@@ -741,17 +730,15 @@ impl<'a> Daemon<'a> {
                 self.clients[i].out.extend_from_slice(&dir);
                 self.clients[i].dir_gen = generation;
             }
-            let buf = if self.clients[i].live_ms { &mut live_ms } else { &mut live };
-            if buf.is_empty() {
-                self.write_live(buf, self.clients[i].live_ms);
+            if live.is_empty() {
+                self.write_live(&mut live);
             }
             let c = &mut self.clients[i];
-            c.out.extend_from_slice(buf);
+            c.out.extend_from_slice(&live);
             c.flush();
         }
         self.dir_buf = dir;
         self.live_buf = live;
-        self.live_ms_buf = live_ms;
         self.clients.retain(|c| !c.dead);
         Ok(())
     }
@@ -802,11 +789,11 @@ impl<'a> Daemon<'a> {
         proto::end(b, at);
     }
 
-    /// The `L` frame of the last sample; with `ms` (a client that asked
-    /// with `SUBSCRIBE_MS`) its milliseconds after the values.
-    fn write_live(&self, b: &mut Vec<u8>, ms: bool) {
+    /// The `L` frame of the last sample, taken at Unix milliseconds.
+    fn write_live(&self, b: &mut Vec<u8>) {
         let vals = self.sample.vals.iter().map(|&v| if v == MISSING { proto::NONE } else { proto::clamp32(v) });
-        proto::encode_live(b, self.sample.t, ms.then_some(self.sample_ms), vals);
+        let ms = self.sample.t.saturating_mul(1000).saturating_add(i64::from(self.sample_ms));
+        proto::encode_live(b, ms, vals);
     }
 }
 
@@ -858,9 +845,6 @@ pub fn main(cfg: &Config) -> io::Result<()> {
     );
     if !cfg.listen.is_empty() {
         elog!("TCP API auth: {}", d.auth_mode().name());
-        if d.encrypt != auth::Encrypt::Off {
-            elog!("TCP API encryption: {}", d.encrypt.name());
-        }
     }
     crate::features::collector_start(cfg);
     d.run()?;
@@ -887,16 +871,20 @@ pub fn fuzz_requests(data: &[u8]) {
     let Some((ip, inbuf)) = fuzz_frames(rest) else { return };
     D.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(|| fuzz_daemon(auth::Encrypt::Off));
-        fuzz_answer(d, flags & 1 != 0, ip, inbuf);
+        let d = slot.get_or_insert_with(fuzz_daemon);
+        // after the hello, which this target does not fuzz (handshake does)
+        let mut b = Vec::with_capacity(9 + inbuf.len());
+        auth::encode_hello(&mut b);
+        b.extend_from_slice(&inbuf);
+        fuzz_answer(d, flags & 1 != 0, ip, b);
     });
 }
 
 /// Fuzzing (`fuzz/fuzz_targets/handshake.rs`): [`fuzz_requests`] for a
-/// TCP client of a daemon with `[api] encrypt = "on"`: the `a` with caps,
-/// `x` and its Noise message, `h` beside them. `data` is as there (the
-/// flags byte is not read).
-#[cfg(all(any(test, fuzzing), feature = "encrypt"))]
+/// TCP client, from its first frame: the hello `a` (of any version), `x`
+/// and its Noise message, requests before or between them. `data` is as
+/// there (the flags byte is not read).
+#[cfg(all(any(test, fuzzing), feature = "net"))]
 pub fn fuzz_handshake(data: &[u8]) {
     use std::cell::RefCell;
     thread_local! {
@@ -906,7 +894,7 @@ pub fn fuzz_handshake(data: &[u8]) {
     let Some((ip, inbuf)) = fuzz_frames(rest) else { return };
     D.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(|| fuzz_daemon(auth::Encrypt::On));
+        let d = slot.get_or_insert_with(fuzz_daemon);
         fuzz_answer(d, true, ip, inbuf);
     });
 }
@@ -916,7 +904,7 @@ pub fn fuzz_handshake(data: &[u8]) {
 /// `data` describes ([`crate::fuzzing::sealed_stream`]): requests sealed
 /// whole or cut anywhere, changed, replayed or sent in the clear. A
 /// record that does not verify drops the client; nothing panics.
-#[cfg(all(any(test, fuzzing), feature = "encrypt"))]
+#[cfg(all(any(test, fuzzing), feature = "net"))]
 pub fn fuzz_records(data: &[u8]) {
     use std::cell::RefCell;
     use std::io::Read;
@@ -925,19 +913,18 @@ pub fn fuzz_records(data: &[u8]) {
     }
     D.with(|cell| {
         let mut slot = cell.borrow_mut();
-        let d = slot.get_or_insert_with(|| fuzz_daemon(auth::Encrypt::Required));
+        let d = slot.get_or_insert_with(fuzz_daemon);
         d.limiter = auth::Limiter::default();
         let Ok((mut peer, stream)) = sys::LocalStream::pair() else { return };
         let _ = stream.set_nonblocking(true);
         let _ = peer.set_nonblocking(true);
         let mut c = Client::new(proto::Stream::Local(stream), true, sys::mono_ns());
         c.peer = Some(std::net::Ipv4Addr::new(100, 64, 0, 1).into());
-        c.admit(d.mode);
         d.clients.push(c);
         let i = d.clients.len() - 1;
         // the handshake, as bedside-client makes it
         let mut a = Vec::new();
-        auth::encode_hello(&mut a, Some(auth::caps::ENCRYPT));
+        auth::encode_hello(&mut a);
         let mut got = Vec::new();
         let mut take = |d: &mut Daemon, input: Vec<u8>, got: &mut Vec<u8>| -> Option<(u8, Vec<u8>)> {
             d.clients[i].inbuf = input;
@@ -955,8 +942,8 @@ pub fn fuzz_records(data: &[u8]) {
             got.drain(..n);
             Some(f)
         };
-        let Some((auth::resp::CHALLENGE, ch)) = take(d, a, &mut got) else { panic!("no challenge") };
-        let prologue = auth::noise_prologue(auth::caps::ENCRYPT, &ch, "fuzz");
+        let Some((auth::resp::CHALLENGE, ch)) = take(d, a.clone(), &mut got) else { panic!("no challenge") };
+        let prologue = auth::noise_prologue(&a[5..], &ch, "fuzz");
         let Ok((init, m1)) = bedside_client::secure::Initiator::start(&[0x5a; 32], &prologue) else { panic!("initiator") };
         let mut x = Vec::new();
         auth::encode_key_exchange(&mut x, "fuzz", &m1);
@@ -1024,24 +1011,15 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
 }
 
 /// The daemon a fuzz target keeps for its whole run: auth = required with
-/// one token ("fuzz", 0x5a × 32), `[api] encrypt` as given, an hour and a
-/// half of history.
+/// one token ("fuzz", 0x5a × 32), an hour and a half of history.
 #[cfg(any(test, fuzzing))]
-fn fuzz_daemon(encrypt: auth::Encrypt) -> Daemon<'static> {
+fn fuzz_daemon() -> Daemon<'static> {
     use std::sync::atomic::AtomicU32;
     static N: AtomicU32 = AtomicU32::new(0);
     let root = std::env::temp_dir().join(format!("bedside-fuzz-daemon-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     let _ = std::fs::remove_dir_all(&root);
-    let cfg = Config {
-        data_dir: root.clone(),
-        interval: 1,
-        jobs: false,
-        agents: false,
-        tokens: root.join("tokens"),
-        auth: "required".into(),
-        encrypt,
-        ..Config::default()
-    };
+    let cfg =
+        Config { data_dir: root.clone(), interval: 1, jobs: false, agents: false, tokens: root.join("tokens"), auth: "required".into(), ..Config::default() };
     auth::write_tokens(&cfg.tokens, &[auth::Token { name: "fuzz".into(), secret: [0x5a; 32], extra: String::new() }]).expect("tokens file");
     let cfg: &'static Config = Box::leak(Box::new(cfg));
     let mut d = Daemon::new(cfg).expect("daemon");
@@ -1069,7 +1047,6 @@ fn fuzz_answer(d: &mut Daemon, tcp: bool, ip: std::net::Ipv4Addr, inbuf: Vec<u8>
     if tcp {
         c.peer = Some(ip.into());
     }
-    c.admit(d.mode);
     c.inbuf = inbuf;
     c.eof = true;
     d.clients.push(c);
@@ -1104,7 +1081,16 @@ mod tests {
         b
     }
 
+    /// A local client past its hello (the handshake's tests send theirs:
+    /// [`attach_hello`]).
     pub(super) fn attach(d: &mut Daemon) -> LocalStream {
+        let a = attach_hello(d);
+        d.clients.last_mut().unwrap().open();
+        a
+    }
+
+    /// A local client that has sent nothing yet.
+    pub(super) fn attach_hello(d: &mut Daemon) -> LocalStream {
         let (a, b) = LocalStream::pair().unwrap();
         b.set_nonblocking(true).unwrap();
         d.clients.push(Client::new(proto::Stream::Local(b), false, sys::mono_ns()));
@@ -1354,7 +1340,7 @@ mod tests {
         d.reg.add("x.new", 1);
         d.tick(now + 2).unwrap();
         assert_eq!(d.info_gen, d.reg.generation);
-        assert!(String::from_utf8_lossy(&d.info).contains("\nproto=3\n"));
+        assert!(String::from_utf8_lossy(&d.info).contains("\nproto=4\n"));
     }
 
     /// Every frame client `i` has been sent so far.
@@ -1379,13 +1365,11 @@ mod tests {
         out
     }
 
-    /// A quarter-second interval: the info says `interval=0.25`; a client
-    /// that subscribed with SUBSCRIBE_MS gets each `L` with its
-    /// milliseconds, one that did not (bedside-client 0.3.0, bedside's own
-    /// TUI) exactly the frames it got before: whole seconds, the same
-    /// bytes. The store keeps the first sample of each second.
+    /// A quarter-second interval: the info says `interval=0.25`, and each
+    /// `L` carries its time to the millisecond. The store keeps the first
+    /// sample of each second.
     #[test]
-    fn subsecond_samples_carry_milliseconds_for_clients_that_ask() {
+    fn subsecond_samples_carry_milliseconds() {
         let (_root, mut cfg) = test_cfg("dsubsec");
         (cfg.interval, cfg.subsec_ms) = crate::config::parse_interval("0.25").unwrap();
         assert_eq!(sample_period_ns(&cfg), 250_000_000);
@@ -1396,15 +1380,12 @@ mod tests {
 interval=0.25
 "
         ));
-        let mut old = attach(&mut d);
-        let mut new = attach(&mut d);
-        old.write_all(&[1, 0, 0, 0, req::SUBSCRIBE]).unwrap();
-        d.read_client(0);
+        let mut c = attach(&mut d);
         let mut s = Vec::new();
-        proto::encode_subscribe(&mut s, proto::SUBSCRIBE_MS);
-        new.write_all(&s).unwrap();
-        d.read_client(1);
-        assert!(d.clients[1].live_ms && !d.clients[0].live_ms);
+        proto::encode_subscribe(&mut s);
+        c.write_all(&s).unwrap();
+        d.read_client(0);
+        assert!(d.clients[0].subscribed);
         let t = sys::now();
         let mut appended = Vec::new();
         for (dt, ms) in [(0, 0), (0, 250), (0, 500), (0, 750), (1, 0), (1, 250)] {
@@ -1413,19 +1394,12 @@ interval=0.25
             appended.push(d.stored_t);
         }
         assert_eq!(appended, [t, t, t, t, t + 1, t + 1], "one sample a second to the store");
-        let lives = |f: Vec<(u8, Vec<u8>)>| f.into_iter().filter(|(ty, _)| *ty == resp::LIVE).map(|(_, p)| p).collect::<Vec<_>>();
-        let (o, n) = (lives(drain(&mut d, 0, &mut old)), lives(drain(&mut d, 1, &mut new)));
-        assert_eq!((o.len(), n.len()), (6, 6));
+        let lives: Vec<_> = drain(&mut d, 0, &mut c).into_iter().filter(|(ty, _)| *ty == resp::LIVE).map(|(_, p)| p).collect();
+        assert_eq!(lives.len(), 6);
         let mut v = Vec::new();
-        let times: Vec<_> = n.iter().map(|p| proto::decode_live_time(p, &mut v).unwrap()).collect();
-        let ms: Vec<i64> = times.iter().map(|t| t.unix_ms() - t.secs * 1000).collect();
-        assert_eq!(ms, [0, 250, 500, 750, 0, 250]);
-        assert!(times.windows(2).all(|w| w[0].unix_ms() < w[1].unix_ms()), "distinct, increasing");
-        for (o, n) in o.iter().zip(&n) {
-            // the old client's frame: the new one's without the last two bytes
-            assert_eq!(&o[..], &n[..n.len() - 2]);
-            assert_eq!(proto::decode_live_time(o, &mut v).unwrap().millis, None);
-        }
+        let times: Vec<_> = lives.iter().map(|p| proto::decode_live(p, &mut v).unwrap()).collect();
+        let ms: Vec<i64> = times.iter().map(|x| x.unix_ms() - t * 1000).collect();
+        assert_eq!(ms, [0, 250, 500, 750, 1000, 1250]);
     }
 
     /// Under a second, a reading a collector takes now and then (Linux's

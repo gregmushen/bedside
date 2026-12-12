@@ -1,12 +1,17 @@
-//! The client half of the token handshake (protocol version 2;
-//! docs/PROTOCOL.md "Authentication"), and the HMAC both halves compute.
+//! The handshake every connection starts with (docs/PROTOCOL.md,
+//! "Handshake"), and the tokens a TCP client authenticates with.
 //!
-//! A daemon with `[api] auth = "required"` serves a TCP client only after
-//! it proves that it holds a secret from the daemon's tokens file: the
-//! client asks for a challenge (`a`), the daemon sends a fresh nonce (`A`),
-//! the client answers with its name and `HMAC-SHA256(secret, nonce ||
-//! "bedside-auth-v1")` (`h`), and the daemon accepts (`K`) or refuses (`E`).
-//! No secret crosses the wire. The local socket or pipe needs no token.
+//! The client sends a hello (`a`) with its protocol version; the daemon
+//! answers its challenge (`A`) with its own version and whether it wants a
+//! token. A daemon of another version answers with an error that says
+//! which side to upgrade, and a challenge of another version stops the
+//! client: either is [`ConnError::Version`]. The local socket or pipe, a
+//! command such as `ssh HOST bedside connect --stdio`, and TCP to a daemon
+//! with `[api] auth = "off"` need no token. A daemon that requires one is
+//! answered with `x`, the first message of a Noise handshake keyed by the
+//! token's secret; its `X` proves it holds the secret too, and every byte
+//! after it, both ways, is encrypted (the `secure` module). No secret
+//! crosses the wire.
 //!
 //! A client's credentials are one line, `NAME SECRET`, as
 //! `bedside token add NAME` prints it on the daemon's host; a
@@ -15,66 +20,24 @@
 //!
 //! [`open`] and [`handshake`] run the handshake on a blocking connection;
 //! [`Handshake`] is the same, fed frame by frame, for an event loop.
-//!
-//! With the `encrypt` feature a client can ask for an encrypted session
-//! ([`Encrypt`], [`open_with`], [`Handshake::with_encrypt`]): where the
-//! daemon offers one, the token's secret keys a Noise handshake in place of
-//! the HMAC, and everything after it is encrypted (the `secure` module).
-//! Without it, or with [`Encrypt::Off`] (the default), the bytes on the
-//! wire are those of every earlier version.
 use crate::addr::Addr;
 use crate::conn::Conn;
 use crate::error::{AuthError, ConnError};
-pub use bedside_proto::auth::Encrypt;
-#[cfg(feature = "remote")]
-use bedside_proto::auth::{MAC_LEN, Nonce};
-use bedside_proto::auth::{SECRET_LEN, Secret, parse_challenge_full, req, resp, unhex, valid_name};
+use bedside_proto::auth::{SECRET_LEN, Secret, parse_challenge, resp, unhex, valid_name};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "remote")]
-use hmac::{Hmac, KeyInit, Mac};
-#[cfg(feature = "remote")]
-use sha2::Sha256;
-
 // ----------------------------------------------------------------- crypto
-
-/// The HMAC-SHA256 state after (nonce || CONTEXT) under `secret`.
-#[cfg(feature = "remote")]
-fn hmac_of(secret: &Secret, nonce: &Nonce) -> Hmac<Sha256> {
-    // HMAC pads a key shorter than the hash's 64-byte block with zeros: a
-    // 32-byte secret padded here is the same key, and needs no fallible
-    // variable-length constructor
-    let mut key = [0u8; 64];
-    key[..SECRET_LEN].copy_from_slice(secret);
-    let mut m = <Hmac<Sha256> as KeyInit>::new(&key.into());
-    m.update(nonce);
-    m.update(bedside_proto::auth::CONTEXT);
-    m
-}
-
-/// HMAC-SHA256(secret, nonce || CONTEXT): the tag of an `h` response.
-#[cfg(feature = "remote")]
-pub fn mac(secret: &Secret, nonce: &Nonce) -> [u8; MAC_LEN] {
-    hmac_of(secret, nonce).finalize().into_bytes().into()
-}
-
-/// Whether `tag` is the MAC of `nonce` under `secret` (the daemon's
-/// check); constant time in the tag's contents.
-#[cfg(feature = "remote")]
-pub fn verify(secret: &Secret, nonce: &Nonce, tag: &[u8]) -> bool {
-    hmac_of(secret, nonce).verify_slice(tag).is_ok()
-}
 
 /// Short public fingerprint of a secret (the first 4 bytes of its SHA-256,
 /// in hex), to tell tokens apart without showing them.
 #[cfg(feature = "remote")]
 pub fn fingerprint(secret: &Secret) -> String {
     use sha2::Digest;
-    let h = Sha256::digest(secret);
+    let h = sha2::Sha256::digest(secret);
     bedside_proto::auth::hex(&h[..4])
 }
 
@@ -372,15 +335,11 @@ pub fn load_key(spec: &str) -> Result<Key, KeyError> {
 /// an encrypted session that switches the connection to records.
 pub struct Handshake {
     key: Option<Key>,
-    sent: bool,
-    encrypt: Encrypt,
-    /// `encrypt` was set by [`Handshake::with_encrypt`], not defaulted
-    encrypt_set: bool,
-    /// the caps byte our `a` carried
-    asked: Option<u8>,
-    #[cfg(feature = "encrypt")]
+    /// the hello's payload (the Noise prologue starts with it)
+    hello: Vec<u8>,
+    #[cfg(feature = "remote")]
     init: Option<crate::secure::Initiator>,
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "remote")]
     session: Option<crate::secure::Channel>,
 }
 
@@ -388,7 +347,7 @@ pub struct Handshake {
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Done {
-    /// authenticated as this token name
+    /// authenticated as the token's name, over an encrypted session
     Authenticated,
     /// the daemon does not need a token here (the local socket, or auth off)
     Open,
@@ -402,104 +361,87 @@ impl Handshake {
         Ok(Handshake::with_key(key))
     }
 
-    /// With a key already loaded (None: none). Encryption is
-    /// [`Encrypt::On`] unless [`Handshake::with_encrypt`] says otherwise:
-    /// a build with the `encrypt` feature asks for it and gets it from a
-    /// daemon that offers it, and goes on plain with one that does not
-    /// (bedside-client 0.3.0 asked only when told to).
+    /// With a key already loaded (None: none). Give a key only for a TCP
+    /// connection: a daemon that does not ask for it (auth off, or the
+    /// local socket) fails the handshake with [`AuthError::NotEncrypted`]
+    /// rather than going on in the clear.
     pub fn with_key(key: Option<Key>) -> Handshake {
         Handshake {
             key,
-            sent: false,
-            encrypt: Encrypt::On,
-            encrypt_set: false,
-            asked: None,
-            #[cfg(feature = "encrypt")]
+            hello: Vec::new(),
+            #[cfg(feature = "remote")]
             init: None,
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "remote")]
             session: None,
         }
     }
 
-    /// Ask for an encrypted session ([`Encrypt::On`]: when the daemon
-    /// offers one; [`Encrypt::Required`]: fail with
-    /// [`AuthError::NotEncrypted`] when it does not). Encryption needs a
-    /// token and a build with the `encrypt` feature; without the feature
-    /// `On` is plain and `Required` fails with [`AuthError::NoEncrypt`].
-    pub fn with_encrypt(mut self, encrypt: Encrypt) -> Handshake {
-        self.encrypt = encrypt;
-        self.encrypt_set = true;
-        self
-    }
-
-    /// The first frame to send (`a`), as every client before encryption
-    /// sends it; [`Handshake::first_frame`] asks for encryption when it is on.
-    pub fn hello(b: &mut Vec<u8>) {
-        bedside_proto::simple(b, req::HELLO);
-    }
-
-    /// The first frame to send: `a`, with the encryption capability when
-    /// this handshake asks for encryption (and the build can encrypt).
+    /// The first frame to send: the hello (`a`), with this protocol's
+    /// version.
     pub fn first_frame(&mut self, b: &mut Vec<u8>) {
-        self.asked = (cfg!(feature = "encrypt") && self.encrypt != Encrypt::Off).then_some(bedside_proto::auth::caps::ENCRYPT);
-        bedside_proto::auth::encode_hello(b, self.asked);
+        let at = b.len();
+        bedside_proto::auth::encode_hello(b);
+        self.hello = b[at + 5..].to_vec();
     }
 
-    /// Feed one received frame. Ok(None): keep going (an `h` or `x` may
-    /// have been written to `out`); Ok(Some(_)): done (call
-    /// [`Handshake::finish`]); Err: authentication failed.
-    pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, AuthError> {
+    /// Feed one received frame. Ok(None): keep going (an `x` may have been
+    /// written to `out`); Ok(Some(_)): done (call [`Handshake::finish`]);
+    /// Err: the daemon speaks another protocol version
+    /// ([`ConnError::Version`]) or authentication failed
+    /// ([`ConnError::Auth`]).
+    pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, ConnError> {
         match ty {
-            bedside_proto::resp::ERR => match AuthError::from_handshake(&String::from_utf8_lossy(payload)) {
-                // asked for by this host's setting, but not in this build
-                AuthError::EncryptRequired if self.encrypt_set && self.encrypt != Encrypt::Off && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
-                e => Err(e),
-            },
-            resp::CHALLENGE if !self.sent => {
-                // a nonce comes with auth = required, none with auth = off;
-                // caps only if we asked for them
-                let ch = parse_challenge_full(payload).map_err(|_| AuthError::BadChallenge)?;
-                #[cfg(feature = "encrypt")]
-                let offered = self.asked.is_some() && ch.offers_encryption();
-                match (ch.nonce, &self.key) {
-                    #[cfg(feature = "encrypt")]
-                    (Some(_), Some(k)) if offered => {
-                        let caps = self.asked.unwrap_or(0);
-                        let prologue = bedside_proto::auth::noise_prologue(caps, payload, &k.name);
-                        let (init, msg) = crate::secure::Initiator::start(&k.secret, &prologue).map_err(|e| AuthError::Other(e.to_string()))?;
-                        bedside_proto::auth::encode_key_exchange(out, &k.name, &msg);
-                        self.init = Some(init);
-                        self.sent = true;
-                        Ok(None)
-                    }
-                    (Some(_), None) => Err(AuthError::NoToken),
-                    _ if self.encrypt == Encrypt::Required && !cfg!(feature = "encrypt") => Err(AuthError::NoEncrypt),
-                    // not offered, or offered without auth (nothing to key it)
-                    _ if self.encrypt == Encrypt::Required => Err(AuthError::NotEncrypted),
-                    #[cfg(feature = "remote")]
-                    (Some(n), Some(k)) => {
-                        bedside_proto::auth::encode_response(out, &k.name, &mac(&k.secret, &n));
-                        self.sent = true;
-                        Ok(None)
-                    }
-                    #[cfg(not(feature = "remote"))]
-                    (Some(_), Some(_)) => {
-                        let _ = out;
-                        Err(AuthError::NoRemote)
-                    }
-                    (None, _) => Ok(Some(Done::Open)),
+            bedside_proto::resp::ERR => {
+                let text = String::from_utf8_lossy(payload);
+                if let Some(v) = bedside_proto::auth::parse_version_error(&text) {
+                    return Err(ConnError::Version { daemon: v });
                 }
+                // a protocol 3 daemon with `encrypt = "required"` refuses
+                // a hello whose first byte (its caps) does not ask for it
+                if text == "EncryptRequired" {
+                    return Err(ConnError::Version { daemon: 3 });
+                }
+                Err(AuthError::from_handshake(&text).into())
             }
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "remote")]
+            resp::CHALLENGE if self.init.is_none() && self.session.is_none() => self.on_challenge(payload, out),
+            #[cfg(not(feature = "remote"))]
+            resp::CHALLENGE => self.on_challenge(payload, out),
+            #[cfg(feature = "remote")]
             resp::KEY_EXCHANGE if self.init.is_some() => {
                 let Some(init) = self.init.take() else { return Ok(None) };
                 self.session = Some(init.finish(payload).map_err(|_| AuthError::ServerProof)?);
                 Ok(Some(Done::Authenticated))
             }
-            #[cfg(feature = "encrypt")]
-            _ if self.init.is_some() => Ok(None),
-            resp::OK if self.sent => Ok(Some(Done::Authenticated)),
-            _ => Ok(None),
+            _ => Err(ConnError::corrupt("handshake answer")),
+        }
+    }
+
+    /// The daemon's challenge: go on in the clear, or answer with `x`.
+    fn on_challenge(&mut self, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, ConnError> {
+        let ch = parse_challenge(payload).map_err(|_| AuthError::BadChallenge)?;
+        if ch.version != bedside_proto::VERSION {
+            return Err(ConnError::Version { daemon: ch.version });
+        }
+        match (ch.mode, &self.key) {
+            (bedside_proto::auth::Mode::Off, None) => Ok(Some(Done::Open)),
+            // a token, and a daemon that asks for none: an attacker who
+            // answers in its place would get the session in the clear
+            (bedside_proto::auth::Mode::Off, Some(_)) => Err(AuthError::NotEncrypted.into()),
+            (bedside_proto::auth::Mode::Required, None) => Err(AuthError::NoToken.into()),
+            #[cfg(feature = "remote")]
+            (bedside_proto::auth::Mode::Required, Some(k)) => {
+                let prologue = bedside_proto::auth::noise_prologue(&self.hello, payload, &k.name);
+                let (init, msg) = crate::secure::Initiator::start(&k.secret, &prologue).map_err(|e| AuthError::Other(e.to_string()))?;
+                bedside_proto::auth::encode_key_exchange(out, &k.name, &msg);
+                self.init = Some(init);
+                Ok(None)
+            }
+            #[cfg(not(feature = "remote"))]
+            (bedside_proto::auth::Mode::Required, Some(_)) => {
+                let _ = out;
+                Err(AuthError::NoRemote.into())
+            }
         }
     }
 
@@ -507,7 +449,7 @@ impl Handshake {
     /// encrypted session if the handshake set one up (a no-op otherwise).
     /// Call it before reading or sending anything else on `cn`.
     pub fn finish(&mut self, cn: &mut Conn) -> Result<(), ConnError> {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "remote")]
         if let Some(ch) = self.session.take() {
             return cn.start_encryption(ch);
         }
@@ -518,47 +460,45 @@ impl Handshake {
     /// Whether the handshake set up an encrypted session (until
     /// [`Handshake::finish`] hands it to the connection).
     pub fn is_encrypted(&self) -> bool {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "remote")]
         return self.session.is_some();
-        #[cfg(not(feature = "encrypt"))]
+        #[cfg(not(feature = "remote"))]
         false
     }
 }
 
-/// Connect to `addr` and, over TCP, run the handshake with `token`
-/// (None: none), encrypted where both sides can ([`Encrypt::On`],
-/// [`Handshake::with_key`]). The local socket needs no token. `timeout` bounds the
-/// lookup of a TCP host's name, and the handshake (None: no limit).
+/// The daemon's answer to a hello sent without a key ([`crate::Client::over_command`]
+/// reads it before the first answer): Ok for a challenge that asks for no
+/// token.
+pub(crate) fn check_open(ty: u8, payload: &[u8]) -> Result<(), ConnError> {
+    match Handshake::with_key(None).on_frame(ty, payload, &mut Vec::new())? {
+        Some(_) => Ok(()),
+        None => Err(ConnError::corrupt("handshake answer")),
+    }
+}
+
+/// Connect to `addr` and run the handshake: over TCP with `token` (None:
+/// none), which sets up an encrypted session; elsewhere with none. The
+/// local socket needs no token. `timeout` bounds the lookup of a TCP
+/// host's name, and the handshake (None: no limit).
 pub fn open(addr: &Addr, token: Option<&TokenSpec>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
     let cn = Conn::open_timeout(addr, timeout)?;
     handshake(cn, token, timeout)
 }
 
-/// Run the client handshake on a fresh connection (a no-op on the local
-/// socket or pipe and over a child process, which need no token).
+/// Run the client handshake on a fresh connection, with `token` over TCP
+/// (the local socket or pipe and a child process need none: it is not
+/// even read there).
 pub fn handshake(cn: Conn, token: Option<&TokenSpec>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
-    if !cn.stream().is_tcp() {
-        return Ok(cn);
-    }
+    let token = if cn.stream().is_tcp() { token } else { None };
     let hs = Handshake::new(token).map_err(|e| ConnError::Auth(e.into()))?;
     run(cn, hs, timeout)
 }
 
-/// [`open`] with an encryption setting ([`Handshake::with_encrypt`]).
-pub fn open_with(addr: &Addr, token: Option<&TokenSpec>, encrypt: Encrypt, timeout: Option<Duration>) -> Result<Conn, ConnError> {
-    let cn = Conn::open_timeout(addr, timeout)?;
-    if !cn.stream().is_tcp() {
-        return Ok(cn);
-    }
-    let hs = Handshake::new(token).map_err(|e| ConnError::Auth(e.into()))?.with_encrypt(encrypt);
-    run(cn, hs, timeout)
-}
-
-/// [`handshake`] with a key already loaded (None: none).
+/// [`handshake`] with a key already loaded (None: none), used over TCP
+/// only.
 pub fn handshake_with_key(cn: Conn, key: Option<Key>, timeout: Option<Duration>) -> Result<Conn, ConnError> {
-    if !cn.stream().is_tcp() {
-        return Ok(cn);
-    }
+    let key = if cn.stream().is_tcp() { key } else { None };
     run(cn, Handshake::with_key(key), timeout)
 }
 
@@ -600,39 +540,13 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
     }
 }
 
-#[cfg(all(test, feature = "remote"))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use bedside_proto::auth::hex;
+    use bedside_proto::auth::{Mode, Nonce, encode_challenge, hex};
 
     const S1: Secret = [7u8; 32];
     const N1: Nonce = [1u8; 32];
-
-    /// RFC 4231 test case 2 (HMAC-SHA256 with key "Jefe"), to pin the crate.
-    #[test]
-    fn hmac_sha256_matches_rfc4231() {
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(b"Jefe").unwrap();
-        m.update(b"what do ya want for nothing?");
-        assert_eq!(hex(&m.finalize().into_bytes()), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-    }
-
-    #[test]
-    fn mac_binds_secret_nonce_and_context() {
-        let t = mac(&S1, &N1);
-        assert!(verify(&S1, &N1, &t));
-        let mut s2 = S1;
-        s2[31] ^= 1;
-        assert!(!verify(&s2, &N1, &t), "wrong secret");
-        let mut n2 = N1;
-        n2[0] ^= 0x80;
-        assert!(!verify(&S1, &n2, &t), "replayed on another nonce");
-        assert!(!verify(&S1, &N1, &t[..31]), "short tag");
-        assert!(!verify(&S1, &N1, &[]), "empty tag");
-        // the context string is part of it
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&S1).unwrap();
-        m.update(&N1);
-        assert_ne!(&m.finalize().into_bytes()[..], &t[..]);
-    }
 
     #[test]
     fn key_lines() {
@@ -643,15 +557,6 @@ mod tests {
         assert!(Key::parse("").is_err() && Key::parse("laptop").is_err() && Key::parse("laptop 00ff").is_err());
         assert!(format!("{k:?}").starts_with("Key(laptop, sha256:"));
         assert!(!format!("{k:?}").contains(&s));
-    }
-
-    /// The padded key of `hmac_of` is the key `new_from_slice` takes.
-    #[test]
-    fn padded_key_is_the_same_hmac() {
-        let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&S1).unwrap();
-        m.update(&N1);
-        m.update(bedside_proto::auth::CONTEXT);
-        assert_eq!(&m.finalize().into_bytes()[..], &mac(&S1, &N1)[..]);
     }
 
     #[test]
@@ -671,89 +576,66 @@ mod tests {
         assert!(matches!(load_key("file:/surely/not/here/bedside.key"), Err(KeyError::NotFound(_))));
     }
 
+    fn challenge(mode: Mode, nonce: Option<&Nonce>) -> Vec<u8> {
+        let mut ch = Vec::new();
+        encode_challenge(&mut ch, mode, nonce);
+        ch.split_off(5)
+    }
+
     #[test]
     fn handshake_errors_are_typed() {
         let mut hs = Handshake::with_key(None);
-        let mut out = Vec::new();
-        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"AuthFailed", &mut out), Err(AuthError::Rejected)));
-        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"Sys", &mut out), Err(AuthError::Other(s)) if s == "Sys"));
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, b"", &mut out), Err(AuthError::BadChallenge)));
-        let mut ch = Vec::new();
-        bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Required, Some(&N1));
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, &ch[5..], &mut out), Err(AuthError::NoToken)));
-        ch.clear();
-        bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Off, None);
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, &ch[5..], &mut out), Ok(Some(Done::Open))));
-    }
-
-    /// The encryption setting decides at the challenge: `Off` sends what
-    /// every client before it did; `On` falls back to the HMAC where the
-    /// daemon offers nothing; `Required` never does.
-    #[test]
-    fn encryption_settings_decide_at_the_challenge() {
-        use bedside_proto::auth::{Mode, encode_challenge, encode_challenge_caps};
-        let key = Key { name: "laptop".into(), secret: S1 };
         let mut b = Vec::new();
-        let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(Encrypt::Off);
         hs.first_frame(&mut b);
-        assert_eq!(b, [1, 0, 0, 0, b'a'], "off: the old hello");
-        // the default is on: asked for where the build can encrypt
-        b.clear();
-        Handshake::with_key(Some(key.clone())).first_frame(&mut b);
-        assert_eq!(b.len(), if cfg!(feature = "encrypt") { 6 } else { 5 }, "{b:?}");
-        let mut old = Vec::new();
-        encode_challenge(&mut old, Mode::Required, Some(&N1));
-        let mut no_auth = Vec::new();
-        encode_challenge(&mut no_auth, Mode::Off, None);
-        for enc in [Encrypt::On, Encrypt::Required] {
-            b.clear();
-            let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(enc);
-            hs.first_frame(&mut b);
-            if cfg!(feature = "encrypt") {
-                assert_eq!(b, [2, 0, 0, 0, b'a', 1]);
-            } else {
-                assert_eq!(b, [1, 0, 0, 0, b'a'], "a build that cannot encrypt does not ask");
-            }
-            let mut out = Vec::new();
-            let r = hs.on_frame(resp::CHALLENGE, &old[5..], &mut out);
-            match enc {
-                Encrypt::On => {
-                    assert!(matches!(r, Ok(None)));
-                    assert_eq!(out[4], req::RESPONSE, "the plain HMAC response");
-                }
-                _ if cfg!(feature = "encrypt") => assert!(matches!(r, Err(AuthError::NotEncrypted)), "{r:?}"),
-                _ => assert!(matches!(r, Err(AuthError::NoEncrypt)), "{r:?}"),
-            }
-            // a daemon without auth has nothing to key a session with
-            let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(enc);
-            hs.first_frame(&mut Vec::new());
-            let r = hs.on_frame(resp::CHALLENGE, &no_auth[5..], &mut out);
-            assert_eq!(matches!(r, Ok(Some(Done::Open))), enc == Encrypt::On, "{r:?}");
-            // no token: that is the error, whatever the setting
-            let mut hs = Handshake::with_key(None).with_encrypt(enc);
-            hs.first_frame(&mut Vec::new());
-            assert!(matches!(hs.on_frame(resp::CHALLENGE, &old[5..], &mut out), Err(AuthError::NoToken)));
-        }
-        // a daemon that offers: the Noise message instead of the HMAC
-        let mut offer = Vec::new();
-        encode_challenge_caps(&mut offer, Mode::Required, Some(&N1), 1);
-        let mut hs = Handshake::with_key(Some(key.clone())).with_encrypt(Encrypt::On);
-        hs.first_frame(&mut Vec::new());
+        assert_eq!(b, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
         let mut out = Vec::new();
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, &offer[5..], &mut out), Ok(None)));
-        let want = if cfg!(feature = "encrypt") { b'x' } else { req::RESPONSE };
-        assert_eq!(out[4], want);
-        // a daemon that requires it: a build that cannot encrypt says so
-        // where the host asked for encryption
-        let r = hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out);
-        if cfg!(feature = "encrypt") {
-            assert!(matches!(r, Err(AuthError::EncryptRequired)), "{r:?}");
-        } else {
-            assert!(matches!(r, Err(AuthError::NoEncrypt)), "{r:?}");
-        }
+        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"AuthFailed", &mut out), Err(ConnError::Auth(AuthError::Rejected))));
+        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"Sys", &mut out), Err(ConnError::Auth(AuthError::Other(s))) if s == "Sys"));
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, b"", &mut out), Err(ConnError::Auth(AuthError::BadChallenge))));
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out), Err(ConnError::Auth(AuthError::NoToken))));
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Ok(Some(Done::Open))));
+        assert!(matches!(hs.on_frame(b'K', b"laptop", &mut out), Err(ConnError::Corrupt { .. })));
+        // a token, and a daemon that asks for none: not in the clear
+        let key = Key { name: "laptop".into(), secret: S1 };
+        let mut hs = Handshake::with_key(Some(key.clone()));
+        hs.first_frame(&mut Vec::new());
+        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Err(ConnError::Auth(AuthError::NotEncrypted))));
+        // a daemon that asks: the Noise message
         let mut hs = Handshake::with_key(Some(key));
         hs.first_frame(&mut Vec::new());
-        assert!(matches!(hs.on_frame(bedside_proto::resp::ERR, b"EncryptRequired", &mut out), Err(AuthError::EncryptRequired)));
+        let r = hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out);
+        if cfg!(feature = "remote") {
+            assert!(matches!(r, Ok(None)), "{r:?}");
+            assert_eq!(out[4], bedside_proto::auth::req::KEY_EXCHANGE);
+        } else {
+            assert!(matches!(r, Err(ConnError::Auth(AuthError::NoRemote))), "{r:?}");
+        }
+    }
+
+    /// A daemon of another protocol version: its challenge (a protocol 3
+    /// one starts with its mode), its error texts, and a protocol 3
+    /// daemon's refusal of a hello that did not ask to encrypt.
+    #[test]
+    fn other_versions_are_named() {
+        let version = |ty: u8, p: &[u8]| {
+            let mut hs = Handshake::with_key(None);
+            hs.first_frame(&mut Vec::new());
+            match hs.on_frame(ty, p, &mut Vec::new()) {
+                Err(ConnError::Version { daemon }) => Some(daemon),
+                _ => None,
+            }
+        };
+        let mut old = vec![2];
+        old.extend_from_slice(&N1);
+        old.push(3);
+        for p in [&[0][..], &[0, 0], &old[..old.len() - 1], &old] {
+            assert_eq!(version(resp::CHALLENGE, p), Some(3), "{p:?}");
+        }
+        assert_eq!(version(resp::CHALLENGE, &[5, 0, 0, 0, 2]), Some(5));
+        assert_eq!(version(bedside_proto::resp::ERR, bedside_proto::auth::err::CLIENT_TOO_NEW.as_bytes()), Some(4));
+        assert_eq!(version(bedside_proto::resp::ERR, b"Version 5: upgrade bedside on the client"), Some(5));
+        assert_eq!(version(bedside_proto::resp::ERR, b"EncryptRequired"), Some(3));
+        assert_eq!(version(resp::CHALLENGE, &challenge(Mode::Off, None)), None);
     }
 
     /// A timeout past what `Instant` can hold is no limit, not a panic.
@@ -764,7 +646,7 @@ mod tests {
         let (a, b) = LocalStream::pair().unwrap();
         let mut peer = Stream::Local(a);
         let mut ch = Vec::new();
-        bedside_proto::auth::encode_challenge(&mut ch, bedside_proto::auth::Mode::Off, None);
+        encode_challenge(&mut ch, Mode::Off, None);
         peer.write_all(&ch).unwrap();
         assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
     }

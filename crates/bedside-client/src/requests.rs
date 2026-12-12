@@ -49,8 +49,7 @@ impl AgentsRequest {
 
     /// Add `periods`: per-kind totals for today, yesterday, the last 7 and
     /// 30 days ([`proto::AGENTS_PERIODS`]), and with `Some(days)` the last
-    /// that many days too (named `<days>d`). An older daemon leaves them
-    /// out.
+    /// that many days too (named `<days>d`).
     pub fn periods(mut self, days: Option<u16>) -> AgentsRequest {
         self.flags |= proto::AGENTS_PERIODS;
         self.days = days.unwrap_or(0);
@@ -82,11 +81,16 @@ impl AgentsRequest {
         self.flags
     }
 
+    /// The request as the frame carries it ([`proto::AgentsQuery`]).
+    pub fn query(&self) -> proto::AgentsQuery {
+        let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
+        proto::AgentsQuery { since: self.since, flags: self.flags, days, bounds: Vec::new() }
+    }
+
     /// The request frame.
     pub fn frame(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(16);
-        let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
-        proto::encode_agents_days(&mut b, self.since, self.flags, days);
+        let mut b = Vec::with_capacity(18);
+        self.query().encode(&mut b);
         b
     }
 }
@@ -205,16 +209,6 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
     Ok(b)
 }
 
-/// A `P` answer to a pid list: one from a daemon that ignored the list
-/// (bedside 0.3.0 and older) is refused, its rows being other processes.
-fn decode_procs_by_pid(p: &[u8]) -> Result<Processes, ConnError> {
-    let p = decode_procs(p)?;
-    if !p.by_pid {
-        return Err(ServerError::UnknownRequest.into());
-    }
-    Ok(p)
-}
-
 /// The answer to an empty pid list, which is not sent.
 fn no_pids() -> Processes {
     let mut p = Processes::default();
@@ -229,10 +223,8 @@ impl Client {
     /// that has exited, or whose counters the daemon cannot read, has no
     /// row. At most [`proto::procs::MAX_PIDS`] pids: more is an
     /// [`ConnError::Io`] of kind `InvalidInput`, before anything is sent; none asks
-    /// nothing and returns none. A daemon that takes no pid list (bedside
-    /// 0.3.0 and older) is [`ServerError::UnknownRequest`];
-    /// [`crate::Info::serves_procs_by_pid`] tells beforehand. As for
-    /// [`Client::processes`], the first answer after a pause has no rates.
+    /// nothing and returns none. As for [`Client::processes`], the first
+    /// answer after a pause has no rates.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -252,7 +244,7 @@ impl Client {
         if pids.is_empty() {
             return Ok(no_pids());
         }
-        decode_procs_by_pid(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
+        decode_procs(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
     }
 
     /// The host's top `n` processes by `key` (`p`; docs/PROTOCOL.md,
@@ -319,7 +311,7 @@ impl Subscription {
         if pids.is_empty() {
             return Ok(no_pids());
         }
-        decode_procs_by_pid(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
+        decode_procs(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
     }
 
     /// The top processes, as [`Client::processes`], on the subscribed
@@ -366,13 +358,18 @@ mod tests {
     #[test]
     fn agents_frames() {
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, 0);
+        proto::AgentsQuery::default().encode(&mut b);
         assert_eq!(AgentsRequest::new().frame(), b);
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
-        let mut b = Vec::new();
-        proto::encode_agents_days(&mut b, 1_800_000_000, proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED, 90);
-        assert_eq!(r.frame(), b);
+        let q = proto::AgentsQuery {
+            since: 1_800_000_000,
+            flags: proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED,
+            days: 90,
+            bounds: Vec::new(),
+        };
+        assert_eq!(r.query(), q);
+        assert_eq!(proto::AgentsQuery::decode(&r.frame()[5..]).unwrap(), q);
         let r = AgentsRequest::new().skip_input().skip_output();
         assert_eq!(r.flags(), proto::AGENTS_SKIP_INPUT | proto::AGENTS_SKIP_OUTPUT);
     }
@@ -396,10 +393,10 @@ mod tests {
         let l = c.listening_report_with_timeout(Some(Duration::from_secs(1))).unwrap();
         assert_eq!((l.time, l.env), (6, proto::listening::EnvStatus::NotAsked));
         let (ty, body) = d.request().unwrap();
-        assert_eq!((ty, body.as_slice()), (proto::req::PROCS, &[1u8, 10, 0][..]));
+        assert_eq!((ty, body.as_slice()), (proto::req::PROCS, &[1u8, 10, 0, 0, 0][..]));
         let (ty, body) = d.request().unwrap();
         assert_eq!((ty, proto::listening::decode_request(&body).unwrap()), (proto::req::LISTENING, vec!["A".to_string(), "B".to_string()]));
-        assert_eq!(d.request().unwrap(), (proto::req::LISTENING, Vec::new()));
+        assert_eq!(d.request().unwrap(), (proto::req::LISTENING, vec![0, 0]));
         // names the protocol cannot carry fail before anything is sent
         let e = c.listening_with(&ListeningRequest::new().env(["A=B"])).unwrap_err();
         assert!(matches!(&e, ConnError::Io(io) if io.kind() == std::io::ErrorKind::InvalidInput), "{e:?}");
@@ -409,29 +406,29 @@ mod tests {
         d.directory(&[("cpu", 10)]).unwrap();
         let mut s = c.subscribe().unwrap();
         assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
-        d.frame(resp::PROCS, b"sort=cpu\n\n1\troot\n").unwrap();
+        d.frame(resp::PROCS, format!("sort=cpu\n\n{}\n", row(1)).as_bytes()).unwrap();
         d.frame(resp::LISTENING, b"t=7\nenv=withheld\n\n").unwrap();
         assert_eq!(s.processes(SortKey::Cpu, 1).unwrap()[0].pid, 1);
         assert_eq!(s.listening_with(&ListeningRequest::new().env(["A"])).unwrap().env, proto::listening::EnvStatus::Withheld);
     }
 
-    /// processes_by_pid sends the list, takes an answer that says
-    /// `pids=`, refuses one that does not (a daemon that ignored the
-    /// list), and sends nothing for no pids or too many.
+    /// A `P` row of every column: pid `pid`, 4096 bytes of memory.
+    fn row(pid: u32) -> String {
+        format!("{pid}\tme\t1.0\t4096\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.50\t-\t-\t-\t-\t-\t-\t-\t1797000000000\t{pid}\t-")
+    }
+
+    /// processes_by_pid sends the list and reads the answer, and sends
+    /// nothing for no pids or too many.
     #[test]
     fn processes_by_pid() {
         use crate::testing::FakeDaemon;
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        d.frame(resp::PROCS, b"sort=cpu\npids=2\n\n42\tme\t1.0\t4096\n").unwrap();
-        d.frame(resp::PROCS, b"sort=cpu\n\n7\troot\t9.0\t1\n").unwrap();
+        d.frame(resp::PROCS, format!("sort=cpu\npids=2\n\n{}\n", row(42)).as_bytes()).unwrap();
         let p = c.processes_by_pid(&[42, 43]).unwrap();
         assert_eq!((p.len(), p[0].pid, p[0].mem), (1, 42, Some(4096)));
         let mut want = Vec::new();
         proto::procs::encode_request_pids(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
         assert_eq!(d.request().unwrap(), (proto::req::PROCS, want[5..].to_vec()));
-        let e = c.processes_by_pid(&[7]).unwrap_err();
-        assert!(matches!(e, ConnError::Server(ServerError::UnknownRequest)), "{e:?}");
-        d.request().unwrap();
         assert!(c.processes_by_pid(&[]).unwrap().is_empty());
         let many: Vec<u32> = (0..=proto::procs::MAX_PIDS as u32).collect();
         let e = c.processes_by_pid(&many).unwrap_err();
@@ -440,7 +437,7 @@ mod tests {
         d.directory(&[("cpu", 10)]).unwrap();
         let mut s = c.subscribe().unwrap();
         assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
-        d.frame(resp::PROCS, b"sort=cpu\npids=1\n\n1\troot\n").unwrap();
+        d.frame(resp::PROCS, format!("sort=cpu\npids=1\n\n{}\n", row(1)).as_bytes()).unwrap();
         assert_eq!(s.processes_by_pid(&[1]).unwrap()[0].pid, 1);
         assert!(s.processes_by_pid_report(&[]).unwrap().by_pid);
     }

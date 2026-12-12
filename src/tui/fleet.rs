@@ -65,6 +65,8 @@ pub enum HostState {
     /// the daemon refused our token, or wants one and we have none: not
     /// retried while the view is open (retries would hit its rate limit)
     AuthFailed,
+    /// the daemon speaks another protocol version (its own): not retried
+    Version(u32),
 }
 
 pub struct FHost {
@@ -72,8 +74,6 @@ pub struct FHost {
     addr: String,
     /// `[hosts]` token spec ("" = none)
     token: String,
-    /// `[hosts]` encrypt setting
-    encrypt: crate::config::Encrypt,
     /// handshake in progress on `conn` (TCP): info and subscription wait for it
     hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
@@ -159,7 +159,6 @@ impl FHost {
             name: h.name.clone(),
             addr: h.addr.clone(),
             token: h.token.clone(),
-            encrypt: h.encrypt,
             hs: None,
             idx,
             conn: None,
@@ -224,7 +223,7 @@ impl FHost {
     /// The card shows the collector's copy: the host does not answer (its
     /// last live values, if any, are stale) and there is a copy.
     pub(crate) fn copy_shown(&self) -> bool {
-        self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed)
+        self.copy.is_some() && matches!(self.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))
     }
 
     fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
@@ -258,19 +257,14 @@ impl FHost {
     fn established(&mut self, stream: Stream) {
         let mut cn = Conn::new(stream);
         let mut b = Vec::with_capacity(16);
-        self.hs = None;
-        if cn.stream().is_tcp() {
-            // protocol 2: authenticate (or learn that we need not) first
-            match crate::auth::client_hs(&self.token, self.encrypt) {
-                Ok(mut hs) => {
-                    hs.first_frame(&mut b);
-                    self.hs = Some(hs);
-                }
-                Err(_) => return self.auth_failed(),
+        // the hello first, on every stream; a token over TCP only
+        let token = if cn.stream().is_tcp() { self.token.as_str() } else { "" };
+        match crate::auth::client_hs(token) {
+            Ok(mut hs) => {
+                hs.first_frame(&mut b);
+                self.hs = Some(hs);
             }
-        } else {
-            proto::simple(&mut b, proto::req::INFO);
-            proto::simple(&mut b, proto::req::SUBSCRIBE);
+            Err(_) => return self.auth_failed(),
         }
         if cn.send(&b).is_err() {
             return self.lost();
@@ -603,14 +597,10 @@ impl Fleet {
                     h.addrs.clear();
                     h.reconnect_at_ns = 0;
                     h.backoff_ms = 0;
-                    if h.state != HostState::AuthFailed {
+                    if !matches!(h.state, HostState::AuthFailed | HostState::Version(_)) {
                         h.state = HostState::Idle;
                     }
-                    self.added.push((
-                        h.idx,
-                        CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt, encrypt_set: false },
-                        h.no_token,
-                    ));
+                    self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, h.no_token));
                     if self.open && !h.no_token && !h.dup {
                         h.start_connect();
                     }
@@ -635,7 +625,7 @@ impl Fleet {
             // a daemon with auth off is read without a token (one that does
             // not load would stop the connection before it learns that)
             let token = if f.auth { crate::discovery::token_for(&b.disc, &f.name) } else { String::new() };
-            let ch = CfgHost { name: f.name.clone(), addr, token, ..Default::default() };
+            let ch = CfgHost { name: f.name.clone(), addr, token };
             let mut h = FHost::new(&ch, self.next_idx);
             h.found = true;
             h.no_token = f.auth && ch.token.is_empty();
@@ -669,11 +659,7 @@ impl Fleet {
             h.token = token;
             h.no_token = false;
             h.hint = Default::default();
-            self.added.push((
-                h.idx,
-                CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone(), encrypt: h.encrypt, encrypt_set: false },
-                false,
-            ));
+            self.added.push((h.idx, CfgHost { name: h.name.clone(), addr: h.addr.clone(), token: h.token.clone() }, false));
             if self.open && h.conn.is_none() && h.pend.is_none() && h.res.is_none() {
                 h.start_connect();
             }
@@ -696,7 +682,7 @@ impl Fleet {
         #[cfg(feature = "collector")]
         if let Some(root) = &self.copies {
             let now_ns = sys::mono_ns();
-            for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed)) {
+            for h in self.hosts.iter_mut().filter(|h| !h.dup && matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_))) {
                 let new_period = period.is_some_and(|p| h.copy.as_ref().is_some_and(|c| c.period != p));
                 if h.copy_at_ns != 0 && now_ns.saturating_sub(h.copy_at_ns) < 60_000_000_000 && !new_period {
                     continue;
@@ -838,7 +824,7 @@ impl Fleet {
                 && let Some(cn) = h.conn.as_mut()
             {
                 h.top_req_ns = now;
-                let _ = cn.send(&[4, 0, 0, 0, b'p', 0, 1, 0]); // cpu, n = 1
+                let _ = cn.send(&[6, 0, 0, 0, b'p', 0, 1, 0, 0, 0]); // cpu, n = 1, no pid list
             }
             if h.hs.is_none()
                 && h.state == HostState::Live
@@ -902,7 +888,7 @@ impl Fleet {
             let mut done = true;
             let mut resolving = false;
             for h in &mut self.hosts {
-                if !h.dup && !h.no_token && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+                if !h.dup && !h.no_token && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
                     done = false;
                 }
                 if h.res.is_some() {
@@ -1010,7 +996,7 @@ impl Fleet {
             // tracked: the daemon's info has `agents=` / `jobs=1`
             // a long period of jobs: the totals by label, every minute
             if sub == Sub::Jobs
-                && h.info.get("job_groups") == Some("1")
+                && h.info.get("jobs") == Some("1")
                 && super::jobsview::groups_due(&h.jobs_feed, days, h.groups_req_ns, now)
                 && let Some(cn) = h.conn.as_mut()
             {
@@ -1030,7 +1016,7 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+                proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
             }
@@ -1056,7 +1042,7 @@ impl Fleet {
             if on {
                 return Some(true);
             }
-            if h.info.get("host").is_none() && !h.no_token && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
+            if h.info.get("host").is_none() && !h.no_token && !matches!(h.state, HostState::Down | HostState::AuthFailed | HostState::Version(_)) {
                 pending = true;
             }
         }
@@ -1078,7 +1064,7 @@ impl Fleet {
             let prices: Vec<(Option<f64>, String)> =
                 shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
             self.jobs.set_fleet(&feeds, &prices, o.job_days);
-            self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("job_groups") == Some("1"));
+            self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("jobs") == Some("1"));
         }
     }
 
@@ -1171,12 +1157,17 @@ fn drain(h: &mut FHost) {
                     }
                     h.hs = None;
                     proto::simple(&mut out, proto::req::INFO);
-                    proto::simple(&mut out, proto::req::SUBSCRIBE);
+                    proto::encode_subscribe(&mut out);
                     if cn.send(&out).is_err() {
                         h.lost();
                         break;
                     }
                     h.state = HostState::Live;
+                }
+                Err(crate::proto::ConnError::Version { daemon }) => {
+                    h.auth_failed();
+                    h.state = HostState::Version(daemon);
+                    break;
                 }
                 Err(_) => {
                     h.auth_failed();
@@ -1204,8 +1195,8 @@ fn drain(h: &mut FHost) {
                     }
                 }
             }
-            resp::RESULT | resp::COMPACT => {
-                if let Ok(r) = proto::decode_any(ty, &p) {
+            resp::COMPACT => {
+                if let Ok(r) = proto::decode_history(&p) {
                     // the period view's energy query is tagged with its start
                     match table::period_tag(&r) {
                         Some(start) => {
@@ -1552,6 +1543,8 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
         HostState::Live => (sf!(64, "loading…"), false),
         HostState::Connecting => (sf!(64, "connecting…"), false),
         HostState::AuthFailed => (sf!(64, "auth failed"), true),
+        HostState::Version(v) if v < proto::VERSION => (sf!(64, "protocol {v}: upgrade bedside there"), true),
+        HostState::Version(v) => (sf!(64, "protocol {v}: upgrade bedside here"), true),
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
         HostState::Down => {
             let secs = h.reconnect_at_ns.saturating_sub(now).div_ceil(1_000_000_000);
@@ -2010,10 +2003,9 @@ mod tests {
             }
             got.extend_from_slice(&b[..n]);
         }
-        // the hello a host entry sends by default (asking for encryption
-        // where the build can)
+        // the hello, with this protocol's version
         let mut hello = Vec::new();
-        crate::auth::client_hs("", crate::config::Host::default().encrypt).unwrap().first_frame(&mut hello);
+        crate::auth::client_hs("").unwrap().first_frame(&mut hello);
         assert_eq!(got, hello, "only the hello frame before authenticating");
     }
 
@@ -2103,13 +2095,19 @@ mod tests {
         let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
         h.lost();
         h.established(Stream::Local(a));
+        assert_ne!(&*state_label(h).0, "live");
+        // the daemon's challenge: no token needed
+        let mut fr = Vec::new();
+        proto::auth::encode_challenge(&mut fr, proto::auth::Mode::Off, None);
+        std::io::Write::write_all(&mut b, &fr).unwrap();
+        assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
+        drain(h);
         let (t, warn) = state_label(h);
         assert_ne!(&*t, "live");
         assert!(warn);
-        // a live frame (t = 1, no values)
-        let mut fr = vec![11, 0, 0, 0, resp::LIVE];
-        fr.extend_from_slice(&1i64.to_le_bytes());
-        fr.extend_from_slice(&0u16.to_le_bytes());
+        // a live frame (t = 1 s, no values)
+        let mut fr = Vec::new();
+        proto::encode_live(&mut fr, 1000, std::iter::empty());
         std::io::Write::write_all(&mut b, &fr).unwrap();
         assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);
@@ -2124,10 +2122,10 @@ mod tests {
         fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
             f.hosts[0].jobs.req_ns = 0;
             f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT, 0);
-            let mut fr = [0u8; 13];
+            let mut fr = [0u8; 14];
             srv.read_exact(&mut fr).unwrap();
-            assert_eq!(fr[4], proto::req::JOBS);
-            i64::from_le_bytes(fr[5..].try_into().unwrap())
+            assert_eq!((fr[4], fr[13]), (proto::req::JOBS, 0));
+            i64::from_le_bytes(fr[5..13].try_into().unwrap())
         }
         let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
         fake_host(&mut f, 0, b'g');

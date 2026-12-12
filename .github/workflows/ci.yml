@@ -48,15 +48,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Client without the remote feature
-        # bedside-client for the local daemon only: no TCP, no hmac/sha2
+        # bedside-client for the local daemon only: no TCP, no snow/sha2
         run: |
           cargo clippy --locked -p bedside-client --all-targets --no-default-features -- -D warnings
           cargo test --locked -p bedside-client --no-default-features
-      - name: Client with the encrypt feature
-        # snow, X25519 and ChaCha20-Poly1305 (off by default)
-        run: |
-          cargo clippy --locked -p bedside-client --all-targets --features encrypt -- -D warnings
-          cargo test --locked -p bedside-client --features encrypt
       - name: Release build
         run: cargo build --locked --release
       - name: Collector smoke test
@@ -137,10 +132,7 @@ jobs:
             collector                # the history collector over ssh only
             tui,net                  # a pure remote viewer
             agents,jobs,tui,net      # the default set without storage
-            storage,net,alerts,encrypt   # bedside-lite (release.yml)
-            storage,net,alerts       # bedside-lite before encryption
-            encrypt                  # TCP encryption alone (turns on net)
-            agents,jobs,tui,net,storage,alerts,collector   # the default set without encryption
+            storage,net,alerts       # bedside-lite (release.yml)
           )
           for f in "${sets[@]}"; do
             echo "::group::--no-default-features --features '$f'"

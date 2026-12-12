@@ -9,7 +9,7 @@ use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, SBuf, more_tag, pct_color, sf, ulen, watts_str};
 use crate::json::{self, Value};
-use crate::proto::{Conn, req};
+use crate::proto::Conn;
 use crate::sys;
 
 const MAX_ROWS: usize = 48;
@@ -262,8 +262,8 @@ pub struct View {
     pub period: usize,
     /// when the totals by label were last asked for
     pub groups_req_ns: u64,
-    /// a daemon shown keeps totals by label (`job_groups=1`); set before
-    /// drawing
+    /// a daemon shown tracks jobs (`jobs=1`), and so keeps totals by
+    /// label; set before drawing
     pub groups_supported: bool,
 }
 
@@ -284,9 +284,7 @@ pub fn periods(c: u16) -> Vec<u16> {
 /// The jobs request: live jobs and those that ended at or after `since`
 /// (`Feed::since`).
 pub fn encode_request(b: &mut Vec<u8>, since: i64) {
-    b.extend_from_slice(&9u32.to_le_bytes());
-    b.push(req::JOBS);
-    b.extend_from_slice(&since.to_le_bytes());
+    crate::proto::encode_jobs(b, since, 0);
 }
 
 fn rows(v: Option<&Value>, max: usize) -> Vec<Row> {
@@ -299,7 +297,7 @@ fn dur(s: f64) -> SBuf<24> {
 
 /// The request for the totals by label of the last `days` days.
 pub fn encode_groups_request(b: &mut Vec<u8>, days: u16, now: i64) {
-    crate::proto::encode_jobs_flags(b, now - days as i64 * DAY, crate::proto::JOBS_GROUPS);
+    crate::proto::encode_jobs(b, now - days as i64 * DAY, crate::proto::JOBS_GROUPS);
 }
 
 /// Whether to ask a host for its totals by label now: a long period is
@@ -339,8 +337,8 @@ impl View {
     }
 
     /// Ask for the jobs list at most every 2 s, and for the totals by label
-    /// of a long period when due (`groups`: the daemon has them,
-    /// `job_groups=1` in its info).
+    /// of a long period when due (`groups`: the daemon tracks jobs,
+    /// `jobs=1` in its info).
     pub fn maybe_request(&mut self, cn: &mut Conn, groups: bool, job_days: u16) {
         let now = sys::mono_ns();
         let days = self.days(job_days);
@@ -631,7 +629,7 @@ impl View {
         super::section_rule(s, *y, &title);
         *y += 1;
         if !ok {
-            let msg = if self.groups_supported { "loading…" } else { "this host's daemon has no totals by label: update bedside there" };
+            let msg = if self.groups_supported { "loading…" } else { "this host does not track jobs" };
             s.text(0, *y, msg, Style::DIM, w);
             *y += 1;
             return;
@@ -808,10 +806,10 @@ mod tests {
         assert!(all.contains("train") && all.contains("GPU 1.2h 1.0G") && all.contains("$0.2500"), "{all}");
         assert!(all.contains("and 1 more labels"), "{all}");
         assert!(!groups_due(&v.feed, 7, sys::mono_ns(), sys::mono_ns() + 1), "fresh");
-        // a daemon without totals by label says so
+        // a host that does not track jobs says so
         let mut old = View { period: 1, ..View::default() };
         old.on_jobs(b"{\"live\":[],\"done\":[],\"agent_coord\":true}");
-        assert!(draw(&old).contains("no totals by label"));
+        assert!(draw(&old).contains("does not track jobs"));
         // fleet: each host's labels, tagged and priced
         let (mut a, mut b) = (Feed::default(), Feed::default());
         a.merge(ans(now - 7 * DAY).as_bytes(), now);
@@ -930,7 +928,7 @@ mod tests {
         assert_eq!(f.done.len(), 201, "the repeated job is kept once");
         assert_eq!(f.done[0].lease, "D200");
         assert_eq!(f.since(now), now - 10 - OVERLAP_S);
-        // an older daemon (or a restored cache) answering the whole day again
+        // a restored cache answering the whole day again
         let mut all = day.clone();
         all.push(inc[1].clone());
         assert!(f.merge(&answer(&all), now));

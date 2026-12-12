@@ -115,7 +115,7 @@
     </article>
     <article class="card">
       <h3>Secure by default</h3>
-      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, checked by HMAC challenge-response, unless you turn them off in writing; or keep TCP on loopback and reach it through an SSH tunnel. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
+      <p>The local socket admits only your user. A TCP listener reachable from the network needs per-client tokens, which key an encrypted session (a Noise handshake, then ChaCha20-Poly1305), unless you turn them off in writing; or keep TCP on loopback and reach it through an SSH tunnel. <a href="https://github.com/theontho/bedside/blob/main/docs/SECURITY.md">Security docs</a></p>
     </article>
     <article class="card">
       <h3>Build what you need</h3>

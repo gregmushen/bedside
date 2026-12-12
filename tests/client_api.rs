@@ -94,7 +94,6 @@ fn exercise(mut c: Client) {
     // processes by pid: this test's own process (the daemon sees it: same
     // user), with its command line on the local socket; a pid nobody has
     // has no row
-    assert!(info.serves_procs_by_pid(), "{info:?}");
     let me = std::process::id();
     let p = c.processes_by_pid_report(&[me, u32::MAX - 1]).unwrap();
     assert!(p.by_pid);
@@ -103,7 +102,7 @@ fn exercise(mut c: Client) {
 
     // the daemon's errors, typed
     let mut b = Vec::new();
-    proto::encode_agents(&mut b, 0, 0);
+    proto::AgentsQuery::default().encode(&mut b);
     assert!(matches!(c.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
     let mut b = Vec::new();
     let at = proto::begin(&mut b, req::JOB_SERIES);
@@ -247,9 +246,9 @@ fn requests_while_subscribed() {
     let zero = Some(Duration::ZERO);
     assert!(matches!(c.history_with_timeout(t - 86400, t, 1, &["cpu", "mem.used"], zero), Err(ConnError::Timeout)));
     let mut b = Vec::new();
-    proto::encode_agents(&mut b, 0, 0);
+    proto::AgentsQuery::default().encode(&mut b);
     assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
-    assert!(c.info().unwrap().serves_listening());
+    assert!(c.info().unwrap().host().is_some());
     assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
@@ -261,9 +260,9 @@ fn requests_while_subscribed() {
         let h = live.history(t - 60, t + 1, 1, &["cpu", "mem.used"]).unwrap();
         assert_eq!(h.series.len(), 2, "round {round}");
         let info = live.info().unwrap();
-        assert!(info.serves_listening(), "{info:?}");
+        assert!(info.host().is_some(), "{info:?}");
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, 0);
+        proto::AgentsQuery::default().encode(&mut b);
         assert!(matches!(live.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
         let ls = live.listening_report().unwrap();
         let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id()));
@@ -400,6 +399,13 @@ fn storage_settings_over_the_socket_not_tcp() {
     }
     let mut t = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     t.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    // the hello (auth off: nothing more is needed)
+    let mut hello = Vec::new();
+    proto::auth::encode_hello(&mut hello);
+    t.write_all(&hello).unwrap();
+    let mut ch = [0u8; 10];
+    t.read_exact(&mut ch).unwrap();
+    assert_eq!(ch, [6, 0, 0, 0, b'A', 4, 0, 0, 0, 0]);
     let mut put = Vec::new();
     proto::storage::encode_set(&mut put, &set);
     for frame in [vec![1, 0, 0, 0, req::STORAGE], put] {

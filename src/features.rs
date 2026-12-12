@@ -7,12 +7,12 @@
 //! its config: the daemon leaves its info key out (`agents=`, `jobs=1`) and
 //! clients hide its views.
 
-use crate::config::{Config, Encrypt};
+use crate::config::Config;
 use std::io;
 use std::path::Path;
 
 /// Every optional feature, and whether this build has it.
-pub const ALL: [(&str, bool); 8] = [
+pub const ALL: [(&str, bool); 7] = [
     ("agents", cfg!(feature = "agents")),
     ("jobs", cfg!(feature = "jobs")),
     ("tui", cfg!(feature = "tui")),
@@ -20,7 +20,6 @@ pub const ALL: [(&str, bool); 8] = [
     ("storage", cfg!(feature = "storage")),
     ("alerts", cfg!(feature = "alerts")),
     ("collector", cfg!(feature = "collector")),
-    ("encrypt", cfg!(feature = "encrypt")),
 ];
 
 /// The features this build leaves out, comma-separated ("" for none).
@@ -58,24 +57,6 @@ pub fn fit_config(cfg: &mut Config) {
         cfg.warnings.push("[collector]: built without the collector feature; no history is pulled".into());
         cfg.collector.enabled = Some(false);
     }
-    // "required" stays: the daemon refuses to start rather than serve in
-    // the clear (daemon::api::encrypt_setup), and a host's connections fail
-    // The default "on" is turned off silently: a warning only for one
-    // written out
-    if !cfg!(feature = "encrypt") {
-        if cfg.encrypt == Encrypt::On {
-            if cfg.encrypt_set {
-                cfg.warnings.push("[api] encrypt = \"on\": built without the encrypt feature; TCP connections are not encrypted".into());
-            }
-            cfg.encrypt = Encrypt::Off;
-        }
-        for h in cfg.hosts.iter_mut().filter(|h| h.encrypt == Encrypt::On) {
-            if h.encrypt_set {
-                cfg.warnings.push(format!("[hosts] {}: encrypt = \"on\": built without the encrypt feature; its connections are not encrypted", h.name));
-            }
-            h.encrypt = Encrypt::Off;
-        }
-    }
     if !cfg!(feature = "net") {
         if !cfg.listen.is_empty() {
             cfg.warnings.push(format!("[api] listen = {:?}: built without the net feature; no TCP listener", cfg.listen));
@@ -102,7 +83,7 @@ pub fn fit_config(cfg: &mut Config) {
 pub fn hidden_info_key(key: &[u8]) -> bool {
     match key {
         b"agents" => !cfg!(feature = "agents"),
-        b"jobs" | b"job_groups" => !cfg!(feature = "jobs"),
+        b"jobs" => !cfg!(feature = "jobs"),
         _ => false,
     }
 }
@@ -437,7 +418,6 @@ mod tests {
     #[test]
     fn a_client_hides_the_views_it_leaves_out() {
         assert_eq!(super::hidden_info_key(b"agents"), !cfg!(feature = "agents"));
-        assert_eq!(super::hidden_info_key(b"job_groups"), !cfg!(feature = "jobs"));
         assert!(!super::hidden_info_key(b"host"));
     }
 }

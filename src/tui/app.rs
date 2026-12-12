@@ -141,7 +141,7 @@ impl App<'_> {
             if self.st.show_jobs
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                let groups = self.st.info.get("job_groups") == Some("1");
+                let groups = self.st.info.get("jobs") == Some("1");
                 self.st.jobs.maybe_request(cn, groups, self.st.look.opts().job_days);
             }
             if self.st.show_agents
@@ -357,7 +357,7 @@ impl App<'_> {
                     }
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
-                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"), st.look.opts().job_days);
+                        st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
                         st.agents.maybe_request(cn, st.look.opts(), st.privacy);
@@ -536,7 +536,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.style.as_deref().unwrap_or(&cfg.style) == "classic" {
         eprintln!("bedside: the classic style was removed; showing the btop style");
     }
-    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
@@ -553,7 +553,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
-                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new(), ..Default::default() });
+                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
                 st.host_i = st.hosts.len() - 1;
             }
         }

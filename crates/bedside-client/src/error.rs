@@ -48,6 +48,14 @@ pub enum ConnError {
     /// the daemon refused our credentials, or we have none it accepts;
     /// displays as "auth failed", the [`AuthError`] is its source
     Auth(AuthError),
+    /// the daemon speaks another protocol version
+    /// ([`bedside_proto::VERSION`]): its own, or 0 when it did not say.
+    /// Displays which side to upgrade: the daemon's host for an older
+    /// daemon, this client for a newer one.
+    Version {
+        /// the daemon's protocol version
+        daemon: u32,
+    },
 }
 
 impl ConnError {
@@ -73,7 +81,7 @@ impl ConnError {
                 Some(bedside_proto::NO_DAEMON_EXIT) => Failure::NoDaemon,
                 _ => Failure::Other,
             },
-            ConnError::Server(ServerError::UnknownRequest | ServerError::Corrupt) | ConnError::Corrupt { .. } => Failure::Protocol,
+            ConnError::Server(ServerError::UnknownRequest | ServerError::Corrupt) | ConnError::Corrupt { .. } | ConnError::Version { .. } => Failure::Protocol,
             ConnError::Server(_) => Failure::Other,
             ConnError::Auth(_) => Failure::Auth,
             ConnError::Timeout => Failure::Timeout,
@@ -142,6 +150,14 @@ impl fmt::Display for ConnError {
             ConnError::Corrupt { what } => write!(f, "Corrupt ({what})"),
             ConnError::Server(s) => write!(f, "server error: {s}"),
             ConnError::Auth(_) => f.write_str("auth failed"),
+            ConnError::Version { daemon } if *daemon < bedside_proto::VERSION => write!(
+                f,
+                "the daemon speaks bedside protocol {daemon}, older than this client's {}: upgrade bedside on the daemon's host",
+                bedside_proto::VERSION
+            ),
+            ConnError::Version { daemon } => {
+                write!(f, "the daemon speaks bedside protocol {daemon}, newer than this client's {}: upgrade bedside here", bedside_proto::VERSION)
+            }
         }
     }
 }
@@ -186,7 +202,7 @@ impl From<ConnError> for io::Error {
         let kind = match &e {
             ConnError::Timeout => io::ErrorKind::TimedOut,
             ConnError::Closed | ConnError::Exited(_) => io::ErrorKind::UnexpectedEof,
-            ConnError::Corrupt { .. } => io::ErrorKind::InvalidData,
+            ConnError::Corrupt { .. } | ConnError::Version { .. } => io::ErrorKind::InvalidData,
             ConnError::Auth(_) => io::ErrorKind::PermissionDenied,
             ConnError::Io(_) | ConnError::Server(_) => io::ErrorKind::Other,
         };
@@ -231,8 +247,7 @@ pub enum Failure {
     NotInstalled,
     /// no daemon runs there: the local socket is missing or refuses, the
     /// TCP port refuses, or `bedside connect --stdio` exited with
-    /// [`bedside_proto::NO_DAEMON_EXIT`] (bedside after 0.3.0; an older one
-    /// exits with 1, [`Failure::Other`])
+    /// [`bedside_proto::NO_DAEMON_EXIT`]
     NoDaemon,
     /// the way there failed: ssh itself (exit 255), the network, a name
     /// that did not resolve, a connection reset or closed
@@ -242,8 +257,9 @@ pub enum Failure {
     /// the daemon refused our credentials, or we have none it accepts; or
     /// the system refused access (a socket of another user)
     Auth,
-    /// the other end does not speak this protocol: a malformed answer, or
-    /// a request it does not know
+    /// the other end does not speak this protocol: another version
+    /// ([`ConnError::Version`]), a malformed answer, or a request it does
+    /// not know
     Protocol,
     /// anything else (the error itself says what)
     Other,
@@ -356,18 +372,10 @@ pub enum AuthError {
     Key(KeyError),
     /// another error during the handshake (its name)
     Other(String),
-    /// `EncryptRequired`: the daemon serves TCP clients only over an
-    /// encrypted session, and this client did not ask for one
-    EncryptRequired,
-    /// encryption is required for this host ([`Encrypt::Required`](crate::auth::Encrypt)),
-    /// and the daemon does not offer it (an older daemon, one built without
-    /// the `encrypt` feature, or one with `[api] encrypt = "off"`), or does
-    /// not need a token (encryption is keyed by the token)
+    /// a token was given for this host, and the daemon asks for none
+    /// (`[api] auth = "off"`): the client does not go on in the clear, as
+    /// whoever answered in the daemon's place could read the session
     NotEncrypted,
-    /// encryption is required (by this host's setting, or by the daemon
-    /// when this host's setting asks for it) and this build cannot encrypt
-    /// (no `encrypt` feature)
-    NoEncrypt,
     /// the daemon's half of the encrypted handshake did not verify: it does
     /// not hold the token's secret (not the host it claims to be), or the
     /// connection was tampered with
@@ -384,7 +392,6 @@ impl AuthError {
             auth_err::REQUIRED => AuthError::Required,
             auth_err::STATE => AuthError::State,
             auth_err::CORRUPT => AuthError::Corrupt,
-            auth_err::ENCRYPT_REQUIRED => AuthError::EncryptRequired,
             _ => return None,
         })
     }
@@ -409,9 +416,7 @@ impl fmt::Display for AuthError {
             AuthError::NoRemote => f.write_str(crate::NO_NET),
             AuthError::Key(_) => f.write_str("cannot use the token"),
             AuthError::Other(s) => f.write_str(s),
-            AuthError::EncryptRequired => f.write_str("the daemon accepts only encrypted connections: set encrypt = \"on\" for this host (in a build with the encrypt feature)"),
-            AuthError::NotEncrypted => f.write_str("encrypt = \"required\" for this host, but the daemon does not offer encryption (an older daemon, one without the encrypt feature or with [api] encrypt = \"off\", or one without auth)"),
-            AuthError::NoEncrypt => f.write_str("encryption is required (by this host's encrypt setting or by the daemon), and this build cannot encrypt (no encrypt feature)"),
+            AuthError::NotEncrypted => f.write_str("a token is set for this host, but the daemon asks for none ([api] auth = \"off\"): not connecting in the clear; remove the token, or turn auth on there"),
             AuthError::ServerProof => f.write_str("the daemon did not prove it holds the token's secret: not the host it claims to be, or the connection was tampered with"),
         }
     }

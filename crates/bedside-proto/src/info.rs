@@ -5,9 +5,9 @@
 //! ```
 //! use bedside_proto::info::Info;
 //!
-//! let info = Info::parse(b"host=nas\nproto=3\ninterval=1\nprocs=cpu,mem\nsensors=1\n");
+//! let info = Info::parse(b"host=nas\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\n");
 //! assert_eq!(info.get("host"), Some("nas"));
-//! assert_eq!(info.proto(), Some(3));
+//! assert_eq!(info.proto(), Some(4));
 //! assert!(info.serves_procs() && info.serves_sensors() && !info.serves_agents());
 //! ```
 //!
@@ -18,7 +18,7 @@
 //! ```
 //! use bedside_proto::info::{GpuVendor, Info, Os};
 //!
-//! let info = Info::parse(b"os=linux\ncores=16\nboot=1800000000\ngpu.g0=RTX 3090\nfs.root=/\nfs.home=/home\nhome_fs=home\n");
+//! let info = Info::parse(b"os=linux\ncores=16\nboot=1800000000\ngpu.g0=RTX 3090\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,g0.pw,g0.t\nfs.root=/\nfs.home=/home\nhome_fs=home\n");
 //! assert_eq!(info.os(), Some(Os::Linux));
 //! assert_eq!(info.cores().map(|c| c.logical), Some(16));
 //! let gpu = &info.gpus()[0];
@@ -67,16 +67,15 @@ impl Info {
         self.get("proto")?.trim().parse().ok()
     }
 
-    /// A stable id of the machine (`machine_id`, bedside after 0.3.0): a
+    /// A stable id of the machine (`machine_id`): a
     /// lowercase hyphenated UUID that stays the same when the host is
     /// renamed or reached under another name, so one machine is known as
     /// one whatever a client calls it. It is the id Sheprd gives the
     /// machine: the name-based UUID (version 5) of `sheprd-traces:` and the
     /// machine's own id (Linux `/etc/machine-id`, macOS `IOPlatformUUID`,
     /// Windows `MachineGuid`) in the OID namespace (docs/PROTOCOL.md, "Info
-    /// keys"). None from an older daemon, a machine without an id, or a
-    /// daemon with TCP authentication off, which sends it on the local
-    /// socket only.
+    /// keys"). None from a machine without an id, or from a daemon with TCP
+    /// authentication off, which sends it on the local socket only.
     ///
     /// ```
     /// use bedside_proto::info::Info;
@@ -96,8 +95,8 @@ impl Info {
         self.get("version")
     }
 
-    /// Some when the daemon is a development build (`build=dev LABEL`,
-    /// bedside after 0.3.0): its label, the branch, commit or build time it
+    /// Some when the daemon is a development build (`build=dev LABEL`): its
+    /// label, the branch, commit or build time it
     /// was built from (empty if it gave none). None for a release, which
     /// sends no `build` key.
     ///
@@ -127,14 +126,6 @@ impl Info {
         self.get("procs").is_some_and(|v| !v.is_empty())
     }
 
-    /// The daemon answers `p` with a pid list for those processes only
-    /// (`proc_pids=1`, bedside after 0.3.0;
-    /// [`crate::procs::encode_request_pids`]). An older daemon ignores the
-    /// list and answers its top processes.
-    pub fn serves_procs_by_pid(&self) -> bool {
-        self.serves_procs() && self.get("proc_pids") == Some("1")
-    }
-
     /// The daemon answers `n` (sensors).
     pub fn serves_sensors(&self) -> bool {
         self.get("sensors") == Some("1")
@@ -151,15 +142,9 @@ impl Info {
         self.get("alerts") == Some("1")
     }
 
-    /// The daemon answers `t` (listening sockets, [`crate::listening`];
-    /// `listening=1`). An older daemon answers it `E` "UnknownRequest".
-    pub fn serves_listening(&self) -> bool {
-        self.get("listening") == Some("1")
-    }
-
     /// The daemon answers the storage settings requests `v` and `u` on its
-    /// local socket ([`crate::storage`]; `storage_cfg=1`). bedside after
-    /// 0.3.0.
+    /// local socket ([`crate::storage`]; `storage_cfg=1`): it was built
+    /// with storage.
     pub fn serves_storage_cfg(&self) -> bool {
         self.get("storage_cfg") == Some("1")
     }
@@ -167,11 +152,6 @@ impl Info {
     /// The daemon tracks agent-coord jobs (`jobs=1`).
     pub fn tracks_jobs(&self) -> bool {
         self.get("jobs") == Some("1")
-    }
-
-    /// The daemon understands [`crate::JOBS_GROUPS`] (`job_groups=1`).
-    pub fn job_groups(&self) -> bool {
-        self.get("job_groups") == Some("1")
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often
@@ -211,10 +191,8 @@ impl Info {
     }
 
     /// The host's GPUs, in the order the daemon lists them (`gpu.<p>`),
-    /// each with its vendor and the names of its series. A daemon that
-    /// sends `gpu_series.<p>` names them; for an older one they are
-    /// derived from the prefix (`gN` NVIDIA, `aN` AMD, `m0` Apple, `v0`
-    /// Broadcom V3D), as bedside names them.
+    /// each with its vendor and the names of its series (`gpu_series.<p>`;
+    /// a GPU without one has vendor [`GpuVendor::Other`] and no series).
     pub fn gpus(&self) -> Vec<Gpu> {
         self.iter()
             .filter_map(|(k, name)| {
@@ -223,10 +201,7 @@ impl Info {
                 if prefix.is_empty() || prefix.contains('.') {
                     return None;
                 }
-                Some(match self.get(&format!("gpu_series.{prefix}")) {
-                    Some(desc) => Gpu::described(prefix, name, desc),
-                    None => Gpu::by_prefix(prefix, name),
-                })
+                Some(Gpu::described(prefix, name, self.get(&format!("gpu_series.{prefix}")).unwrap_or("")))
             })
             .collect()
     }
@@ -249,7 +224,7 @@ impl Info {
     }
 
     /// The label of the filesystem that holds the daemon user's home
-    /// directory (`home_fs`; daemons after 0.3.0).
+    /// directory (`home_fs`).
     pub fn home_fs(&self) -> Option<&str> {
         self.get("home_fs").filter(|v| !v.is_empty())
     }
@@ -369,23 +344,6 @@ impl Gpu {
         Gpu { prefix: prefix.into(), name: name.into(), vendor, usage: next(), mem_used: next(), mem_total: next(), power: next(), temp: next() }
     }
 
-    /// The names bedside gives a GPU's series, by its prefix's letter.
-    fn by_prefix(prefix: &str, name: &str) -> Gpu {
-        let n = |s: &str| Some(format!("{prefix}.{s}"));
-        let (vendor, usage, mem_used, mem_total, power, temp) = match prefix.as_bytes().first() {
-            Some(b'g') => (GpuVendor::Nvidia, n("u"), n("mem"), n("memt"), n("pw"), n("t")),
-            // an APU's graphics power is p.apu.gfx (named "Radeon (integrated)")
-            Some(b'a') => {
-                let pw = if name.contains("integrated") { Some("p.apu.gfx".to_string()) } else { n("pw") };
-                (GpuVendor::Amd, n("u"), n("vram"), n("vramt"), pw, n("t"))
-            }
-            Some(b'm') => (GpuVendor::Apple, n("u"), n("mem"), n("memt"), Some(crate::series::P_GPU.to_string()), n("t")),
-            Some(b'v') => (GpuVendor::Broadcom, n("u"), None, None, None, None),
-            _ => (GpuVendor::Other, None, None, None, None, None),
-        };
-        Gpu { prefix: prefix.into(), name: name.into(), vendor, usage, mem_used, mem_total, power, temp }
-    }
-
     /// The `gpu_series.<p>` value for this GPU (what a daemon sends).
     pub fn series_value(&self) -> String {
         let o = |s: &Option<String>| s.clone().unwrap_or_default();
@@ -417,7 +375,7 @@ impl Filesystem {
         crate::series::fs_size(&self.label)
     }
 
-    /// `fs.<label>.avail`, MiB: free to users (daemons after 0.3.0)
+    /// `fs.<label>.avail`, MiB: free to users
     pub fn avail(&self) -> String {
         crate::series::fs_avail(&self.label)
     }
@@ -429,14 +387,13 @@ mod tests {
 
     #[test]
     fn parse_and_capabilities() {
-        let i = Info::parse(b"host=a=b\r\nnoise\nproto=3\nagents=none\njobs=1\njob_groups=1\ninterval=inf\nlistening=1\n");
+        let i = Info::parse(b"host=a=b\r\nnoise\nproto=4\nagents=none\njobs=1\ninterval=inf\n");
         assert_eq!(i.host(), Some("a=b"));
-        assert_eq!(i.proto(), Some(3));
-        assert!(i.serves_agents() && i.tracks_jobs() && i.job_groups() && i.serves_listening());
+        assert_eq!(i.proto(), Some(4));
+        assert!(i.serves_agents() && i.tracks_jobs());
         assert!(!i.serves_procs() && !i.serves_sensors());
         assert_eq!(i.interval(), None);
-        assert_eq!(i.iter().count(), 7);
-        assert!(!Info::parse(b"listening=0\n").serves_listening());
+        assert_eq!(i.iter().count(), 5);
         assert_eq!(Info::parse(b""), Info::default());
         assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
     }
@@ -457,7 +414,8 @@ mod tests {
         use super::*;
         let i = Info::parse(
             b"os=macos\ncores=14\ncores.e=4\ncpu=Apple M4 Pro\nboot=1800000000\ninterval=0.5\n\
-gpu.m0=Apple M4 Pro GPU\ngpu.a1=Radeon (integrated)\ngpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu.a0=Radeon\n\
+gpu.m0=Apple M4 Pro GPU\ngpu_series.m0=apple,m0.u,m0.mem,m0.memt,p.gpu,m0.t\ngpu.a1=Radeon (integrated)\ngpu_series.a1=amd,a1.u,a1.vram,a1.vramt,p.apu.gfx,a1.t\n\
+gpu.g1=RTX\ngpu_series.g1=nvidia,g1.u,g1.mem,g1.memt,,g1.t,extra\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\ngpu.a0=Radeon\ngpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t\ngpu.x0=Mystery\n\
 fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         );
         assert_eq!(i.os(), Some(Os::MacOs));
@@ -469,12 +427,14 @@ fs.root=/\nfs.tank=/tank\nfs.tank.dev=sdb,sdc\nhome_fs=tank\n",
         let mut g = i.gpus();
         let apu = g.remove(1);
         assert_eq!((apu.vendor, apu.power.as_deref()), (GpuVendor::Amd, Some("p.apu.gfx")));
-        assert_eq!(g.iter().map(|g| g.prefix.as_str()).collect::<Vec<_>>(), ["m0", "g1", "v0", "a0"]);
+        assert_eq!(g.iter().map(|g| g.prefix.as_str()).collect::<Vec<_>>(), ["m0", "g1", "v0", "a0", "x0"]);
         assert_eq!((g[0].vendor, g[0].power.as_deref(), g[0].mem_used.as_deref()), (GpuVendor::Apple, Some("p.gpu"), Some("m0.mem")));
         assert_eq!((g[1].vendor, g[1].power.as_deref(), g[1].temp.as_deref()), (GpuVendor::Nvidia, None, Some("g1.t")));
         assert_eq!((g[2].vendor, g[2].usage.as_deref(), g[2].mem_total.as_deref()), (GpuVendor::Broadcom, Some("v0.u"), None));
         assert_eq!((g[3].vendor, g[3].mem_used.as_deref(), g[3].mem_total.as_deref()), (GpuVendor::Amd, Some("a0.vram"), Some("a0.vramt")));
         assert_eq!(g[3].series_value(), "amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t");
+        // a GPU the daemon describes no series of: no guessing from its prefix
+        assert_eq!((g[4].vendor, g[4].usage.as_deref(), g[4].series_value()), (GpuVendor::Other, None, "other,,,,,".to_string()));
         let f = i.filesystems();
         assert_eq!(f.len(), 2);
         assert_eq!((f[1].label.as_str(), f[1].mount.as_str(), f[1].devices.clone()), ("tank", "/tank", vec!["sdb".to_string(), "sdc".to_string()]));

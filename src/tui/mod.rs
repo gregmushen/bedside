@@ -217,6 +217,9 @@ pub(crate) struct State<'c> {
     /// The current host refused our token (or wants one we do not have):
     /// shown instead of "loading", not retried until `r` or a host switch.
     auth_err: Option<String>,
+    /// The current host's daemon speaks another protocol version (its
+    /// version): shown instead of "loading", not retried until `r`.
+    version_err: Option<u32>,
     /// How long the history fill-in may take (PREFILL_NS; short in tests).
     prefill_ns: u64,
     /// Live samples shown so far (`--dump` waits for two).
@@ -357,6 +360,7 @@ impl<'c> State<'c> {
             show_fleet: false,
             want_connect: false,
             auth_err: None,
+            version_err: None,
             prefill_ns: PREFILL_NS,
             live_n: 0,
             key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
@@ -497,6 +501,10 @@ impl<'c> State<'c> {
         }
         if self.auth_err.is_some() {
             return Some(sf!(96, "auth failed for {host} (see the status line; r retries)"));
+        }
+        if let Some(v) = self.version_err {
+            let side = if v < proto::VERSION { "there" } else { "here" };
+            return Some(sf!(96, "{host} speaks protocol {v}: upgrade bedside {side}"));
         }
         self.conn.as_ref()?; // failed: the status line explains
         if sys::mono_ns().saturating_sub(self.connect_ns) > 10_000_000_000 {

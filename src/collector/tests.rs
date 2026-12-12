@@ -138,9 +138,10 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
         let t = now.load(Ordering::SeqCst);
         let mut out = Vec::new();
         match body[0] {
+            proto::auth::req::HELLO => proto::auth::encode_challenge(&mut out, proto::auth::Mode::Off, None),
             req::INFO => {
                 let at = proto::begin(&mut out, resp::INFO);
-                out.extend_from_slice(format!("host=src\nversion=0.3.0\nproto={}\ninterval=1\nbaseline_watts=30\n", proto::VERSION).as_bytes());
+                out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval=1\nbaseline_watts=30\n", proto::VERSION).as_bytes());
                 proto::end(&mut out, at);
             }
             req::SUBSCRIBE => {
@@ -152,13 +153,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                     out.u32le(sc);
                 }
                 proto::end(&mut out, at);
-                let at = proto::begin(&mut out, resp::LIVE);
-                out.i64le(t);
-                out.u16le(NAMES.len() as u16);
-                for k in 0..NAMES.len() {
-                    out.i32le(val(k, t));
-                }
-                proto::end(&mut out, at);
+                proto::encode_live(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
             }
             req::QUERY => {
                 queries.fetch_add(1, Ordering::SeqCst);
@@ -170,7 +165,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                 let tier = store::pick_tier(&store::Tiers::default(), start, step, t);
                 let mut res = QueryResult::new(&refs, start, stop, step, tier.name);
                 store::query_files(root, &tier, &mut res);
-                proto::encode_result_compact(&mut out, &res, None);
+                proto::encode_history(&mut out, &res, None).unwrap();
             }
             _ => {
                 let at = proto::begin(&mut out, resp::ERR);
@@ -189,7 +184,7 @@ fn opts(dir: &Path, src: &Source) -> Opts {
         dir: dir.join("collector"),
         targets: vec![Target {
             name: "src".into(),
-            via: Via::Addr { addr: format!("unix:{}", src.sock), token: String::new(), encrypt: Encrypt::Off },
+            via: Via::Addr { addr: format!("unix:{}", src.sock), token: String::new() },
             m1_retention: 30 * 86400,
             m15_retention: 365 * 86400,
         }],
@@ -410,25 +405,22 @@ fn config_targets_and_this_daemon_left_out() {
     let t = targets(&cfg);
     let names: Vec<&str> = t.iter().map(|t| t.name.as_str()).collect();
     let by = |n: &str| t.iter().find(|t| t.name == n).unwrap();
-    // a [hosts] entry's encrypt is "on" by default; a build without the
-    // feature turns it off (one not in [hosts] keeps it, inert)
-    let dflt = if cfg!(feature = "encrypt") { Encrypt::On } else { Encrypt::Off };
     // without `net` the TCP [hosts] entries are dropped from the config
     if cfg!(feature = "net") {
         assert_eq!(names, ["nas", "pi", "extra"], "this daemon's own address is left out");
-        assert_eq!(by("nas").via, Via::Addr { addr: "nas:7777".into(), token: "env:T".into(), encrypt: dflt });
+        assert_eq!(by("nas").via, Via::Addr { addr: "nas:7777".into(), token: "env:T".into() });
     } else {
         assert_eq!(names, ["pi", "extra"]);
     }
     assert_eq!(by("pi").via, Via::Ssh("pi.lan".into()));
     assert_eq!((by("pi").m1_retention, by("pi").m15_retention), (14 * 86400, 0));
-    assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new(), encrypt: Encrypt::On }, "inert in a build without the feature");
+    assert_eq!(by("extra").via, Via::Addr { addr: "10.0.0.9:7777".into(), token: String::new() });
     // a list picks hosts; another port of this machine is another daemon;
     // an address override keeps the [hosts] entry's token
     if cfg!(feature = "net") {
         let mut cfg3 = crate::config::Config::default();
         crate::config::apply(&mut cfg3, "[hosts]\nnas = { addr = \"nas:7777\", token = \"env:T\" }\n[collector.host.nas]\naddr = \"nas.lan:7777\"\n").unwrap();
-        assert_eq!(targets(&cfg3)[0].via, Via::Addr { addr: "nas.lan:7777".into(), token: "env:T".into(), encrypt: dflt });
+        assert_eq!(targets(&cfg3)[0].via, Via::Addr { addr: "nas.lan:7777".into(), token: "env:T".into() });
         let mut cfg2 = crate::config::Config::default();
         crate::config::apply(&mut cfg2, "[api]\nlisten = [\"127.0.0.1:7777\"]\n[hosts]\na = \"127.0.0.1:7801\"\nb = \"b\"\n[collector]\nhosts = [\"a\"]\n")
             .unwrap();

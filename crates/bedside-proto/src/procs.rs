@@ -12,15 +12,17 @@
 //! start_ms  pgid  tpgid
 //! ```
 //!
-//! (one line per process on the wire). `-` is a value that is not known.
+//! (one line per process on the wire). `-` is a value that is not known;
+//! a row with fewer columns is malformed and skipped.
 //!
 //! ```
 //! use bedside_proto::procs::{self, SortKey};
 //!
 //! let mut b = Vec::new();
 //! procs::encode_request(&mut b, SortKey::Mem, 20);
-//! assert_eq!(&b[4..], &[b'p', 1, 20, 0]);
-//! let p = procs::parse(b"sort=mem\nprocs=2\n\n42\tme\t1.5\t1024\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.25\n").unwrap();
+//! assert_eq!(&b[4..], &[b'p', 1, 20, 0, 0, 0]);
+//! let row = "42\tme\t1.5\t1024\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.25\t-\t-\t-\t-\t-\t-\t-\t1800000000000\t42\t-";
+//! let p = procs::parse(format!("sort=mem\nprocs=2\n\n{row}\n").as_bytes()).unwrap();
 //! assert_eq!(p.sort, SortKey::Mem);
 //! assert_eq!((p.processes[0].pid, p.processes[0].mem, p.processes[0].ppid), (42, Some(1024), Some(1)));
 //! ```
@@ -86,27 +88,21 @@ impl SortKey {
 
 /// A `p` request frame: the top `n` processes by `key` (a daemon sends at
 /// most [`MAX_ROWS`]; one that does not support `key` sorts by CPU, and
-/// says so in [`Processes::sort`]).
+/// says so in [`Processes::sort`]), with an empty pid list.
 pub fn encode_request(b: &mut Vec<u8>, key: SortKey, n: u16) {
-    use crate::codec::Put as _;
-    let at = crate::begin(b, crate::req::PROCS);
-    b.push(key.as_u8());
-    b.u16le(n);
-    crate::end(b, at);
+    let _ = encode_request_pids(b, key, n, &[]);
 }
 
 /// Most pids a `p` request may list ([`encode_request_pids`]); a daemon
 /// answers a longer list `E` `Corrupt`.
 pub const MAX_PIDS: usize = 256;
 
-/// A `p` request frame for the processes in `pids` only (bedside after
-/// 0.3.0; [`crate::info::Info::serves_procs_by_pid`]): the `key` and `n`
-/// of [`encode_request`], then u16 count and count × u32 pid. The answer
-/// has a row for each of them the daemon sees (a pid that has exited, or
-/// whose counters it cannot read, has none), sorted by `key`, at most `n`,
-/// and says `pids=` in its header ([`Processes::by_pid`]). An older daemon
-/// ignores the list and answers its top `n`. None: more than
-/// [`MAX_PIDS`] pids. No pids is the plain request.
+/// A `p` request frame: u8 key, u16 n, u16 count, count × u32 pid. With
+/// pids, the answer has a row for each of them the daemon sees (a pid
+/// that has exited, or whose counters it cannot read, has none), sorted by
+/// `key`, at most `n`, and says `pids=` in its header
+/// ([`Processes::by_pid`]); with none, the top `n` processes. None: more
+/// than [`MAX_PIDS`] pids (nothing is written).
 ///
 /// ```
 /// use bedside_proto::procs::{self, SortKey};
@@ -124,37 +120,27 @@ pub fn encode_request_pids(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) 
     let at = crate::begin(b, crate::req::PROCS);
     b.push(key.as_u8());
     b.u16le(n);
-    if !pids.is_empty() {
-        b.u16le(pids.len() as u16);
-        for &p in pids {
-            b.u32le(p);
-        }
+    b.u16le(pids.len() as u16);
+    for &p in pids {
+        b.u32le(p);
     }
     crate::end(b, at);
     Some(())
 }
 
 /// A `p` request's payload: the key byte (as sent; it may be one this
-/// version does not know), n (20 when absent) and the pids (empty: every
-/// process). Bytes after the list are ignored, for fields a later
-/// version may add. Corrupt: a pid list that is cut short or longer than
-/// [`MAX_PIDS`].
+/// version does not know), n and the pids (empty: every process).
+/// Corrupt: a payload that is not exactly those fields, or a list longer
+/// than [`MAX_PIDS`].
 pub fn decode_request(payload: &[u8]) -> Result<(u8, u16, Vec<u32>), Corrupt> {
     let mut r = crate::codec::Reader::new(payload);
-    let key = r.byte().unwrap_or(0);
-    // a short n, as before the pid list: 20, the rest ignored
-    let Ok(n) = r.u16le() else { return Ok((key, 20, Vec::new())) };
-    let mut pids = Vec::new();
-    if r.rest() > 0 {
-        let count = r.u16le()? as usize;
-        if count > MAX_PIDS {
-            return Err(Corrupt);
-        }
-        pids.reserve(count);
-        for _ in 0..count {
-            pids.push(r.u32le()?);
-        }
+    let key = r.byte()?;
+    let n = r.u16le()?;
+    let count = r.u16le()? as usize;
+    if count > MAX_PIDS || r.rest() != count * 4 {
+        return Err(Corrupt);
     }
+    let pids = (0..count).map(|_| r.u32le()).collect::<Result<_, _>>()?;
     Ok((key, n, pids))
 }
 
@@ -259,9 +245,7 @@ pub struct Processes {
     /// not offered)
     pub energy_span: Duration,
     /// the answer holds only the pids the request listed (`pids=` in the
-    /// header; [`encode_request_pids`]). False from a daemon that ignored
-    /// the list (bedside 0.3.0 and older), whose rows are its top
-    /// processes.
+    /// header; [`encode_request_pids`])
     pub by_pid: bool,
     /// the processes, by the sort key, highest first
     pub processes: Vec<Process>,
@@ -284,9 +268,12 @@ fn id(s: Option<&str>) -> Option<u32> {
     s.and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0).and_then(|v| u32::try_from(v).ok())
 }
 
+/// Columns of a `P` row; a row with fewer is skipped.
+pub const COLUMNS: usize = 24;
+
 /// Parse a `P` payload. Unknown header keys and extra columns are
-/// ignored, as are rows without a pid; a payload that is not UTF-8 is
-/// Corrupt.
+/// ignored; rows without a pid or with fewer than [`COLUMNS`] columns are
+/// skipped; a payload that is not UTF-8 is Corrupt.
 pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
     let text = std::str::from_utf8(payload).map_err(|_| Corrupt)?;
     let mut p = Processes::default();
@@ -313,6 +300,9 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
     for line in lines {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
+            continue;
+        }
+        if line.split('\t').count() < COLUMNS {
             continue;
         }
         let mut f = line.split('\t');
@@ -363,7 +353,7 @@ mod tests {
         assert_eq!(SortKey::from_name("nope"), None);
         let mut b = Vec::new();
         encode_request(&mut b, SortKey::Time, 500);
-        assert_eq!(b, [4, 0, 0, 0, b'p', 5, 0xf4, 1]);
+        assert_eq!(b, [6, 0, 0, 0, b'p', 5, 0xf4, 1, 0, 0]);
     }
 
     #[test]
@@ -379,20 +369,19 @@ mod tests {
         encode_request_pids(&mut b, SortKey::Cpu, 9, &many).unwrap();
         assert_eq!(decode_request(&b[5..]).unwrap(), (0, 9, many.clone()));
         assert_eq!(encode_request_pids(&mut Vec::new(), SortKey::Cpu, 9, &[many, vec![1]].concat()), None);
-        // what bedside 0.3.0 accepted still reads the same
-        assert_eq!(decode_request(b"").unwrap(), (0, 20, vec![]));
-        assert_eq!(decode_request(&[3, 7]).unwrap(), (3, 20, vec![]));
-        // a list cut short or too long; bytes after a list are ignored
-        assert_eq!(decode_request(&[0, 1, 0, 2, 0, 1, 0, 0, 0]), Err(Corrupt));
-        assert_eq!(decode_request(&[0, 1, 0, 1]), Err(Corrupt));
+        // every field is there: a short payload, a list cut short or too
+        // long, or bytes after the list are corrupt
+        for bad in [&b""[..], &[3, 7], &[0, 1, 0], &[0, 1, 0, 2, 0, 1, 0, 0, 0], &[0, 1, 0, 1], &[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff]] {
+            assert_eq!(decode_request(bad), Err(Corrupt), "{bad:?}");
+        }
         assert_eq!(decode_request(&[&[0u8, 1, 0][..], &257u16.to_le_bytes(), &[0; 257 * 4]].concat()), Err(Corrupt));
-        assert_eq!(decode_request(&[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff]).unwrap(), (0, 1, vec![9]));
+        assert_eq!(decode_request(&[0, 1, 0, 1, 0, 9, 0, 0, 0]).unwrap(), (0, 1, vec![9]));
         assert!(parse(b"sort=cpu\npids=2\n\n").unwrap().by_pid);
         assert!(!parse(b"sort=cpu\n\n").unwrap().by_pid);
     }
 
     #[test]
-    fn parses_every_column_and_tolerates_old_and_new() {
+    fn parses_every_column_and_skips_short_rows() {
         let text = "sort=disk\nkeys=cpu,mem,disk,energy,time,later\nenergy=est\nprocs=412\nunreadable=3\nwindow=2.00\ninterval=4\ne12span=3600\nfuture=1\n\n\
             7\troot\t12.5\t2048\t10\t20\t30\t40\t1.250\tsrv\tsrv -p 80\t1\tR\t4\t3.50\t100\t200\t300\t400\t5.5\t60\tsys,disp\t1797000000123\t7\t9\tnext\n\
             8\t-\t-\t-\t-\t-\t-\t-\t-\tz\t\t0\t-\t0\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\n\
@@ -402,7 +391,7 @@ mod tests {
         assert_eq!((p.sort, p.energy_estimated, p.procs, p.unreadable), (SortKey::Disk, true, 412, 3));
         assert_eq!(p.keys, [SortKey::Cpu, SortKey::Mem, SortKey::Disk, SortKey::Energy, SortKey::Time]);
         assert_eq!((p.window, p.interval, p.energy_span), (Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(3600)));
-        assert_eq!(p.processes.len(), 3);
+        assert_eq!(p.processes.len(), 2);
         let a = &p.processes[0];
         assert_eq!((a.pid, a.user.as_str(), a.cpu, a.mem), (7, "root", Some(12.5), Some(2048)));
         assert_eq!((a.read_rate, a.write_rate, a.rx_rate, a.tx_rate, a.watts), (Some(10.0), Some(20.0), Some(30.0), Some(40.0), Some(1.25)));
@@ -415,9 +404,6 @@ mod tests {
         let b = &p.processes[1];
         assert_eq!((b.user.as_str(), b.cpu, b.args.as_ref(), b.ppid, b.state, b.threads), ("", None, None, None, None, None));
         assert_eq!((b.start, b.pgid, b.tpgid, b.in_foreground(), b.sleep.len()), (None, None, None, None, 0));
-        // an older daemon's short row
-        let c = &p.processes[2];
-        assert_eq!((c.pid, c.mem, c.name.as_str(), c.start), (9, Some(1), "", None));
         assert_eq!(parse(b"\xff"), Err(Corrupt));
         assert_eq!(parse(b"").unwrap(), Processes::default());
         // a start no SystemTime holds (Windows' is the narrowest) does not panic

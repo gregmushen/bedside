@@ -111,8 +111,7 @@ pub fn fs_size(label: &str) -> String {
     format!("fs.{label}.size")
 }
 
-/// `fs.<label>.avail`: space free to unprivileged users, MiB (scale 1).
-/// Daemons up to 0.3.0 do not have it: there it is size − used.
+/// `fs.<label>.avail`: space free to unprivileged users, MiB (scale 1)
 pub fn fs_avail(label: &str) -> String {
     format!("fs.{label}.avail")
 }

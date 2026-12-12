@@ -3,8 +3,8 @@
 The wire protocol of [bedside](https://github.com/theontho/bedside), a
 system monitor with history for Linux, macOS and Windows: frames, the
 request and answer codecs, history query results, the limits a query must
-keep, the info keys, the alerts and listening-sockets answers, the error names a daemon answers with (`err`), and
-the token handshake's messages.
+keep, the info keys, the alerts and listening-sockets answers, the error
+names a daemon answers with (`err`), and the handshake's messages.
 
 It does no I/O and has no dependencies. To talk to a daemon, use
 [bedside-client](https://crates.io/crates/bedside-client), which is built
@@ -15,10 +15,12 @@ event loop, another transport) or to serve the protocol.
 use bedside_proto::{self as proto, req, resp};
 
 let mut out = Vec::new();
+proto::auth::encode_hello(&mut out); // the first frame of every connection
 proto::simple(&mut out, req::INFO); // the daemon answers `I`
 proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
-// ... send `out`, read frames back; for an answer of type `C` or `R`:
-// let history = proto::decode_any(ty, &payload)?;
+// ... send `out`, read frames back: `A` (auth::parse_challenge), `I`, then
+// for the answer of type `C`:
+// let history = proto::decode_history(&payload)?;
 ```
 
 `series` names the series (`series::CPU`, `series::fs_avail("root")`)
@@ -27,9 +29,10 @@ typed (`cores()`, `boot()`, `os()`, `gpus()`, `filesystems()`,
 `home_filesystem()`, `interval_duration()`); `RSeries::bucket(i)` gives a
 history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
-`encode_subscribe(b, SUBSCRIBE_MS)` asks for live sample times to the
-millisecond, and `decode_live_time` reads them (`LiveTime`) from an `L`
-frame, or whole seconds from a daemon that does not send them.
+`decode_live` reads an `L` frame: the values and the sample's time to
+the millisecond (`LiveTime`). The requests with a payload have encoders
+that write every field: `encode_query`, `encode_jobs`, `AgentsQuery`,
+`procs::encode_request_pids`, `listening::encode_request`.
 The text answers have parsers and writers too: `alerts` (`w` → `W`:
 `alerts::parse`, `alerts::write_line`), `listening` (`t` → `T`, the
 listening sockets: `listening::parse`, `listening::write`) and `storage`
@@ -47,10 +50,13 @@ their units and scales. The protocol version is `bedside_proto::VERSION`
 
 bedside-proto is released with bedside, with the same version number. Its
 API may change between minor versions until 1.0; the protocol itself
-changes only with a new `VERSION`. Within a protocol version daemons only add (info
-keys, series, requests, fields): a client ignores what it does not know,
-and refuses a daemon whose `proto` differs from the `VERSION` it was built
-for (docs/PROTOCOL.md, "Compatibility").
+changes only with a new `VERSION` (4 since bedside 0.4.0). Every
+connection starts with a hello that carries it: a daemon of another
+version answers with an error that says which side to upgrade, and a
+client stops at a challenge of another version (docs/PROTOCOL.md,
+"Versions"). Within a protocol version daemons only add (info keys,
+series, fields of text and JSON answers): a client ignores what it does
+not know.
 
 ## License
 

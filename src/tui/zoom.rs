@@ -69,8 +69,8 @@ impl<'c> State<'c> {
         }
     }
 
-    pub(super) fn on_result(&mut self, ty: u8, payload: &[u8]) {
-        let Ok(f) = proto::decode_any(ty, payload) else { return };
+    pub(super) fn on_result(&mut self, payload: &[u8]) {
+        let Ok(f) = proto::decode_history(payload) else { return };
         let mut z = std::mem::take(&mut self.z);
         let n = (f.nb as usize).min(ZMAX);
         z.n = n;

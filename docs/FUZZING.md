@@ -13,13 +13,13 @@ with `--cfg fuzzing`, which adds the `fuzzing` module
 ([src/fuzzing.rs](../src/fuzzing.rs)): one entry point per target, which
 describes the input's layout and the checks made on it. A target in
 `fuzz/fuzz_targets/` only calls its entry point. The fuzz package builds bedside's
-default features, `encrypt` among them, which the `handshake` and
+default features, `net` among them, which the `handshake` and
 `records` targets need. Under `fuzzing`, fsync does
 nothing.
 
 | target | what it reads |
 |---|---|
-| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `R`, `C`, `I`, the handshake |
+| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `C`, `I`, the hello's answer and version errors |
 | `query` | a history query (`c`): the daemon's check, then its answer encoded and decoded |
 | `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating; a process request's payload (its pid list) is decoded but not answered |
 | `tokens` | the daemon's tokens file and a client's key |
@@ -32,7 +32,7 @@ nothing.
 | `opencode` | OpenCode's database as `sqlite3` prints it |
 | `json` | the JSON parser |
 | `config` | `config.toml`, then edited as the TUI's storage page does |
-| `handshake` | the encrypted handshake (`encrypt` feature): a client's `a` with caps, `x` and `h` to a daemon with `[api] encrypt = "on"`, a daemon's frames to a client that asks for encryption, and the Noise messages and their decoders |
+| `handshake` | the hello and the encrypted handshake: a client's `a` (of any version) and `x` to a daemon with tokens, a daemon's `A`, `X` and version errors to a client with a token, and the Noise messages and their decoders |
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
 | `alerts` | alert rules (`[alerts.rules]`), then the alerts history file and a `W` answer, read by an engine with those rules and written back |
 
