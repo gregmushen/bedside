@@ -122,9 +122,12 @@ impl Zone {
         let t = clamp(t);
         match self {
             Zone::Local => {
+                // (in i64: a time the C library cannot convert, as on
+                // Windows past 3000, can leave the fields unset)
                 let tm = local_tm(t);
-                let local = days_from_civil(tm.year.into(), tm.mon.into(), tm.mday.into()) * 86400 + i64::from(tm.hour * 3600 + tm.min * 60 + tm.sec);
-                (local - t).clamp(-i64::from(MAX_OFF), i64::from(MAX_OFF)) as i32
+                let secs = i64::from(tm.hour) * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec);
+                let local = days_from_civil(tm.year.into(), tm.mon.into(), tm.mday.into()).saturating_mul(86400).saturating_add(secs);
+                local.saturating_sub(t).clamp(-i64::from(MAX_OFF), i64::from(MAX_OFF)) as i32
             }
             Zone::Utc => 0,
             Zone::Fixed(o) => *o,
