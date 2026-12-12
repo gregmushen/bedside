@@ -135,6 +135,13 @@ impl Info {
         self.get("listening") == Some("1")
     }
 
+    /// The daemon answers the storage settings requests `v` and `u` on its
+    /// local socket ([`crate::storage`]; `storage_cfg=1`). bedside after
+    /// 0.3.0.
+    pub fn serves_storage_cfg(&self) -> bool {
+        self.get("storage_cfg") == Some("1")
+    }
+
     /// The daemon tracks agent-coord jobs (`jobs=1`).
     pub fn tracks_jobs(&self) -> bool {
         self.get("jobs") == Some("1")

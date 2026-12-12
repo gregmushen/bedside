@@ -275,6 +275,9 @@ pub enum ServerError {
     Sys,
     /// `NoAlerts`: the host has no alert rules
     NoAlerts,
+    /// `SaveFailed`: the daemon could not write its config file (`u`);
+    /// nothing changed
+    SaveFailed,
     /// a name not listed above
     Other(String),
 }
@@ -293,6 +296,7 @@ impl ServerError {
             err::RELOAD_FAILED => ServerError::ReloadFailed,
             err::SYS => ServerError::Sys,
             err::NO_ALERTS => ServerError::NoAlerts,
+            err::SAVE_FAILED => ServerError::SaveFailed,
             other => ServerError::Other(other.to_string()),
         }
     }
@@ -310,6 +314,7 @@ impl ServerError {
             ServerError::ReloadFailed => err::RELOAD_FAILED,
             ServerError::Sys => err::SYS,
             ServerError::NoAlerts => err::NO_ALERTS,
+            ServerError::SaveFailed => err::SAVE_FAILED,
             ServerError::Other(s) => s,
         }
     }
@@ -434,7 +439,9 @@ mod tests {
 
     #[test]
     fn names_round_trip_and_display() {
-        for n in ["BadRange", "TooLarge", "Corrupt", "UnknownRequest", "NoJobs", "NoAgents", "LocalOnly", "ReloadFailed", "Sys", "NoAlerts", "Whatever"] {
+        for n in [
+            "BadRange", "TooLarge", "Corrupt", "UnknownRequest", "NoJobs", "NoAgents", "LocalOnly", "ReloadFailed", "Sys", "NoAlerts", "SaveFailed", "Whatever",
+        ] {
             assert_eq!(ServerError::from_name(n).name(), n);
             assert_eq!(ConnError::Server(ServerError::from_name(n)).to_string(), format!("server error: {n}"));
         }

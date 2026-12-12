@@ -466,6 +466,25 @@ impl Daemon<'_> {
                 elog!("{m}");
                 text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
             }
+            // the host's files and its config file: never from the network
+            #[cfg(feature = "storage")]
+            req::STORAGE => {
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let f = self.storage_facts();
+                text_frame(&mut self.text_buf, out, resp::STORAGE, |s| proto::storage::write(s, &f));
+            }
+            #[cfg(feature = "storage")]
+            req::SET_STORAGE => {
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let set = proto::storage::decode_set(payload).map_err(|_| "Corrupt")?;
+                let m = self.set_storage(&set)?;
+                elog!("storage settings set: {m}");
+                text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
+            }
             req::ALERTS => {
                 let a = self.alerts.as_ref().ok_or(proto::err::NO_ALERTS)?;
                 text_frame(&mut self.text_buf, out, resp::ALERTS, |s| a.write_answer(s, sys::now()));

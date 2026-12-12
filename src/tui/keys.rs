@@ -63,7 +63,7 @@ impl<'c> State<'c> {
         }
     }
 
-    fn on_esc(&mut self) -> bool {
+    pub(super) fn on_esc(&mut self) -> bool {
         if self.days_prompt.take().is_some() {
             return true;
         }
@@ -83,7 +83,12 @@ impl<'c> State<'c> {
             return true;
         }
         if self.show_storage {
-            self.show_storage = false;
+            // Esc leaves the summary first, then the page (nothing written)
+            if self.storage.confirm {
+                self.storage.confirm = false;
+            } else {
+                self.show_storage = false;
+            }
             return true;
         }
         if self.show_alerts {
@@ -196,9 +201,15 @@ impl<'c> State<'c> {
                     3 => self.quit = true,
                     b'j' => self.storage.select(1),
                     b'k' => self.storage.select(-1),
+                    b'\t' => self.storage.toggle_col(),
                     b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
                     b'-' | b'_' | b'h' => self.storage_step(-1),
-                    b'\r' | b'\n' | b'w' | b'W' => self.storage_save(),
+                    b'a' | b'A' => {
+                        self.storage.auto();
+                    }
+                    b'\r' | b'\n' => self.storage_review(),
+                    b'y' | b'Y' => self.storage_apply(),
+                    b'n' | b'N' => self.storage.confirm = false,
                     _ => continue,
                 }
                 changed = true;
@@ -228,7 +239,7 @@ impl<'c> State<'c> {
                     b'2' => self.apply_preset(2),
                     b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
                     b'W' | b'w' => self.save_btop_config(),
-                    b'S' => self.open_storage(),
+                    b'S' if cfg!(feature = "storage") => self.open_storage(),
                     _ => continue,
                 }
                 changed = true;
@@ -450,6 +461,7 @@ impl<'c> State<'c> {
                     b'B' => self.storage.select(1),
                     b'C' => self.storage_step(1),
                     b'D' => self.storage_step(-1),
+                    b'Z' if csi => self.storage.toggle_col(),
                     _ => return false,
                 }
                 return true;
@@ -586,6 +598,15 @@ impl<'c> State<'c> {
             }
             Ev::Drag => {
                 let Some(mut p) = self.press else { return false };
+                // along the storage page's slider: the notch under the pointer
+                if self.show_storage && m.button == 0 && matches!(p.target, Some(Act::StorageNotch(_))) {
+                    p.moved = true;
+                    self.press = Some(p);
+                    return match self.hits.at(m.x, m.y).or_else(|| self.hits.at(m.x, p.last_y)) {
+                        Some(Act::StorageNotch(i)) => self.storage.set_notch(i),
+                        _ => false,
+                    };
+                }
                 if m.button != 0 || m.y == p.last_y {
                     return false;
                 }
@@ -677,13 +698,14 @@ impl<'c> State<'c> {
                 if !self.show_storage || idx >= storageview::ROWS {
                     return false;
                 }
-                if self.storage.sel == idx {
+                if self.storage.cell() == idx {
                     self.storage_step(1);
                 } else {
-                    self.storage.sel = idx;
+                    self.storage.select_cell(idx);
                 }
                 true
             }
+            Act::StorageNotch(i) => self.show_storage && self.storage.set_notch(i),
             Act::Quit => {
                 self.quit = true;
                 true

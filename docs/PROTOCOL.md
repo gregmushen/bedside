@@ -18,7 +18,8 @@ version `N`:
   an `E` name it does not know as a generic error;
 - checks the info before a request that came later (`listening=1`,
   `job_groups=1`, `procs=`, `proc_pids=1`, `sensors=1`, `agents=`,
-  `alerts=1`), or treats `E` `UnknownRequest` as "not served here";
+  `alerts=1`, `storage_cfg=1`), or treats `E` `UnknownRequest` as "not
+  served here";
 - treats a series missing from the directory (or a `NONE` value) as not
   measured on that host, and a missing info key as unknown.
 
@@ -337,6 +338,8 @@ authentication) are those above.
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 | `t`  | listening sockets | none, or u16 n, n × str16 environment variable name (see "Listening sockets") | `T` (daemons with `listening=1` in their info) |
+| `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
+| `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
@@ -347,10 +350,53 @@ process, sensors or agents box otherwise.
 `[alerts.rules]`) from its config file, as SIGHUP does (`bedside reload`
 sends it); the tiers and budgets apply from the next retention pass (the
 hourly seal), jobs' retention from its next daily pass, the alert rules
-from the next sample (the info's `alerts=1` comes or goes at once). It is the only request that changes anything, so it is
+from the next sample (the info's `alerts=1` comes or goes at once). It and
+`u` are the only requests that change anything, so they are
 served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 (authenticated or not). A config file the daemon cannot parse is answered
 `E` `ReloadFailed` and the settings stay as they were.
+
+### Storage settings (`v` → `V`, `u` → `O`)
+
+A daemon with `storage_cfg=1` in its info (bedside after 0.3.0, built with
+storage) answers two requests for a planner of `[retention]` and
+`[budget]`, such as the TUI's storage page and `bedside storage`
+(docs/STORAGE.md, "One total per machine"). Both are served on the local
+socket or pipe only (`bedside connect --stdio` over ssh counts as local):
+they reveal the host's paths and files and change what it deletes, so a TCP
+client gets `E` `LocalOnly`, authenticated or not. bedside-proto's
+`storage` module has the codecs; bedside-client has `Client::storage()` and
+`Client::set_storage()`.
+
+`v` (no payload) is answered `V`, text, `key=value` lines; unknown keys are
+ignored and later versions may append fields:
+
+| key | example | meaning |
+|-----|---------|---------|
+| `now` | `1800000000` | the daemon's time |
+| `data` | `/home/u/.local/state/bedside` | the data directory |
+| `config` | `/home/u/.config/bedside/config.toml` | the config file `u` writes |
+| `fs.mount` | `/` | mount point of the filesystem holding the data directory (absent when unknown) |
+| `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
+| `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
+| `auto` | `auto=raw,1m` | the budgets a planner owns: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand |
+| `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
+
+`u` carries text lines, each optional:
+
+| line | meaning |
+|------|---------|
+| `retention.<c>=<seconds>` | `[retention]` of `raw`, `1m`, `15m` or `jobs` (0 or more, as the config file takes) |
+| `budget.<c>=<bytes>` or `budget.<c>=off` | that `[budget]` key, or none |
+| `budget.total=<bytes>` or `budget.total=off` | `[budget] total` |
+| `auto=<c>,<c>` | these budgets set in this request are a planner's: marked `# auto` (after any comment there), or with no line when `off`; the other budgets set in it lose the mark, and one set `off` is written `"off"` |
+
+The daemon writes the keys that differ from its config file into it,
+changing nothing else there (comments, other sections and key spellings
+stay), then reloads as for `l` and
+answers `O`. A payload with an unknown key, a bad value or over 4096 bytes
+is `E` `Corrupt`; a file it cannot read or write, or one that would not
+load afterwards, `E` `SaveFailed`, and nothing changed.
 
 ### Alerts (`w` → `W`)
 
@@ -636,9 +682,10 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules |
+| `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules (to `l` and `u`) |
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
+| `V`  | storage facts | text (see "Storage settings") |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2, u8 caps if the `a` had them and the daemon encrypts |
 | `K`  | authenticated | text, the client's token name |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
@@ -735,8 +782,9 @@ as a generic error:
 | `UnknownRequest` | a request type the daemon does not know |
 | `NoJobs` | `k` to a daemon with job tracking off |
 | `NoAgents` | `g` to a daemon with coding-agent tracking off |
-| `LocalOnly` | `l` over TCP |
-| `ReloadFailed` | `l` when the config file could not be applied |
+| `LocalOnly` | `l`, `v` or `u` over TCP |
+| `ReloadFailed` | `l` or `u` when the config file could not be applied |
+| `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
 | `NoAlerts` | `w` to a daemon without alert rules |
 | `Sys` | `a` when the daemon could not draw a nonce; `t` when it could read no socket table |
 
@@ -862,6 +910,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
 | `listening` | `1` | the daemon answers `t` (absent from older daemons) |
+| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (bedside after 0.3.0; absent from older daemons and from those built without storage) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |

@@ -368,6 +368,10 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
         ]
     };
     for &(k, lbl, act) in &items {
+        // the storage page needs the storage feature
+        if !cfg!(feature = "storage") && act == Act::Key(b'S') {
+            continue;
+        }
         let tw = ulen(k) + ulen(lbl);
         if x + tw > in_.r.w {
             break;
