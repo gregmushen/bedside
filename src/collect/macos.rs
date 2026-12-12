@@ -422,7 +422,8 @@ pub struct Mac {
     smc_tcur: usize,
     smc_rcur: usize,
     bk: BattKeys,
-    helper: crate::macos_helper::Client,
+    /// Wi-Fi readings from the helper, asked for on a thread (`wdutil` is slow)
+    wifi: crate::macos_helper::WifiPoller,
     wifi_ids: Option<[u32; 3]>,
     wifi_last: [Option<f64>; 3],
 }
@@ -615,7 +616,7 @@ impl Mac {
                 watts: d::cfstr("Watts"),
                 temp: d::cfstr("Temperature"),
             },
-            helper: crate::macos_helper::Client::default_path(),
+            wifi: crate::macos_helper::WifiPoller::default_path(),
             wifi_ids: None,
             wifi_last: [None; 3],
         };
@@ -1429,7 +1430,7 @@ impl Mac {
     }
 
     fn read_wifi_slow(&mut self, reg: &mut Registry) {
-        let Some(w) = self.helper.wifi() else {
+        let Some(w) = self.wifi.latest() else {
             self.wifi_last = [None; 3];
             return;
         };
@@ -1570,7 +1571,7 @@ impl Mac {
         if self.smc.is_some() || self.batt != 0 {
             out.push_str("sensors=1\n");
         }
-        if self.helper.is_active() || crate::macos_helper::probe_default() {
+        if self.wifi.is_active() || crate::macos_helper::probe_default() {
             out.push_str("helper=1\n");
         }
     }

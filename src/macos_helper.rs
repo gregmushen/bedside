@@ -437,6 +437,87 @@ mod imp {
         }
     }
 
+    /// The helper's Wi-Fi PHY readings, asked for on a thread of its own:
+    /// the helper runs `wdutil info` for them, which takes half a second or
+    /// more, and the sampling thread (the daemon's event loop, which also
+    /// answers clients) must never wait for it. `latest` returns at once
+    /// with what the thread last read; the thread starts at the first call
+    /// and ends when the poller is dropped.
+    pub struct WifiPoller {
+        path: String,
+        shared: Option<std::sync::Arc<WifiShared>>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    #[derive(Default)]
+    struct WifiShared {
+        last: std::sync::Mutex<Option<WifiInfo>>,
+        active: AtomicBool,
+        stop: AtomicBool,
+    }
+
+    /// How often the poller thread asks the helper (which caches `wdutil`
+    /// for as long).
+    const WIFI_EVERY: Duration = Duration::from_secs(10);
+
+    impl WifiPoller {
+        pub fn new(path: String) -> Self {
+            WifiPoller { path, shared: None, thread: None }
+        }
+
+        pub fn default_path() -> Self {
+            Self::new(socket_path())
+        }
+
+        /// The last reading (None before the first answer or without a
+        /// helper); starts the thread on the first call.
+        pub fn latest(&mut self) -> Option<WifiInfo> {
+            let sh = match &self.shared {
+                Some(sh) => sh,
+                None => {
+                    let sh = std::sync::Arc::new(WifiShared::default());
+                    let (t, path) = (sh.clone(), self.path.clone());
+                    let spawned = std::thread::Builder::new().name("helper-wifi".into()).spawn(move || {
+                        let mut c = Client::new(path);
+                        while !t.stop.load(Ordering::Relaxed) {
+                            let w = c.wifi();
+                            t.active.store(c.is_active(), Ordering::Relaxed);
+                            if let Ok(mut l) = t.last.lock() {
+                                *l = w;
+                            }
+                            std::thread::park_timeout(WIFI_EVERY);
+                        }
+                    });
+                    match spawned {
+                        Ok(h) => {
+                            self.shared = Some(sh);
+                            self.thread = Some(h);
+                        }
+                        Err(_) => return None,
+                    }
+                    self.shared.as_ref()?
+                }
+            };
+            sh.last.lock().ok()?.clone()
+        }
+
+        /// The helper answered the thread's last request.
+        pub fn is_active(&self) -> bool {
+            self.shared.as_ref().is_some_and(|sh| sh.active.load(Ordering::Relaxed))
+        }
+    }
+
+    impl Drop for WifiPoller {
+        fn drop(&mut self) {
+            if let Some(sh) = &self.shared {
+                sh.stop.store(true, Ordering::Relaxed);
+            }
+            if let Some(h) = self.thread.take() {
+                h.thread().unpark();
+            }
+        }
+    }
+
     /// Quick one-shot check whether a helper responds on the configured socket.
     pub fn probe_path(path: &str) -> bool {
         Client::new(path.to_string()).ping()
@@ -453,7 +534,10 @@ mod imp {
         pids: Vec<i32>,
         args_buf: Vec<u8>,
         wifi_last_ns: u64,
-        wifi_cache: WifiInfo,
+        /// the last `wdutil` reading, written by the thread that runs it
+        wifi_cache: std::sync::Arc<std::sync::Mutex<WifiInfo>>,
+        /// a `wdutil` run is in progress
+        wifi_running: std::sync::Arc<AtomicBool>,
     }
 
     impl HelperState {
@@ -463,7 +547,8 @@ mod imp {
                 pids: Vec::with_capacity(1024),
                 args_buf: Vec::new(),
                 wifi_last_ns: 0,
-                wifi_cache: WifiInfo::default(),
+                wifi_cache: Default::default(),
+                wifi_running: Default::default(),
             }
         }
 
@@ -580,16 +665,32 @@ mod imp {
             }
         }
 
+        /// The last `wdutil` reading, at once: a stale one starts a run on a
+        /// thread of its own (it takes half a second or more), so the
+        /// requests of other clients (processes, metadata) never wait
+        /// behind it. The first request after starting answers empty.
         fn handle_wifi(&mut self, out: &mut String) {
             let now = sys::mono_ns();
-            if self.wifi_last_ns == 0 || now.saturating_sub(self.wifi_last_ns) >= 10_000_000_000 {
+            if (self.wifi_last_ns == 0 || now.saturating_sub(self.wifi_last_ns) >= 10_000_000_000) && !self.wifi_running.swap(true, Ordering::AcqRel) {
                 self.wifi_last_ns = now;
-                self.wifi_cache = match run_wdutil(1500) {
-                    Some(raw) => parse_wdutil_info(&String::from_utf8_lossy(&raw)),
-                    None => WifiInfo::default(),
-                };
+                let (cache, running) = (self.wifi_cache.clone(), self.wifi_running.clone());
+                let spawned = std::thread::Builder::new().name("wdutil".into()).spawn(move || {
+                    let w = match run_wdutil(1500) {
+                        Some(raw) => parse_wdutil_info(&String::from_utf8_lossy(&raw)),
+                        None => WifiInfo::default(),
+                    };
+                    if let Ok(mut c) = cache.lock() {
+                        *c = w;
+                    }
+                    running.store(false, Ordering::Release);
+                });
+                if spawned.is_err() {
+                    self.wifi_running.store(false, Ordering::Release);
+                }
             }
-            format_wifi(out, &self.wifi_cache);
+            if let Ok(w) = self.wifi_cache.lock() {
+                format_wifi(out, &w);
+            }
         }
     }
 
@@ -775,7 +876,7 @@ mod imp {
 #[cfg(all(target_os = "macos", test))]
 pub use imp::serve;
 #[cfg(target_os = "macos")]
-pub use imp::{Client, probe_default, probe_path, run};
+pub use imp::{Client, WifiPoller, probe_default, probe_path, run};
 
 #[cfg(not(target_os = "macos"))]
 pub fn run(_sock_path: Option<&str>, _allow_uid: Option<u32>, _allow_gid: Option<u32>) -> std::io::Result<()> {
@@ -909,6 +1010,41 @@ BLUETOOTH
         assert_eq!(env[&me][0].1, crate::sys::str_prefix(&path, bedside_proto::listening::MAX_ENV_VALUE));
 
         stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
+    }
+
+    /// A helper slow to answer `W` (it runs `wdutil`) never holds up the
+    /// sampling thread: the poller asks on its own thread and `latest`
+    /// returns at once.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn wifi_poller_never_waits_for_the_helper() {
+        use std::io::Read as _;
+        let dir = crate::store::TmpDir::new("hlpw");
+        let sock = dir.0.join("h.sock");
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        // accepts, reads the request and answers after 1.5 s
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut b = [0u8; 16];
+            let _ = c.read(&mut b);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            let _ = std::io::Write::write_all(&mut c, b"rssi=-60\nnoise=-90\ntx_rate=866.0\n\n");
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        });
+        let mut p = WifiPoller::new(sock.to_string_lossy().into_owned());
+        let t0 = std::time::Instant::now();
+        assert_eq!(p.latest(), None);
+        assert_eq!(p.latest(), None);
+        assert!(t0.elapsed() < std::time::Duration::from_millis(200), "{:?}", t0.elapsed());
+        // the answer arrives in the background
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while p.latest().is_none() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(p.latest().and_then(|w| w.rssi), Some(-60));
+        assert!(p.is_active());
+        drop(p);
         let _ = h.join();
     }
 }

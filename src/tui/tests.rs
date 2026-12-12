@@ -1024,3 +1024,57 @@ fn a_found_host_without_a_token_is_not_connected_from_the_host_view() {
     st.take_found(vec![(1, Host { token: "file:/k/pi".into(), ..h }, false)]);
     assert!(st.no_token.is_empty() && st.hosts[1].token == "file:/k/pi");
 }
+
+/// Right after connecting, the history fill-in's query is out and live
+/// samples arrive: their numbers show at once (the first frame never waits
+/// for the history, which a busy daemon can be slow to answer), and their
+/// graph points follow the history when it is in.
+#[test]
+fn live_numbers_show_before_the_history_fill_in_answers() {
+    use crate::proto::{Conn, Stream};
+    use std::io::Write as _;
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new(), ..Default::default() });
+    let (a, mut b) = LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(Stream::Local(a)));
+    st.start_prefill(None);
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::INFO);
+    w.extend_from_slice(b"host=box\ninterval=1\n");
+    proto::end(&mut w, at);
+    let at = proto::begin(&mut w, resp::DIRECTORY);
+    w.extend_from_slice(&1u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    proto::str16(&mut w, "cpu.busy");
+    w.extend_from_slice(&10u32.to_le_bytes());
+    proto::end(&mut w, at);
+    let at = proto::begin(&mut w, resp::LIVE);
+    let t = sys::now();
+    w.extend_from_slice(&t.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&425i32.to_le_bytes());
+    proto::end(&mut w, at);
+    b.write_all(&w).unwrap();
+    let cn = st.conn.as_mut().unwrap();
+    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    // the history query is out, unanswered: the numbers show regardless
+    assert!(st.prefill.is_some());
+    assert!(st.have_data);
+    assert_eq!(st.dir.get("cpu.busy"), Some(42.5));
+    assert_eq!(st.last_t, t, "the clock goes with the numbers");
+    assert_eq!(st.live_n, 0, "no graph point before the history");
+    // the history query fails: the held sample's graph point follows
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::ERR);
+    w.extend_from_slice(b"Busy");
+    proto::end(&mut w, at);
+    b.write_all(&w).unwrap();
+    let cn = st.conn.as_mut().unwrap();
+    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert!(st.prefill.is_none());
+    assert_eq!(st.live_n, 1);
+    assert_eq!((st.last_t, st.dir.get("cpu.busy")), (t, Some(42.5)));
+}
