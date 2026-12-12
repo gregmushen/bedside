@@ -200,8 +200,9 @@ pub(crate) struct State<'c> {
     /// The terminal is set up (connect progress can be painted).
     tty: bool,
     slow_painted: bool,
-    /// Live frame received while waiting for the prefill result; applied
-    /// after the history so it stays in time order.
+    /// Live frame received while waiting for the prefill result: its
+    /// values show at once, its graph point is added after the history so
+    /// that stays in time order.
     pend_live: Vec<u8>,
     /// history being filled in after connecting (see `start_prefill`)
     prefill: Option<Prefill>,
