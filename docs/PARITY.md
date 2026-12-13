@@ -2498,7 +2498,10 @@ tracked as its process tree. Rule, the same in all eleven:
   CPU user/system (own plus reaped children, Mach units times the timebase),
   `phys_footprint`, disk bytes read/written, `ri_energy_nj`;
 - a member that vanished passes its counted CPU (own, reaped children,
-  credit) to its parent as a credit, which absorbs the jump in the parent's
+  credit) as a credit to its nearest ancestor still in the tree (its
+  parent, or further up, by the tree of the last sample, when the parent
+  vanished in the same tick or its pid was reused; none when the member
+  runs on outside the tree), which absorbs the jump in that ancestor's
   reaped-children time, so reaped work counts once. Unreadable members keep
   their last counters with no memory. Totals only grow;
 - a root older than the grant (`hold --pid` of a shell) counts only CPU
