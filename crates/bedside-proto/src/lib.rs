@@ -44,6 +44,7 @@
 
 pub mod alerts;
 pub mod auth;
+pub mod changes;
 pub mod codec;
 pub mod info;
 pub mod listening;
@@ -133,6 +134,10 @@ pub mod req {
     /// reloads (answer `O`, as [`RELOAD`]). Daemons with `storage_cfg=1`;
     /// local socket or pipe only.
     pub const SET_STORAGE: u8 = b'u';
+    /// a 40-byte cursor ([`crate::changes::Cursor`]): what changed since
+    /// the sync that handed it out (answer `Y`, text; see
+    /// [`crate::changes`])
+    pub const CHANGES: u8 = b'y';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
@@ -179,6 +184,8 @@ pub mod resp {
     pub const LISTENING: u8 = b'T';
     /// text: storage facts (see [`crate::storage`])
     pub const STORAGE: u8 = b'V';
+    /// text: what changed since a cursor (see [`crate::changes`])
+    pub const CHANGES: u8 = b'Y';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the

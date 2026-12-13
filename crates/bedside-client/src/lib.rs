@@ -199,6 +199,7 @@ pub use addr::Addr;
 pub use bedside_proto as proto;
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
+pub use bedside_proto::changes::{Changes, Cursor};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
 pub use bedside_proto::series;
 pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};

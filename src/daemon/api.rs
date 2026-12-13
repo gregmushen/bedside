@@ -309,6 +309,37 @@ impl Daemon<'_> {
         Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
     }
 
+    /// What changed since `cursor` (`y`), and a new cursor.
+    pub(super) fn changes_since(&mut self, cursor: &proto::changes::Cursor) -> proto::changes::Changes {
+        use proto::changes::{Changes, Span};
+        let now = sys::now();
+        let mut j = self.changes.borrow_mut();
+        let since = j.since(cursor);
+        let mut c = Changes::default();
+        c.t = now;
+        c.cursor = j.cursor();
+        c.full = since.is_none();
+        drop(j);
+        c.history_oldest = self.db.oldest_held();
+        let first = c.history_oldest.iter().flatten().min().copied();
+        // a full answer: everything kept; else the earliest change, when
+        // anything is kept at all
+        let from = |i: usize, oldest: Option<i64>| match since {
+            Some(f) => oldest.map(|_| f[i]),
+            None => oldest,
+        };
+        c.history_from = from(0, first);
+        if let Some(a) = &self.agents {
+            let o = a.oldest(now);
+            c.agents = Some(Span::new(from(1, o), o));
+        }
+        if let Some(jt) = &self.jobs {
+            let o = jt.oldest();
+            c.jobs = Some(Span::new(from(2, o), o));
+        }
+        c
+    }
+
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
     pub(super) fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         if self.gate(ci, ty, payload, out)? {
@@ -451,6 +482,11 @@ impl Daemon<'_> {
                 let m = self.set_storage(&set)?;
                 elog!("storage settings set: {m}");
                 text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
+            }
+            req::CHANGES => {
+                let cursor = proto::changes::decode_request(payload).map_err(|_| "Corrupt")?;
+                let c = self.changes_since(&cursor);
+                text_frame(&mut self.text_buf, out, resp::CHANGES, |s| proto::changes::write(s, &c));
             }
             req::ALERTS => {
                 no_payload(payload)?;

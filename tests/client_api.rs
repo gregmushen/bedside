@@ -424,3 +424,64 @@ fn storage_settings_over_the_socket_not_tcp() {
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
 }
+
+/// `y` end to end: a first sync is full, a later one starts at the last
+/// sample the client could have seen, a restart keeps the cursor good
+/// (the journal is a file), and a lost journal makes it a full sync again.
+#[test]
+fn changes_follow_a_cursor_across_restarts() {
+    use bedside_client::{Changes, Cursor};
+    let s = scratch("changes");
+    let ask = |cursor: &Cursor| -> Changes {
+        let mut c = Client::open(&sock(&s.0), None).unwrap();
+        c.changes(cursor).unwrap()
+    };
+    let d = start_daemon(&s.0);
+    // wait for a sample in the store
+    let until = Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        let ch = ask(&Cursor::NONE);
+        if ch.history_from.is_some() {
+            break ch;
+        }
+        assert!(Instant::now() < until, "no history: {ch:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(first.full && first.agents.is_none() && first.jobs.is_none(), "{first:?}");
+    assert!(first.history_from <= Some(first.t) && first.history_from == first.history_oldest.iter().flatten().min().copied(), "{first:?}");
+    std::thread::sleep(Duration::from_millis(2200));
+    let second = ask(&first.cursor);
+    assert!(!second.full, "{second:?}");
+    let from = second.history_from.unwrap();
+    // the newest sample when the cursor was handed out
+    assert!(from <= first.t && from >= first.t - 3, "{from} vs {}", first.t);
+    assert_ne!(second.cursor, first.cursor);
+    let third = ask(&second.cursor);
+    assert!(!third.full && third.history_from >= Some(first.t), "{third:?}");
+    // a payload of another length is Corrupt
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    let mut b = Vec::new();
+    let at = proto::begin(&mut b, req::CHANGES);
+    b.extend_from_slice(&[0; 39]);
+    proto::end(&mut b, at);
+    assert!(matches!(c.request(&b, resp::CHANGES), Err(ConnError::Server(ServerError::Corrupt))));
+    // a restart: the cursor still holds (without storage nothing is kept:
+    // a full sync)
+    drop(d);
+    let d = start_daemon(&s.0);
+    let after = ask(&second.cursor);
+    if !cfg!(feature = "storage") {
+        assert!(after.full, "{after:?}");
+        return;
+    }
+    assert!(!after.full && after.history_from <= third.history_from && after.history_from >= Some(first.t), "{after:?}");
+    // a cursor from somewhere else, or a lost journal: a full sync
+    let mut alien = second.cursor;
+    alien.0[0] ^= 0xff;
+    assert!(ask(&alien).full);
+    drop(d);
+    std::fs::remove_file(s.0.join("data").join("changes")).unwrap();
+    let _d = start_daemon(&s.0);
+    let lost = ask(&second.cursor);
+    assert!(lost.full, "{lost:?}");
+}

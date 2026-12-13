@@ -2647,3 +2647,29 @@ fn saved_context_strings_and_ids_are_capped() {
     assert_eq!(c.last_ids.len(), 8);
     assert_eq!(c.last_ids.last().map(String::as_str), Some("msg_19/req_19"));
 }
+
+/// Usage counted is noted in the daemon's change journal (`y`): usage of
+/// now moves the frontier, a log read late (usage two hours old) is a
+/// write into the past that a cursor handed out before sees.
+#[test]
+fn counted_usage_reaches_the_change_journal() {
+    use crate::changes::{Journal, Store};
+    let st = setup();
+    let now = sys::now();
+    let j = Journal::open(None, now - 60).shared();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.set_changes(j.clone());
+    tr.pass(now);
+    let c = j.borrow_mut().cursor();
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now);
+    append(&cl, &claude_line(now + 5, "2", 30));
+    tr.pass(now + 5);
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now, "usage after the frontier");
+    // a line stamped two hours ago (a session's usage logged late)
+    append(&cl, &claude_line(now - 7200, "3", 30));
+    tr.pass(now + 10);
+    assert_eq!(tr.days.values().map(|r| r.reqs).sum::<u64>(), 3);
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now - 7200);
+}

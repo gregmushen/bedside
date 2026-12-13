@@ -20,6 +20,7 @@ mod auth;
 mod budget;
 #[cfg(test)]
 mod buildinfo;
+mod changes;
 mod codec;
 mod collect;
 #[cfg(feature = "collector")]

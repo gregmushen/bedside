@@ -270,6 +270,11 @@ struct Ids {
 pub struct Tracker {
     /// why nothing is saved (the files are a newer build's format)
     unsaved: Option<String>,
+    /// the daemon's change journal (`y`), and the times of the usage this
+    /// pass counted: noted at the end of the pass, before anything is saved
+    /// or answered
+    changes: Option<crate::changes::Shared>,
+    touched: Option<(i64, i64)>,
     /// `agents-backfill`: every event accounted, kept here
     capture: Option<Vec<backfill::Captured>>,
     /// the seen file holds every key but `seen.fresh` (else: rewrite it)
@@ -468,6 +473,8 @@ impl Tracker {
             unsaved: None,
             files: Vec::new(),
             capture: None,
+            changes: None,
+            touched: None,
             seen_written: false,
             days_hash: 0,
             generation: 0,
@@ -1021,6 +1028,7 @@ impl Tracker {
                 f.spark.retain(|(m, _)| *m > min_m);
             }
         }
+        self.note_touched();
         if self.dirty && t - self.last_save_t >= SAVE_SECS {
             self.save(t);
         }
@@ -1180,6 +1188,7 @@ impl Tracker {
             }
             let new_min = ts / 60 != f.last_min;
             f.last_min = ts / 60;
+            self.touch(ts);
             let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
             if ev.usage.cost.is_none() {
                 row.unpriced = row.unpriced.saturating_add(ev.usage.tokens());
@@ -1240,6 +1249,7 @@ impl Tracker {
                 parse::add_to(&mut f.ctx.adj, &model, delta);
                 f.ctx.sum.cost = Some(f.ctx.sum.cost.unwrap_or(0.0) + delta);
                 if ts >= t - self.o.retention {
+                    self.touch(ts);
                     let row = self.days.entry((local_day(ts), Kind::Claude, model, repo.clone())).or_default();
                     row.u.cost = Some(row.u.cost.unwrap_or(0.0) + delta);
                 }
@@ -1715,6 +1725,7 @@ impl Tracker {
     /// could not be written (it is tried again), or a newer build's files
     /// are left as they are.
     pub fn save(&mut self, now: i64) -> bool {
+        self.note_touched();
         let cutoff = local_day(now - self.o.retention);
         let before = self.days.len();
         self.days.retain(|(d, ..), _| *d >= cutoff);
@@ -2092,6 +2103,29 @@ impl Tracker {
     /// A reloaded `[retention] agents`.
     pub fn set_retention(&mut self, secs: i64) {
         self.o.retention = secs;
+    }
+
+    /// Note the usage counted from now on in the daemon's change journal.
+    pub fn set_changes(&mut self, j: crate::changes::Shared) {
+        self.changes = Some(j);
+    }
+
+    /// Usage of time `ts` is being counted.
+    fn touch(&mut self, ts: i64) {
+        if self.changes.is_some() {
+            self.touched = Some(self.touched.map_or((ts, ts), |(lo, hi)| (lo.min(ts), hi.max(ts))));
+        }
+    }
+
+    fn note_touched(&mut self) {
+        if let Some((lo, hi)) = self.touched.take() {
+            crate::changes::note(&self.changes, crate::changes::Store::Agents, lo, hi);
+        }
+    }
+
+    /// The first time whose usage is kept (`y`): older rows are dropped.
+    pub fn oldest(&self, now: i64) -> Option<i64> {
+        Some(now - self.o.retention)
     }
 
     /// Fold the journal into the state file now (`agents-backfill`, which

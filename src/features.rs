@@ -367,6 +367,12 @@ mod off {
         pub fn shutdown(&mut self) {
             match *self {}
         }
+        pub fn set_changes(&mut self, _j: crate::changes::Shared) {
+            match *self {}
+        }
+        pub fn oldest(&self, _now: i64) -> Option<i64> {
+            match *self {}
+        }
         pub fn cost_today(&self, _now: i64) -> Vec<(&'static str, f64)> {
             match *self {}
         }
@@ -421,6 +427,12 @@ mod off {
             match *self {}
         }
         pub fn shutdown(&mut self) {
+            match *self {}
+        }
+        pub fn set_changes(&mut self, _j: crate::changes::Shared) {
+            match *self {}
+        }
+        pub fn oldest(&self) -> Option<i64> {
             match *self {}
         }
     }
