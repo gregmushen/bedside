@@ -1424,16 +1424,24 @@ mod tests {
     fn a_child_that_exits_shows_its_status() {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
-        let mut c = Client::over_command(cmd).unwrap();
-        let e = c.info().err().unwrap();
+        // a child that is gone before the hello is written ends that
+        // (over_command), else the first request (#197)
+        let e = match Client::over_command(cmd) {
+            Ok(mut c) => c.info().err().unwrap(),
+            Err(e) => e,
+        };
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         assert_eq!(e.to_string(), "the connection command ended (exit status: 127)");
         // also when the request is written after the child is gone
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
-        let mut c = Client::over_command(cmd).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        let e = c.info().err().unwrap();
+        let e = match Client::over_command(cmd) {
+            Ok(mut c) => {
+                std::thread::sleep(Duration::from_millis(100));
+                c.info().err().unwrap()
+            }
+            Err(e) => e,
+        };
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         // a child still running is not Exited: it closed its output but
         // lives on (Closed; on Linux the socket closed with our request
