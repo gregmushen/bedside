@@ -2,6 +2,7 @@
 //! type.
 use super::Daemon;
 use super::conn::Gate;
+use super::events::{Queue, View};
 use crate::auth::{self, Mode};
 use crate::codec::Reader;
 use crate::config::Config;
@@ -360,8 +361,16 @@ impl Daemon<'_> {
                 proto::end(out, at);
             }
             req::SUBSCRIBE => {
-                no_payload(payload)?;
+                let sub = proto::Subscribe::decode(payload).map_err(|_| "Corrupt")?;
                 self.clients[ci].subscribed = true;
+                if sub.events() {
+                    let s = self.clients[ci].session();
+                    let view = View { details: disclose(&self.cfg.agent_details, s, false), args: disclose(&self.cfg.proc_args, s, false) };
+                    self.clients[ci].events.get_or_insert_with(|| Box::new(Queue::new(view)));
+                    self.start_feed();
+                } else {
+                    self.clients[ci].events = None;
+                }
                 self.write_directory(out);
                 self.clients[ci].dir_gen = self.reg.generation;
                 if self.sample.t != 0 {
@@ -772,6 +781,9 @@ mod tests {
         cfg.cgroup_root = root.0.join("cg");
         let now = sys::now();
         let mut d = test_daemon(&cfg);
+        // the journal as started at `now`: the daemon's own start may come
+        // a second later, and its start lines would be the frontiers then
+        *d.changes.borrow_mut() = crate::changes::Journal::open(None, now);
         d.agents = Some(scratch_agents(&root.0, &d));
         let mut c = attach(&mut d);
         let ask = |d: &mut Daemon, c: &mut LocalStream, cur: &Cursor| {
@@ -1320,7 +1332,7 @@ mod tests {
         long.push(0);
         for (data, want) in [
             (frame(req::INFO, b""), auth::err::CLIENT_TOO_OLD),
-            (frame(req::SUBSCRIBE, b""), auth::err::CLIENT_TOO_OLD),
+            (frame(req::SUBSCRIBE, &[0]), auth::err::CLIENT_TOO_OLD),
             (frame(auth::req::HELLO, b""), auth::err::CLIENT_TOO_OLD),
             (frame(auth::req::HELLO, &[1]), auth::err::CLIENT_TOO_OLD),
             (v5, auth::err::CLIENT_TOO_NEW),
@@ -1388,7 +1400,7 @@ mod tests {
         hello(&mut d, i, &mut c);
         // info and subscribe pipelined without the key exchange
         let mut b = frame(req::INFO, b"");
-        b.extend(frame(req::SUBSCRIBE, b""));
+        b.extend(frame(req::SUBSCRIBE, &[0]));
         let (ty, p) = roundtrip(&mut d, i, &mut c, &b);
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::REQUIRED.as_bytes()));
         assert!(!d.clients[i].subscribed);
@@ -1914,7 +1926,7 @@ mod tests {
             assert_eq!(ty, auth::resp::KEY_EXCHANGE);
             let mut ch = init.finish(&m2).unwrap();
             // subscribe, and a request; the daemon has a sample to send
-            let mut reqs = frame(req::SUBSCRIBE, b"");
+            let mut reqs = frame(req::SUBSCRIBE, &[0]);
             reqs.extend(frame(req::INFO, b""));
             let mut rec = Vec::new();
             ch.seal(&reqs, &mut rec).unwrap();
@@ -1927,5 +1939,317 @@ mod tests {
             assert_eq!(ty, resp::DIRECTORY);
             assert!(d.clients[i].subscribed);
         }
+    }
+
+    // ------------------------------------------------------------ events
+
+    use crate::proto::events::{self as ev, AgentDetails, AgentSession, EventKind, Job};
+
+    fn subscribe_frame(flags: u8) -> Vec<u8> {
+        let mut b = Vec::new();
+        proto::Subscribe { flags }.encode(&mut b);
+        b
+    }
+
+    /// One event of each kind, with everything a client may be kept from:
+    /// a session's id, place and title, a command line, a waiting
+    /// session's alert.
+    fn every_kind() -> Vec<EventKind> {
+        let session = AgentSession {
+            id: 1,
+            kind: "claude".into(),
+            state: "working".into(),
+            pid: 4242,
+            model: "opus".into(),
+            start: 100,
+            last: 160,
+            details: Some(AgentDetails {
+                session: "5e55-secret-id".into(),
+                cwd: "/home/me/secret-project".into(),
+                repo: "/home/me/secret-project".into(),
+                branch: "secret-branch".into(),
+                title: "secret title".into(),
+                ..AgentDetails::default()
+            }),
+        };
+        let mut l = proto::listening::Listener::new(proto::listening::Proto::Tcp, "127.0.0.1".parse().unwrap(), 8080);
+        l.pid = Some(77);
+        l.name = "srv".into();
+        l.args = Some("srv --password secret-arg".into());
+        let alert = proto::alerts::Alert {
+            rule: "wait".into(),
+            subject: "agents.claude.5e55-sec".into(),
+            since: 150,
+            value: Some(120.0),
+            msg: "claude session in secret-project (secret title) waiting for input for 2m".into(),
+            ..Default::default()
+        };
+        let job =
+            Job { lease: "L9".into(), label: "build".into(), agent: "secret-agent".into(), repo: "/home/me/secret-repo".into(), start: 100, ..Job::default() };
+        let mut v = vec![
+            EventKind::AgentStarted(session.clone()),
+            EventKind::AgentWaiting(AgentSession { state: "idle".into(), ..session.clone() }),
+            EventKind::AgentWorking(session.clone()),
+            EventKind::AgentEnded(AgentSession { state: "recent".into(), ..session }),
+            EventKind::JobStarted(job.clone()),
+            EventKind::JobEnded(Job { end: Some(200), ..job }),
+            EventKind::ListenerOpened(l.clone()),
+            EventKind::ListenerClosed(l),
+        ];
+        // a build without alerts has none to send (nor the rules to hide
+        // a place in one)
+        if cfg!(feature = "alerts") {
+            v.push(EventKind::AlertFired(alert.clone()));
+            v.push(EventKind::AlertCleared(proto::alerts::Alert { state: proto::alerts::State::Cleared, until: Some(170), ..alert }));
+        }
+        v
+    }
+
+    /// The `H` payloads among `frames`.
+    fn events_of(frames: &[(u8, Vec<u8>)]) -> Vec<String> {
+        frames.iter().filter(|(t, _)| *t == resp::EVENTS).map(|(_, p)| String::from_utf8(p.clone()).unwrap()).collect()
+    }
+
+    /// `s` takes one byte of flags: none, or a reserved bit, is Corrupt;
+    /// with the events flag the client gets a queue of its view, and a
+    /// later `s` without it takes the queue away.
+    #[test]
+    fn subscribe_takes_its_flags() {
+        let (_root, cfg) = test_cfg("devflags");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let mut c = attach(&mut d);
+        for bad in [vec![2], vec![1, 0], vec![0x81], vec![0, 0]] {
+            let mut b = Vec::new();
+            let at = proto::begin(&mut b, req::SUBSCRIBE);
+            b.extend_from_slice(&bad);
+            proto::end(&mut b, at);
+            let (ty, p) = roundtrip(&mut d, 0, &mut c, &b);
+            assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]), "{bad:?}");
+            assert!(!d.clients[0].subscribed && d.clients[0].events.is_none());
+        }
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert_eq!(d.clients[0].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }), "a local client sees everything");
+        assert!(d.feed.is_some(), "the sources are looked at from the subscribe on");
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_frame(0));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert!(d.clients[0].events.is_none());
+        // a flags byte of 0 is a plain subscribe too
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &frame(req::SUBSCRIBE, &[0]));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert!(d.clients[0].events.is_none());
+        // nobody asks any more: the next pass lets the sources go
+        d.event_pass();
+        assert!(d.feed.is_none());
+    }
+
+    /// What each connection is told follows its view: the local socket and
+    /// a token's encrypted session get the details and command lines
+    /// ("auto"), a TCP client of a daemon with auth off gets neither, nor a
+    /// waiting session's place in its alert; settings narrow them.
+    #[cfg(feature = "net")]
+    #[test]
+    fn events_follow_each_connections_view() {
+        let secrets = ["5e55-secret-id", "secret-project", "secret-branch", "secret title", "secret-arg", "5e55-sec", "secret-agent", "secret-repo"];
+        let kinds = every_kind();
+        let check = |text: &str, open: bool, what: &str| {
+            let got = ev::parse(text.as_bytes());
+            assert_eq!(got.len(), kinds.len(), "{what}: every event: {text}");
+            for s in secrets {
+                assert_eq!(text.contains(s), open, "{what}: {s} in {text}");
+            }
+            // without details the session is still told apart by its id
+            assert!(text.contains("ev=agent.started\tid=1\tkind=claude\tstate=working\tpid=4242"), "{what}: {text}");
+            // a job keeps its label
+            assert!(text.contains("ev=job.started\tlease=L9\tlabel=build\t"), "{what}: {text}");
+            if !open && cfg!(feature = "alerts") {
+                assert!(text.contains("subject=agents.claude\t") && text.contains("msg=claude session waiting for input for 2m"), "{what}: {text}");
+            }
+        };
+        // required: the local socket, and a token's session
+        let (_root, cfg) = auth_daemon("devview", "required");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let mut local = attach(&mut d);
+        let (ty, _) = roundtrip(&mut d, 0, &mut local, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        assert_eq!(ty, resp::DIRECTORY);
+        let (mut tcp, i) = attach_tcp(&mut d, "100.64.0.9");
+        let mut ch = login(&mut d, i, &mut tcp, "laptop", &SECRET).unwrap();
+        let (ty, _) = sealed_roundtrip(&mut d, i, &mut tcp, &mut ch, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert_eq!(d.clients[i].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }));
+        d.deliver(&kinds);
+        check(&events_of(&drain(&mut d, 0, &mut local))[0], true, "local");
+        let mut f = read_sealed(&mut d, i, &mut tcp, &mut ch);
+        while f.0 != resp::EVENTS {
+            f = read_sealed(&mut d, i, &mut tcp, &mut ch);
+        }
+        check(&String::from_utf8(f.1).unwrap(), true, "token");
+        // auth off: the safe view
+        let (_root2, mut cfg2) = test_cfg("devviewoff");
+        cfg2.auth = "off".into();
+        let mut d2 = test_daemon(&cfg2);
+        d2.build_info();
+        let (mut open, j) = attach_tcp(&mut d2, "100.64.0.10");
+        assert_eq!(hello(&mut d2, j, &mut open).0, Mode::Off);
+        let (ty, _) = roundtrip(&mut d2, j, &mut open, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert_eq!(d2.clients[j].events.as_ref().map(|q| q.view), Some(View { details: false, args: false }));
+        d2.deliver(&kinds);
+        check(&events_of(&drain(&mut d2, j, &mut open))[0], false, "auth off");
+        // agent_details = "none" keeps the details from the local socket
+        // too; proc_args = "all" gives command lines to everyone
+        let (_root3, mut cfg3) = test_cfg("devviewset");
+        (cfg3.agent_details, cfg3.proc_args, cfg3.auth) = ("none".into(), "all".into(), "off".into());
+        let mut d3 = test_daemon(&cfg3);
+        d3.build_info();
+        let mut c = attach(&mut d3);
+        roundtrip(&mut d3, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let (mut t3, k) = attach_tcp(&mut d3, "100.64.0.11");
+        hello(&mut d3, k, &mut t3);
+        roundtrip(&mut d3, k, &mut t3, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        assert_eq!(d3.clients[0].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
+        assert_eq!(d3.clients[k].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
+    }
+
+    /// A subscriber without the flag gets exactly the bytes it got before
+    /// events existed: those of a subscriber with events, less the `H`
+    /// frames. The sockets come from the system (one this test opens
+    /// and closes), the rest is injected.
+    #[test]
+    fn subscribers_without_events_see_the_same_bytes() {
+        let (_root, cfg) = test_cfg("devbytes");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let t = sys::now();
+        d.tick(t).unwrap();
+        let mut plain = attach(&mut d);
+        let mut with = attach(&mut d);
+        plain.write_all(&subscribe_frame(0)).unwrap();
+        with.write_all(&subscribe_frame(proto::SUBSCRIBE_EVENTS)).unwrap();
+        d.read_client(0);
+        d.read_client(1);
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let mut sock = Some(sock);
+        let read_all = |d: &mut Daemon, i: usize, c: &mut LocalStream| -> Vec<u8> {
+            d.clients[i].flush();
+            c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 1 << 16];
+            while let Ok(n) = c.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            got
+        };
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        for k in 1..=4 {
+            if k == 3 {
+                sock = None;
+            }
+            // the sockets are read again at this tick
+            d.feed.as_mut().unwrap().listening_ns = 0;
+            d.tick(t + k).unwrap();
+            if k == 2 {
+                d.deliver(&every_kind());
+            }
+            a.extend(read_all(&mut d, 0, &mut plain));
+            b.extend(read_all(&mut d, 1, &mut with));
+        }
+        drop(sock);
+        let mut rest = &b[..];
+        let mut without_y = Vec::new();
+        let mut ys = Vec::new();
+        while let Ok(Some(n)) = proto::frame_size(rest, usize::MAX) {
+            if rest[4] == resp::EVENTS {
+                ys.push(String::from_utf8(rest[5..n].to_vec()).unwrap());
+            } else {
+                without_y.extend_from_slice(&rest[..n]);
+            }
+            rest = &rest[n..];
+        }
+        assert!(rest.is_empty());
+        assert_eq!(without_y, a, "the same bytes, less the events");
+        assert!(!a.is_empty() && !ys.is_empty());
+        let all: Vec<ev::Event> = ys.iter().flat_map(|y| ev::parse(y.as_bytes())).collect();
+        let mine = |e: &ev::Event, open: bool| match &e.kind {
+            EventKind::ListenerOpened(l) if open => l.port == port && l.pid == Some(std::process::id()),
+            EventKind::ListenerClosed(l) if !open => l.port == port && l.pid == Some(std::process::id()),
+            _ => false,
+        };
+        assert!(all.iter().any(|e| mine(e, true)), "the socket opened: {ys:?}");
+        assert!(all.iter().any(|e| mine(e, false)), "the socket closed: {ys:?}");
+        assert!(all.iter().filter(|e| matches!(e.kind, EventKind::JobStarted(_))).count() == 1);
+    }
+
+    /// A subscriber that stops reading: its samples back up as before,
+    /// its events wait in a bounded queue, which overflows into one
+    /// `resync` that goes out (before the newer events) once it reads
+    /// again.
+    #[test]
+    fn a_subscriber_that_stops_reading_gets_one_resync() {
+        use super::super::events::{HOLD_OUT, QUEUE_BYTES};
+        let (_root, cfg) = test_cfg("devslow");
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let mut c = attach(&mut d);
+        roundtrip(&mut d, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let big = |i: usize| -> Vec<EventKind> {
+            (0..16).map(|k| EventKind::JobStarted(Job { lease: format!("L{i}.{k}"), label: "x".repeat(1000), ..Job::default() })).collect()
+        };
+        // ~16 KB a pass; nothing read: the output passes HOLD_OUT, then
+        // the queue its bound
+        // (the socket's own buffer takes some first: more on Linux)
+        let mut passes = 0;
+        while d.clients[0].events.as_ref().unwrap().waiting().2 == 0 {
+            assert!(passes < 4000, "the queue never overflowed");
+            d.deliver(&big(passes));
+            d.clients[0].flush();
+            passes += 1;
+        }
+        // and a few more after it
+        for _ in 0..8 {
+            d.deliver(&big(passes));
+            d.clients[0].flush();
+            passes += 1;
+        }
+        assert!(passes > (HOLD_OUT + QUEUE_BYTES) / 16_500, "overflowed after {passes} passes");
+        let (n, _, dropped) = d.clients[0].events.as_ref().unwrap().waiting();
+        assert!(dropped > 0, "the queue overflowed");
+        assert!(d.clients[0].pending() < HOLD_OUT + 32_000, "events stopped at the hold: {}", d.clients[0].pending());
+        // reading again: everything sent, then the resync, then what came after
+        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..2000 {
+            d.clients[0].flush();
+            while let Ok(n @ 1..) = c.read(&mut buf) {
+                raw.extend_from_slice(&buf[..n]);
+                d.clients[0].flush();
+            }
+            if d.clients[0].pending() == 0 && d.clients[0].events.as_ref().unwrap().waiting() == (0, 0, 0) {
+                break;
+            }
+            d.deliver(&Vec::new());
+        }
+        let mut got = Vec::new();
+        let mut rest = &raw[..];
+        while let Ok(Some(n)) = proto::frame_size(rest, usize::MAX) {
+            got.push((rest[4], rest[5..n].to_vec()));
+            rest = &rest[n..];
+        }
+        assert!(rest.is_empty());
+        let events: Vec<ev::Event> = events_of(&got).iter().flat_map(|y| ev::parse(y.as_bytes())).collect();
+        let r = events.iter().position(|e| matches!(e.kind, EventKind::Resync { .. })).expect("a resync");
+        assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::Resync { .. })).count(), 1);
+        let EventKind::Resync { dropped: told } = events[r].kind else { unreachable!() };
+        assert_eq!(told, dropped);
+        assert_eq!(events.len() - 1 + told as usize, passes * 16, "every event either sent or counted as dropped");
+        assert_eq!(events.len() - r - 1, n, "after it, the events queued since");
+        assert!(!d.clients[0].dead, "a subscriber is not dropped for its events");
     }
 }

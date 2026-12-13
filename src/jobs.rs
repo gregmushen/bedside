@@ -1093,6 +1093,8 @@ impl Tracker {
                 pid,
                 cpu_h,
                 mem_peak: j.mem_peak,
+                start: j.start,
+                unit: j.unit.clone(),
             });
         }
         out

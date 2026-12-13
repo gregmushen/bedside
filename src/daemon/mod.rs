@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod api;
 mod conn;
+mod events;
 
 use api::auth_setup;
 use conn::{Client, Listener, listen_local, listen_tcp, sweep_idle};
@@ -193,6 +194,9 @@ pub struct Daemon<'a> {
     procs_until_ns: u64,
     /// the listening sockets (`t`), read only when asked
     listening: crate::listening::Collector,
+    /// what the event sources last held, while a subscriber asks for
+    /// events (src/daemon/events.rs)
+    feed: Option<events::Feed>,
     /// CPU package power over the current scan window (energy split)
     procs_w: procs::PowerMean,
     /// TCP authentication ([api] auth) and the tokens it checks
@@ -283,6 +287,7 @@ impl<'a> Daemon<'a> {
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
             listening: crate::listening::Collector::new(),
+            feed: None,
             procs_w: procs::PowerMean::default(),
             mode,
             tokens,
@@ -743,6 +748,8 @@ impl<'a> Daemon<'a> {
             self.tokens_check_ns = sys::mono_ns();
             self.refresh_tokens();
         }
+        // events, for the subscribers that asked for them
+        self.event_pass();
         // live stream
         let generation = self.reg.generation;
         let mut dir = std::mem::take(&mut self.dir_buf);
@@ -1450,7 +1457,7 @@ mod tests {
     }
 
     /// Every frame client `i` has been sent so far.
-    fn drain(d: &mut Daemon, i: usize, c: &mut LocalStream) -> Vec<(u8, Vec<u8>)> {
+    pub(super) fn drain(d: &mut Daemon, i: usize, c: &mut LocalStream) -> Vec<(u8, Vec<u8>)> {
         d.clients[i].flush();
         c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
         let mut got = Vec::new();
