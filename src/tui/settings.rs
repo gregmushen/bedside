@@ -134,6 +134,11 @@ impl<'c> State<'c> {
         v.memory = self.live_only_storage();
         if v.memory.is_none() && cfg!(feature = "storage") {
             self.storage_source(&mut v);
+            // the stored spacing: a sub-second sampling period stores one a second
+            let every = self.info.get("interval").and_then(|i| i.trim().parse::<f64>().ok()).filter(|&i| i > 0.0).map(|i| i.max(1.0));
+            if let Some(i) = v.input.as_mut().filter(|i| i.raw_every <= 0.0) {
+                i.raw_every = every.unwrap_or_else(|| crate::storageplan::raw_every(self.cfg));
+            }
             if let Some(i) = &v.input {
                 let c = crate::storageplan::Choice::current(i);
                 v.base = Some(c);
@@ -211,9 +216,8 @@ impl<'c> State<'c> {
             }
             return;
         }
-        if self.storage.step(dir) {
-            self.storage.msg.clear();
-        }
+        self.storage.msg.clear();
+        self.storage.step(dir);
     }
 
     /// Enter: show what would change, if anything does.
@@ -226,7 +230,7 @@ impl<'c> State<'c> {
             _ => false,
         };
         if !writes {
-            self.storage.msg = "nothing changed: ←→ move the total, ↓ a row".into();
+            self.storage.msg = "nothing changed: ←→ move the disk limit, ↓ a row".into();
             return;
         }
         self.storage.msg.clear();

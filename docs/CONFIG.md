@@ -67,13 +67,16 @@ tz = "local"                  # the zone days and times are shown in: local, hos
 How long each tier is kept, in days or as `30d` / `2y`. Retention deletes
 whole files once they are older than this (docs/STORAGE.md).
 
-A tier with no line here, or whose line ends with the comment `# auto`,
-is the storage planner's: under a total limit the daemon sets its
-retention from the room the total leaves, at least the default below
-(raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) and at most raw 1 y, 1m 10 y,
-15m 50 y, jobs 5 y; its files then go when the total needs the room
-(docs/STORAGE.md, "Spare room extends retention"). A line without the
-mark is yours and is kept exactly. `agents` is always as written.
+With `[budget] total` "auto" (the default), a tier with no line here, or
+whose line ends with the comment `# auto`, is the storage planner's: the
+daemon sets its retention from the room the limit leaves, at least the
+default below (raw 30 d, 1m 2 y, 15m 10 y, jobs 180 d) and at most raw
+1 y, 1m 10 y, 15m 50 y, jobs 5 y; its files then go when the limit needs
+the room (docs/STORAGE.md, "The planner's split"). A line without the
+mark is yours and is kept exactly. With `total` a size or `"off"` every
+line is applied as written, marked or not, and a tier with no line has
+the default (docs/STORAGE.md, "What the config file says"). `agents` is
+always as written.
 
 ```toml
 [retention]
@@ -93,11 +96,13 @@ category over its budget loses its oldest whole files until it fits
 `total` is `"auto"` unless set: the limit the planner recommends for this
 machine from the disk the data is on and how fast the history grows,
 capped at 256M (a lower recommendation stays lower), re-evaluated by the
-daemon at start, on reload and daily (it logs a change). Sizes are binary:
-`M` is MiB, `G` GiB. Write a size to fix it, or `"off"` for no limit. It is a limit,
-not a reservation: nothing is preallocated. A category budget unset means
-none of its own (the planner may set one when the total is too small for
-the default retention).
+daemon at start, on reload and daily (it logs a change); the planner
+also sets the budgets and retention marked `# auto`. Sizes are binary:
+`M` is MiB, `G` GiB. Write a size to fix it, or `"off"` for no limit:
+then every `[retention]` and `[budget]` line is applied as written (none
+is replanned) and `total` limits them together. It is a limit, not a
+reservation: nothing is preallocated. A category budget unset means none
+of its own.
 
 ```toml
 [budget]
@@ -112,13 +117,16 @@ total = "2G"                  # raw + 1m + 15m + jobs together; "auto" (the defa
 `[budget]` and `[alerts]` settings; every other setting needs a restart.
 
 The TUI's storage page and `bedside storage --target` write these keys
-for you from one total (docs/STORAGE.md, "One total per machine"),
-changing nothing else in the file. A budget or retention they chose
-carries the comment `# auto` (as does a category with no line) and is
-replanned by the daemon as the total and the growth change; the value
-written is what it was then. Remove the mark (or set the row on the page)
-to keep a value of your own, and write `"off"` for a budget of none that
-the planner leaves alone.
+for you (docs/STORAGE.md, "One disk limit per machine"), changing nothing
+else in the file. A row edit on the page writes every row and the limit
+as their sum (`total = "505M"`); a limit edit writes every row scaled to
+it; ★auto writes `total = "auto"` and marks every row `# auto`. A row
+line they wrote without your setting it carries `# auto` (as does a
+category with no line): under `total = "auto"` the daemon replans it as
+the limit and the growth change, the value written being what it was
+then; under a size it only tells the page the row was not set by you.
+Remove the mark (or set the row on the page) to keep a value of your own,
+and write `"off"` for a budget of none.
 
 ## `[api]`
 

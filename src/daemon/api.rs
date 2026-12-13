@@ -310,6 +310,37 @@ impl Daemon<'_> {
         Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
     }
 
+    /// What changed since `cursor` (`y`), and a new cursor.
+    pub(super) fn changes_since(&mut self, cursor: &proto::changes::Cursor) -> proto::changes::Changes {
+        use proto::changes::{Changes, Span};
+        let now = sys::now();
+        let mut j = self.changes.borrow_mut();
+        let since = j.since(cursor);
+        let mut c = Changes::default();
+        c.t = now;
+        c.cursor = j.cursor();
+        c.full = since.is_none();
+        drop(j);
+        c.history_oldest = self.db.oldest_held();
+        let first = c.history_oldest.iter().flatten().min().copied();
+        // a full answer: everything kept; else the earliest change, when
+        // anything is kept at all
+        let from = |i: usize, oldest: Option<i64>| match since {
+            Some(f) => oldest.map(|_| f[i]),
+            None => oldest,
+        };
+        c.history_from = from(0, first);
+        if let Some(a) = &self.agents {
+            let o = a.oldest(now);
+            c.agents = Some(Span::new(from(1, o), o));
+        }
+        if let Some(jt) = &self.jobs {
+            let o = jt.oldest();
+            c.jobs = Some(Span::new(from(2, o), o));
+        }
+        c
+    }
+
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
     pub(super) fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         if self.gate(ci, ty, payload, out)? {
@@ -468,6 +499,11 @@ impl Daemon<'_> {
                 let m = self.set_storage(&set)?;
                 elog!("storage settings set: {m}");
                 text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
+            }
+            req::CHANGES => {
+                let cursor = proto::changes::decode_request(payload).map_err(|_| "Corrupt")?;
+                let c = self.changes_since(&cursor);
+                text_frame(&mut self.text_buf, out, resp::CHANGES, |s| proto::changes::write(s, &c));
             }
             req::ALERTS => {
                 no_payload(payload)?;
@@ -731,6 +767,324 @@ mod tests {
 
     /// A query is answered with `C`, holding the buckets of the result; the
     /// old query `q` is refused, and so is a query with bytes after it.
+    /// `y` on a daemon with agents and jobs: a first answer is full and
+    /// spans what each store keeps; a cursor then follows a late write of
+    /// each store.
+    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
+    #[test]
+    fn changes_answer_follows_the_stores() {
+        use crate::changes::Store;
+        use proto::changes::{Cursor, decode_request, parse};
+        let (root, mut cfg) = test_cfg("dchanges");
+        cfg.jobs = true;
+        cfg.agent_coord_dir = root.0.join("ac");
+        cfg.cgroup_root = root.0.join("cg");
+        let now = sys::now();
+        let mut d = test_daemon(&cfg);
+        d.agents = Some(scratch_agents(&root.0, &d));
+        let mut c = attach(&mut d);
+        let ask = |d: &mut Daemon, c: &mut LocalStream, cur: &Cursor| {
+            let mut b = Vec::new();
+            proto::changes::encode_request(&mut b, cur);
+            let (ty, p) = roundtrip(d, 0, c, &b);
+            assert_eq!(ty, resp::CHANGES, "{}", String::from_utf8_lossy(&p));
+            parse(&p)
+        };
+        let first = ask(&mut d, &mut c, &Cursor::NONE);
+        assert!(first.full && first.history_from.is_none(), "nothing stored yet: {first:?}");
+        let a_old = Some(crate::agents::bucket_of(now - 90 * 86400));
+        assert_eq!(first.agents, Some(proto::changes::Span::new(a_old, a_old)));
+        assert_eq!(first.jobs, Some(proto::changes::Span::new(None, None)));
+        assert!(decode_request(&first.cursor.0).is_ok());
+        // a sample, a job that ends, usage of two hours ago read late
+        let vals = vec![1; d.reg.count()];
+        d.db.append(&mut d.reg, now, &vals).unwrap();
+        let second = ask(&mut d, &mut c, &first.cursor);
+        assert!(!second.full && second.history_from == Some(now) && second.history_oldest[0] == Some(now - now.rem_euclid(3600)), "{second:?}");
+        crate::changes::note(&Some(d.changes.clone()), Store::Agents, now - 7200, now - 7200);
+        crate::changes::note(&Some(d.changes.clone()), Store::Jobs, now, now);
+        let third = ask(&mut d, &mut c, &second.cursor);
+        assert_eq!(third.agents.unwrap().from, Some(now - 7200));
+        assert_eq!(third.history_from, Some(now));
+        // the start's own lines: frontiers at the daemon's start
+        assert!(third.jobs.unwrap().from.is_none(), "no job kept: nothing to fetch");
+        let fourth = ask(&mut d, &mut c, &third.cursor);
+        assert!(fourth.agents.unwrap().from.unwrap() >= now - 1, "{fourth:?}");
+        // a cursor of another daemon
+        let mut alien = third.cursor;
+        alien.0[1] ^= 1;
+        assert!(ask(&mut d, &mut c, &alien).full);
+        let (ty, p) = roundtrip(&mut d, 0, &mut c, &frame(req::CHANGES, &[0; 39]));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]));
+    }
+
+    /// An agents tracker on a scratch home (none of this user's logs),
+    /// noting into `d`'s change journal.
+    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
+    fn scratch_agents(root: &std::path::Path, d: &Daemon) -> crate::features::AgentsTracker {
+        let o = crate::agents::Opts {
+            home: root.join("home"),
+            claude_dir: None,
+            codex_dir: None,
+            opencode_dir: None,
+            opencode_db: None,
+            dir: root.join("agents"),
+            retention: 90 * 86400,
+            scan_secs: 5,
+            read_per_pass: 1 << 20,
+            watch: false,
+            migrate: false,
+        };
+        let mut a = crate::features::AgentsTracker::new(o);
+        a.set_changes(d.changes.clone());
+        a
+    }
+
+    /// The measurement in the PR of #173: a client that synced 8 hours ago
+    /// reconnects to a host with 30 days of history (the series this
+    /// machine samples), 30 days of agent usage and 1200 finished jobs.
+    /// Requests and bytes (frames both ways) of a full scan as a client
+    /// does it without `y` (per series, and all series in one query per
+    /// tier), and of the `y` sync. `cargo test --release measure_reconnect
+    /// -- --ignored --nocapture`.
+    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
+    #[test]
+    #[ignore]
+    fn measure_reconnect_after_8h() {
+        use crate::agents::{DayRow, parse::Kind};
+        use crate::store::{self, OwnedSeries, RawSeries};
+        let (root, mut cfg) = test_cfg("dmeasure");
+        cfg.jobs = true;
+        cfg.agent_coord_dir = root.0.join("ac");
+        cfg.cgroup_root = root.0.join("cg");
+        let now = sys::now();
+        let days: i64 = std::env::var("BEDSIDE_MEASURE_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
+        let away = 8 * 3600;
+        let t0 = now - away;
+        // jobs: 40 a day, summaries as the tracker writes them
+        let jdir = cfg.data_dir.join("jobs");
+        sys::mkdirp(&jdir).unwrap();
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for k in 0..days * 40 {
+            let end = now - days * 86400 + k * 86400 / 40 + 300;
+            let start = end - 60 - (rand() % 3000) as i64;
+            let line = format!(
+                "{{\"v\":1,\"lease\":\"L{k}\",\"unit\":\"agent-coord-L{k}.scope\",\"label\":\"cargo test\",\"as\":\"agent-{}\",\"repo\":\"/Users/me/src/proj{}\",\"locks\":\"\",\"start\":{start},\"end\":{end},\"wall\":{},\"res_cores\":4,\"res_mem\":8589934592,\"cpu_user_s\":812.4,\"cpu_sys_s\":61.2,\"cpu_seen_s\":870.1,\"cores_avg\":2.71,\"cores_p95\":3.9,\"cores_max\":4.0,\"mem_peak\":3221225472,\"mem_avg\":1610612736,\"io_r\":104857600,\"io_w\":52428800,\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null,\"e_cpu_wh\":3.2,\"e_gpu_wh\":0.0,\"e_wh\":3.9}}\n",
+                k % 7,
+                k % 3,
+                end - start
+            );
+            let month = crate::jobs::month_name(end);
+            let mut f = sys::open_append(jdir.join(format!("{month}.jsonl"))).unwrap();
+            std::io::Write::write_all(&mut f, line.as_bytes()).unwrap();
+        }
+        // the cursor of a sync 8 hours ago (as a journal written then)
+        let cursor = {
+            let mut j = crate::changes::Journal::open(Some(cfg.data_dir.join(crate::changes::FILE)), t0);
+            j.cursor()
+        };
+        let mut d = test_daemon(&cfg);
+        d.agents = Some(scratch_agents(&root.0, &d));
+        d.sample.reset(d.reg.count(), now);
+        d.col.sample(&mut d.reg, &mut d.sample);
+        let series: Vec<(String, u32)> = d.reg.list.iter().map(|s| (s.name.clone(), s.scale)).collect();
+        let names: Vec<&str> = series.iter().map(|(n, _)| n.as_str()).collect();
+        // history: every sealed hour of the 30 days, values that wander
+        // as a machine's do (most change little from second to second)
+        let tiers = cfg.tiers;
+        let mut sc = crate::codec::Scratch::new();
+        let open = tiers.raw.chunk_start(now);
+        let mut level: Vec<i64> = series.iter().map(|_| (rand() % 1000) as i64).collect();
+        let noise: Vec<u64> = series.iter().map(|_| [0u64, 1, 2, 5, 20][(rand() % 5) as usize]).collect();
+        let mut hour = open - days * 86400;
+        while hour < open {
+            let owned: Vec<OwnedSeries> = series
+                .iter()
+                .enumerate()
+                .map(|(i, (name, scale))| {
+                    let vals = (0..3600)
+                        .map(|_| {
+                            if noise[i] > 0 {
+                                level[i] = (level[i] + (rand() % (2 * noise[i] + 1)) as i64 - noise[i] as i64).clamp(0, 100_000);
+                            }
+                            level[i]
+                        })
+                        .collect();
+                    OwnedSeries { name: name.clone(), scale: *scale, vals }
+                })
+                .collect();
+            let raws: Vec<RawSeries> = owned.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+            for t in tiers.rollups() {
+                store::rollup_into(&mut sc, &cfg.data_dir, &t, hour, 1, &raws).unwrap();
+            }
+            let data = store::encode_raw(&mut sc, hour, 1, 3600, &owned).unwrap();
+            sys::write_atomic(cfg.data_dir.join("raw"), &store::chunk_name(hour), &data).unwrap();
+            hour += 3600;
+        }
+        for t in open..now {
+            let vals: Vec<i64> = (0..d.reg.count()).map(|i| level.get(i).copied().unwrap_or(0) + (t % 3)).collect();
+            d.db.append(&mut d.reg, t, &vals).unwrap();
+        }
+        // agent usage: 12 active hours a day, 3 of 12 (kind, model, repo)
+        // keys a bucket
+        if let Some(a) = &mut d.agents {
+            let keys: Vec<(Kind, String, String)> = (0..12)
+                .map(|k| ([Kind::Claude, Kind::Codex][k % 2], ["opus", "haiku", "gpt"][k % 3].to_string(), format!("/Users/me/src/proj{}", k % 4)))
+                .collect();
+            let mut b = (now - days * 86400) / 900 * 900;
+            while b < now {
+                if (b / 3600) % 24 >= 8 && (b / 3600) % 24 < 20 {
+                    for _ in 0..3 {
+                        let (k, m, r) = keys[(rand() % 12) as usize].clone();
+                        let row = a.usage.entry((b, k, m, r)).or_insert_with(DayRow::default);
+                        row.u.inp += rand() % 50_000;
+                        row.u.out += rand() % 20_000;
+                        row.u.cache_r += rand() % 2_000_000;
+                        row.u.cost = Some(row.u.cost.unwrap_or(0.0) + (rand() % 400) as f64 / 100.0);
+                        row.reqs += 1 + rand() % 40;
+                        row.active_min += rand() % 15;
+                    }
+                }
+                b += 900;
+            }
+        }
+        let mut c = attach(&mut d);
+        #[derive(Default)]
+        struct Tally {
+            reqs: usize,
+            up: usize,
+            down: usize,
+        }
+        let ask = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, b: &[u8]| -> (u8, Vec<u8>) {
+            // a request larger than the socket's buffer goes in parts, the
+            // daemon reading between them
+            c.set_nonblocking(true).unwrap();
+            let mut sent = 0;
+            while sent < b.len() {
+                if let Ok(n) = c.write(&b[sent..]) {
+                    sent += n;
+                }
+                d.read_client(0);
+            }
+            c.set_nonblocking(false).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_millis(1))).unwrap();
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 1 << 20];
+            for spin in 0.. {
+                assert!(spin < 100_000, "no answer to {:?}", b.get(4).map(|&x| x as char));
+                d.clients[0].flush();
+                d.answer(0);
+                if let Ok(n) = c.read(&mut buf) {
+                    got.extend_from_slice(&buf[..n]);
+                }
+                if got.len() >= 4 && got.len() >= 4 + u32::from_le_bytes(got[..4].try_into().unwrap()) as usize {
+                    break;
+                }
+            }
+            t.reqs += 1;
+            t.up += b.len();
+            t.down += got.len();
+            (got[4], got[5..].to_vec())
+        };
+        // history over [start, end) at `step`: split as the size check asks
+        let history = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, names: &[&str], start: i64, end: i64, step: u32| {
+            let start = start - start.rem_euclid(step as i64);
+            let mut at = start;
+            while at < end {
+                let mut nb = proto::MAX_BUCKETS as i64;
+                while check_query(at, (at + nb * step as i64).min(end), step, names).is_err() {
+                    nb /= 2;
+                }
+                let stop = (at + nb * step as i64).min(end);
+                let (ty, p) = ask(d, c, t, &query_frame(at, stop, step, names));
+                assert_eq!(ty, resp::COMPACT, "{}", String::from_utf8_lossy(&p));
+                at = stop;
+            }
+        };
+        let agents = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, from: i64| {
+            let mut b = from - from.rem_euclid(900);
+            while b < now {
+                let ranges: Vec<(i64, i64)> = (0..4096).map(|k| (b + k * 900, b + (k + 1) * 900)).take_while(|r| r.0 < now).collect();
+                b = ranges.last().unwrap().1;
+                let mut f = Vec::new();
+                proto::usage::encode(&mut f, &proto::usage::AgentsRequest { by: proto::usage::BY_KEY, ranges, ..Default::default() });
+                let (ty, p) = ask(d, c, t, &f);
+                assert_eq!(ty, resp::AGENTS, "{}", String::from_utf8_lossy(&p));
+            }
+        };
+        let jobs = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, since: i64| {
+            let mut f = Vec::new();
+            proto::encode_jobs(&mut f, since, 0);
+            assert_eq!(ask(d, c, t, &f).0, resp::JOBS);
+        };
+        eprintln!("stores written");
+        let kept = d.db.oldest_held();
+        let a_old = d.agents.as_ref().unwrap().oldest(now).unwrap();
+        let j_old = d.jobs.as_ref().unwrap().oldest().unwrap();
+        let steps = [(1usize, 60u32), (2, 900)];
+        let mut rows = Vec::new();
+        // without `y`: everything kept, one query per series
+        let mut t = Tally::default();
+        for &(i, step) in &steps {
+            for n in &names {
+                history(&mut d, &mut c, &mut t, &[n], kept[i].unwrap(), now + 1, step);
+            }
+        }
+        let hist = (t.reqs, t.up, t.down);
+        agents(&mut d, &mut c, &mut t, a_old);
+        jobs(&mut d, &mut c, &mut t, j_old);
+        rows.push(("full scan, a query per series", hist, (t.reqs, t.up, t.down)));
+        // without `y`: everything kept, every series in one query per tier
+        let mut t = Tally::default();
+        for &(i, step) in &steps {
+            history(&mut d, &mut c, &mut t, &names, kept[i].unwrap(), now + 1, step);
+        }
+        let hist = (t.reqs, t.up, t.down);
+        agents(&mut d, &mut c, &mut t, a_old);
+        jobs(&mut d, &mut c, &mut t, j_old);
+        rows.push(("full scan, every series in one query", hist, (t.reqs, t.up, t.down)));
+        // with `y`
+        let mut t = Tally::default();
+        let mut f = Vec::new();
+        proto::changes::encode_request(&mut f, &cursor);
+        let (ty, p) = ask(&mut d, &mut c, &mut t, &f);
+        assert_eq!(ty, resp::CHANGES);
+        let ch = proto::changes::parse(&p);
+        assert!(!ch.full && ch.history_from == Some(t0), "{ch:?}");
+        eprintln!("{}", String::from_utf8_lossy(&p));
+        for &(i, step) in &steps {
+            history(&mut d, &mut c, &mut t, &names, ch.history_start(i).unwrap(), now + 1, step);
+        }
+        let hist = (t.reqs, t.up, t.down);
+        agents(&mut d, &mut c, &mut t, ch.agents.unwrap().start().unwrap());
+        jobs(&mut d, &mut c, &mut t, ch.jobs.unwrap().start().unwrap());
+        rows.push(("y, then what changed", hist, (t.reqs, t.up, t.down)));
+        // raw, for the record: 8 h with `y`, 30 days without
+        let mut r = Tally::default();
+        history(&mut d, &mut c, &mut r, &names, t0, now + 1, 1);
+        let mut r30 = Tally::default();
+        history(&mut d, &mut c, &mut r30, &names, kept[0].unwrap(), now + 1, 1);
+        eprintln!(
+            "{} series, {days} days kept, away {} h; agents rows {}, jobs {}",
+            names.len(),
+            away / 3600,
+            d.agents.as_ref().unwrap().usage.len(),
+            days * 40
+        );
+        eprintln!("| sync | requests | sent | received | of which history (1m + 15m): requests, received |");
+        eprintln!("|---|---:|---:|---:|---:|");
+        for (name, h, all) in rows {
+            eprintln!("| {name} | {} | {} | {} | {}, {} |", all.0, all.1, all.2, h.0, h.2);
+        }
+        eprintln!("raw at 1 s: 8 h {} requests {} bytes; 30 days {} requests {} bytes", r.reqs, r.down, r30.reqs, r30.down);
+    }
+
     #[test]
     fn query_answers_compact_and_q_is_gone() {
         let (_root, cfg) = test_cfg("dqc");
@@ -1657,7 +2011,7 @@ mod tests {
         let mut d = test_daemon(&cfg);
         d.build_info();
         let mut c = attach(&mut d);
-        for bad in [vec![], vec![2], vec![1, 0], vec![0x81]] {
+        for bad in [vec![2], vec![1, 0], vec![0x81], vec![0, 0]] {
             let mut b = Vec::new();
             let at = proto::begin(&mut b, req::SUBSCRIBE);
             b.extend_from_slice(&bad);
@@ -1671,6 +2025,10 @@ mod tests {
         assert_eq!(d.clients[0].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }), "a local client sees everything");
         assert!(d.feed.is_some(), "the sources are looked at from the subscribe on");
         let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_frame(0));
+        assert_eq!(ty, resp::DIRECTORY);
+        assert!(d.clients[0].events.is_none());
+        // a flags byte of 0 is a plain subscribe too
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &frame(req::SUBSCRIBE, &[0]));
         assert_eq!(ty, resp::DIRECTORY);
         assert!(d.clients[0].events.is_none());
         // nobody asks any more: the next pass lets the sources go

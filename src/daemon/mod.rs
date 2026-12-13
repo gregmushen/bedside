@@ -146,6 +146,8 @@ pub struct Daemon<'a> {
     store_extra: Vec<i64>,
     jobs: Option<JobsTracker>,
     agents: Option<AgentsTracker>,
+    /// what the stores wrote into the past, for `y` (crate::changes)
+    changes: crate::changes::Shared,
     /// alert rules (None: none configured, or not built in)
     alerts: Option<AlertsEngine>,
     plug: Option<Plug>,
@@ -228,8 +230,19 @@ impl<'a> Daemon<'a> {
         let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
         // nothing of a tracker switched off (or not built in) is loaded,
         // allocated or run
-        let jobs = crate::features::jobs_tracker(cfg)?;
-        let agents = crate::features::agents_tracker(cfg);
+        let mut jobs = crate::features::jobs_tracker(cfg)?;
+        let mut agents = crate::features::agents_tracker(cfg);
+        // a daemon without storage keeps nothing on disk: its journal
+        // lives as long as it does
+        let journal = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::changes::FILE));
+        let changes = crate::changes::Journal::open(journal, sys::now()).shared();
+        db.changes = Some(changes.clone());
+        if let Some(j) = &mut jobs {
+            j.set_changes(changes.clone());
+        }
+        if let Some(a) = &mut agents {
+            a.set_changes(changes.clone());
+        }
         let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
@@ -245,6 +258,7 @@ impl<'a> Daemon<'a> {
             store_extra: Vec::new(),
             jobs,
             agents,
+            changes,
             alerts,
             plug,
             listeners: Vec::new(),
@@ -488,7 +502,9 @@ impl<'a> Daemon<'a> {
     pub fn storage_facts(&self) -> proto::storage::Facts {
         let t = &self.db.tiers;
         let st = crate::config::Storage { retention: [t.raw.retention, t.m1.retention, t.m15.retention, self.db.jobs_retention], budgets: self.db.budgets };
-        crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, self.storage_conf.1, sys::now()).to_facts()
+        let mut i = crate::storageplan::Input::gather(&self.db.root, &self.cfg.config_path, &st, self.storage_conf.1, sys::now());
+        i.raw_every = crate::storageplan::raw_every(self.cfg);
+        i.to_facts()
     }
 
     /// Write `[retention]` and `[budget]` keys into the config file (`u`),
@@ -1185,9 +1201,9 @@ mod tests {
             (d.db.tiers.raw.retention, d.db.jobs_retention, d.db.budgets.cat[0], d.db.budgets.total),
             (7 * 86400, 20 * 86400, Some(1 << 20), Some(2 << 30))
         );
-        // 1m is the planner's: 2G has room for its ceiling (a time limit no longer)
-        assert_eq!((d.db.tiers.m1.retention, d.db.time_retention), (3650 * 86400, Some([7 * 86400, 3650 * 86400, 18250 * 86400])));
-        assert!(body.contains("1m 3650 d (auto)"), "{body}");
+        // under a size every row is as written: 1m has no line, its default (a time limit)
+        assert_eq!((d.db.tiers.m1.retention, d.db.time_retention), (730 * 86400, Some([7 * 86400, 730 * 86400, 3650 * 86400])));
+        assert!(body.contains("1m 730 d (auto)"), "{body}");
         let info = String::from_utf8_lossy(&d.info).into_owned();
         assert!(info.contains("\nstore.raw=0,,604800,1048576,0\n") && info.contains("\nstore.total=0,,,2147483648,0\n"), "{info}");
         assert!(info.contains("\nstore.limit=set\n"), "{info}");
@@ -1276,6 +1292,77 @@ mod tests {
         none.config_path = std::path::PathBuf::new();
         let mut d = test_daemon(&none);
         assert_eq!(d.set_storage(&set), Err("SaveFailed"));
+    }
+
+    /// Each edit of the storage page (a row, the limit, `a`, ★auto) as
+    /// the daemon writes and applies it: what it reports afterwards is
+    /// what the page showed before `y`.
+    #[cfg(feature = "storage")]
+    #[test]
+    fn storage_edits_are_applied_as_the_page_shows() {
+        use crate::storageplan::{self as sp, Choice, RowVal, Total};
+        const DAY: i64 = 86400;
+        let (root, mut cfg) = test_cfg("dstorage-edits");
+        let file = root.0.join("config.toml");
+        cfg.config_path = file.clone();
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        fn facts(d: &mut Daemon, c: &mut LocalStream) -> sp::Input {
+            let mut get = Vec::new();
+            proto::simple(&mut get, req::STORAGE);
+            c.write_all(&get).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(d, c);
+            assert_eq!(ty, resp::STORAGE);
+            sp::Input::from_facts(&proto::storage::parse(&body))
+        }
+        fn apply(d: &mut Daemon, c: &mut LocalStream, i: &sp::Input, ch: &Choice) {
+            let (st, auto) = sp::plan(i, ch).storage(ch);
+            let mut put = Vec::new();
+            proto::storage::encode_set(&mut put, &sp::settings(&st, auto));
+            c.write_all(&put).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(d, c);
+            assert_eq!(ty, resp::RELOADED, "{}", String::from_utf8_lossy(&body));
+        }
+        // what the page shows of a plan: the limit, each row's values and whose
+        let shown = |p: &sp::Plan| (p.total, p.rows.map(|r| (sp::goes_back_text(r.days), sp::uses_text(r.proj), r.set)));
+        let i = facts(&mut d, &mut c);
+        assert_eq!(i.raw_every, 1.0, "the raw interval for the row's name");
+        assert_eq!(Choice::current(&i), Choice::auto());
+        // a row edit: raw back 90 days, the limit their sum
+        let mut ch = Choice::current(&i);
+        ch.edit_row(&i, 0, RowVal::Days(90 * DAY));
+        let want = shown(&sp::plan(&i, &ch));
+        apply(&mut d, &mut c, &i, &ch);
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\nraw = 90\n") && text.contains(&format!("total = \"{}\"", sp::size_label(want.0))), "{text}");
+        let i = facts(&mut d, &mut c);
+        let ch = Choice::current(&i);
+        assert_eq!(shown(&sp::plan(&i, &ch)), want, "{text}");
+        assert!(!sp::changes(&i, &ch));
+        // a limit edit: every row scaled to 1G
+        let mut ch = Choice::current(&i);
+        ch.set_limit(&i, Total::Size(1 << 30));
+        let want = shown(&sp::plan(&i, &ch));
+        apply(&mut d, &mut c, &i, &ch);
+        let i = facts(&mut d, &mut c);
+        assert_eq!(shown(&sp::plan(&i, &Choice::current(&i))), want, "{}", std::fs::read_to_string(&file).unwrap());
+        assert_eq!(d.db.budgets.total, Some(1 << 30));
+        // `a` on raw: the planner's within the limit
+        let mut ch = Choice::current(&i);
+        ch.edit_row(&i, 1, RowVal::Days(365 * DAY));
+        ch.row_auto(&i, 0);
+        let want = shown(&sp::plan(&i, &ch));
+        apply(&mut d, &mut c, &i, &ch);
+        let i = facts(&mut d, &mut c);
+        assert_eq!(shown(&sp::plan(&i, &Choice::current(&i))), want, "{}", std::fs::read_to_string(&file).unwrap());
+        // ★auto: everything the planner's again
+        let mut ch = Choice::current(&i);
+        ch.set_limit(&i, Total::Auto);
+        apply(&mut d, &mut c, &i, &ch);
+        let i = facts(&mut d, &mut c);
+        assert_eq!(Choice::current(&i), Choice::auto(), "{}", std::fs::read_to_string(&file).unwrap());
     }
 
     /// With no `[budget]` at all the daemon applies the auto total (the

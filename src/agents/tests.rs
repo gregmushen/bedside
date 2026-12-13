@@ -2778,3 +2778,42 @@ fn a_line_longer_than_the_budget_does_not_stall_its_log() {
     }
     assert_eq!(out_total(&tr), 90);
 }
+
+/// Usage counted is noted in the daemon's change journal (`y`): usage of
+/// now moves the frontier, a log read late (usage two hours old) is a
+/// write into the past that a cursor handed out before sees.
+#[test]
+fn counted_usage_reaches_the_change_journal() {
+    use crate::changes::{Journal, Store};
+    let st = setup();
+    let now = sys::now();
+    let j = Journal::open(None, now - 60).shared();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.set_changes(j.clone());
+    tr.pass(now);
+    let c = j.borrow_mut().cursor();
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now);
+    append(&cl, &claude_line(now + 5, "2", 30));
+    tr.pass(now + 5);
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now, "usage after the frontier");
+    // a line stamped two hours ago (a session's usage logged late)
+    append(&cl, &claude_line(now - 7200, "3", 30));
+    tr.pass(now + 10);
+    assert_eq!(tr.usage.values().map(|r| r.reqs).sum::<u64>(), 3);
+    assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now - 7200);
+}
+
+/// A smaller cost correction that comes off earlier buckets reaches the
+/// change journal from the earliest bucket it changed.
+#[test]
+fn a_cost_taken_back_from_earlier_buckets_reaches_the_journal() {
+    let mut usage: BTreeMap<BucketKey, DayRow> = BTreeMap::new();
+    let key = |b: i64| (b, Kind::Claude, "m".to_string(), "/r".to_string());
+    let cost = |c: f64| DayRow { u: parse::Usage { cost: Some(c), ..Default::default() }, ..Default::default() };
+    usage.insert(key(0), cost(5.0));
+    usage.insert(key(900), cost(1.0));
+    assert_eq!(take_back_cost(&mut usage, 900, "m", "/r", 3.0), Some(0));
+    assert_eq!(take_back_cost(&mut usage, 900, "x", "/r", 3.0), None);
+}

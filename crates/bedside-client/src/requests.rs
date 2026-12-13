@@ -185,6 +185,13 @@ impl ListeningRequest {
     }
 }
 
+/// A `y` request frame.
+fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
+    let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
+    proto::changes::encode_request(&mut b, cursor);
+    b
+}
+
 /// The JSON text of a `G` answer.
 fn agents_text(p: Vec<u8>) -> Result<String, ConnError> {
     String::from_utf8(p).map_err(|_| ConnError::corrupt("agents answer"))
@@ -322,6 +329,40 @@ impl Client {
         let (s, e, st) = secs_of(&range, step)?;
         self.history(s, e, st, names)
     }
+
+    /// What changed on the daemon since the sync that handed out `cursor`
+    /// (`y`; docs/PROTOCOL.md, "Changes"): per store, the time from which
+    /// what it holds may differ from what the client fetched then, the
+    /// oldest time it keeps, and the cursor for next time.
+    /// [`Cursor::NONE`](proto::changes::Cursor::NONE) the first time (or
+    /// after losing the cursor): every `from` is then the oldest time kept.
+    ///
+    /// The sync, after this call: a history query per tier the client
+    /// keeps, from [`Changes::history_start`](proto::changes::Changes::history_start)
+    /// to now; agent usage from `agents.from`; finished jobs since
+    /// `jobs.from`. The client replaces what it holds from those times on
+    /// with the answers, keeps what is older, and stores
+    /// [`Changes::cursor`](proto::changes::Changes::cursor) for the next sync.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::proto::changes::Cursor;
+    ///
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let ch = c.changes(&Cursor::NONE)?;
+    /// if let Some(from) = ch.history_start(1) {
+    ///     let h = c.history(from - from.rem_euclid(60), ch.t + 60, 60, &["cpu", "mem.used"])?;
+    ///     println!("{} buckets of 1m from {from}", h.nb);
+    /// }
+    /// let next_time = ch.cursor.to_hex();
+    /// # let _ = next_time;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
+        let p = self.request_with_timeout(&changes_frame(cursor), resp::CHANGES, self.timeout())?;
+        Ok(proto::changes::parse(&p))
+    }
 }
 
 impl Subscription {
@@ -372,6 +413,12 @@ impl Subscription {
     pub fn history_range(&mut self, range: Range<SystemTime>, step: Duration, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
         let (s, e, st) = secs_of(&range, step)?;
         self.history(s, e, st, names)
+    }
+
+    /// What changed since `cursor`, as [`Client::changes`], on the
+    /// subscribed connection.
+    pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
+        Ok(proto::changes::parse(&self.request(&changes_frame(cursor), resp::CHANGES)?))
     }
 }
 
@@ -473,6 +520,31 @@ mod tests {
         d.frame(resp::PROCS, format!("sort=cpu\npids=1\n\n{}\n", row(1)).as_bytes()).unwrap();
         assert_eq!(s.processes_by_pid(&[1]).unwrap()[0].pid, 1);
         assert!(s.processes_by_pid_report(&[]).unwrap().by_pid);
+    }
+
+    /// changes sends the cursor and reads the answer, on a client and a
+    /// subscription.
+    #[test]
+    fn changes_requests() {
+        use crate::testing::FakeDaemon;
+        use proto::changes::{Changes, Cursor};
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut ans = Changes::default();
+        ans.t = 1_800_000_000;
+        ans.cursor.0[0] = 1;
+        ans.history_from = Some(1_799_990_000);
+        ans.history_oldest = [Some(1_799_000_000), None, None];
+        let mut text = String::new();
+        proto::changes::write(&mut text, &ans);
+        d.frame(resp::CHANGES, text.as_bytes()).unwrap();
+        assert_eq!(c.changes(&Cursor::NONE).unwrap(), ans);
+        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, vec![0; proto::changes::CURSOR_LEN]));
+        d.directory(&[("cpu", 10)]).unwrap();
+        let mut s = c.subscribe().unwrap();
+        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
+        d.frame(resp::CHANGES, text.as_bytes()).unwrap();
+        assert_eq!(s.changes(&ans.cursor).unwrap().cursor, ans.cursor);
+        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.0.to_vec()));
     }
 
     #[test]

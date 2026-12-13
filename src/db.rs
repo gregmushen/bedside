@@ -61,6 +61,13 @@ pub struct Db {
     wal_failing: bool,
     /// Sealed chunks and series that earlier queries read (`query`)
     pub cache: store::ChunkCache,
+    /// the daemon's change journal (`y`): each sample's time, and each
+    /// hour stored late (it was neither open nor in the files meanwhile),
+    /// noted before it is written
+    pub changes: Option<crate::changes::Shared>,
+    /// the hour `seal_open` is storing: it was the open hour until now, so
+    /// queries saw it already
+    fresh_seal: i64,
     /// Steps that fail as on a full disk (see `fault`)
     #[cfg(test)]
     faults: Vec<&'static str>,
@@ -124,6 +131,8 @@ impl Db {
             wal_torn: false,
             wal_failing: false,
             cache: store::ChunkCache::new(store::CACHE_BYTES),
+            changes: None,
+            fresh_seal: i64::MIN,
             #[cfg(test)]
             faults: Vec::new(),
         }
@@ -470,6 +479,7 @@ impl Db {
         if self.wal.is_none() {
             self.recover(reg, t)?;
         }
+        crate::changes::note(&self.changes, crate::changes::Store::History, t, t);
         if !self.pending.is_empty() && sys::mono_ns().saturating_sub(self.last_retry_ns) >= self.retry_every_ns {
             self.retry_pending();
         }
@@ -522,7 +532,10 @@ impl Db {
         let start = self.open_start;
         self.clear_open();
         self.pending.push_back(Pending { start, chunk, wal: None });
-        let Err(e) = self.store_pending() else { return Ok(()) };
+        self.fresh_seal = start;
+        let r = self.store_pending();
+        self.fresh_seal = i64::MIN;
+        let Err(e) = r else { return Ok(()) };
         // still queued, and last: store_pending stops at the first failure
         self.sync();
         self.wal = None;
@@ -603,6 +616,9 @@ impl Db {
     /// written too: running them again is harmless, since an hour only
     /// overwrites its own buckets.
     fn store(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
+        if start != self.fresh_seal {
+            crate::changes::note(&self.changes, crate::changes::Store::History, start, start + self.tiers.raw.chunk_secs as i64 - 1);
+        }
         let r = self.store_files(start, chunk);
         // what it wrote or moved aside, even when a later step failed
         let mut paths = vec![self.root.join("raw").join(store::chunk_name(start))];
@@ -699,6 +715,20 @@ impl Db {
             tier.retention = tier.retention.min(held.max(def[i].retention));
         }
         t
+    }
+
+    /// The first time each tier (raw, 1m, 15m) holds: its oldest chunk,
+    /// or the open hour (which queries of every tier read) when that is
+    /// earlier or the tier has no file yet.
+    pub fn oldest_held(&mut self) -> [Option<i64>; 3] {
+        let root = &self.root;
+        let tiers = self.tiers;
+        let oldest = *self.oldest.get_or_insert_with(|| tiers.all().map(|t| store::list_chunks(&store::tier_dir(root, t.name)).first().copied()));
+        let open = self.cols.iter().any(|c| c.is_some()).then_some(self.open_start);
+        oldest.map(|o| match (o, open) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        })
     }
 
     pub fn query(&mut self, reg: &Registry, names: &[&str], start: i64, end: i64, step: u32) -> QueryResult {
@@ -897,6 +927,8 @@ mod tests {
         let hour = recent_hour();
         let expired = hour - 40 * 86400;
         let (mut db, mut reg) = fresh_db(root);
+        let j = crate::changes::Journal::open(None, hour).shared();
+        db.changes = Some(j.clone());
         std::fs::write(root.join("raw").join(store::chunk_name(expired)), b"old").unwrap();
         db.recover(&mut reg, hour).unwrap();
         let cpu = reg.add("cpu", 1);
@@ -909,6 +941,10 @@ mod tests {
         assert_eq!((db.value_at(cpu, hour + 3600), db.value_at(cpu, hour + 3601)), (7, 8));
         assert_eq!(store::list_chunks(&root.join("raw")), Vec::<i64>::new(), "retention ran before the write");
         assert!(root.join("wal.0").exists());
+        // a client syncs while the hour waits: it is in neither the files
+        // nor the open hour, so storing it later is a change into the past
+        let c = j.borrow_mut().cursor();
+        assert!(j.borrow().since(&c).unwrap()[0] > hour);
         // space is free again; the next retry (once a minute) stores the hour
         db.faults.clear();
         db.append(&mut reg, hour + 3602, &[9]).unwrap();
@@ -917,6 +953,7 @@ mod tests {
         db.append(&mut reg, hour + 3603, &[9]).unwrap();
         assert_eq!(raw_at(root, hour, "cpu", 9), 9);
         assert_eq!(m1_n(root, hour, 0), 10);
+        assert_eq!(j.borrow().since(&c).unwrap()[0], hour);
         assert!(!root.join("wal.0").exists());
         assert_eq!(db.value_at(cpu, hour + 3601), 8);
     }
@@ -962,6 +999,8 @@ mod tests {
         let root = &root.0;
         let hour = recent_hour();
         let (mut db, mut reg) = fresh_db(root);
+        let j = crate::changes::Journal::open(None, hour).shared();
+        db.changes = Some(j.clone());
         db.recover(&mut reg, hour).unwrap();
         let cpu = reg.add("cpu", 1);
         for t in hour..hour + 10 {
@@ -971,10 +1010,13 @@ mod tests {
         for t in hour + 5 * 3600 + 10..hour + 5 * 3600 + 20 {
             db.append(&mut reg, t, &[1000]).unwrap();
         }
+        // a client synced at the jump sees the writes behind it
+        let c = j.borrow_mut().cursor();
         for t in hour + 20..hour + 30 {
             db.append(&mut reg, t, &[t - hour]).unwrap();
         }
         assert_eq!((db.open_start, db.value_at(cpu, hour + 25)), (hour, 25));
+        assert_eq!(j.borrow().since(&c).unwrap()[0], hour + 20);
         assert_eq!(raw_at(root, hour + 5 * 3600, "cpu", 15), 1000);
         // sealing `hour` again merges with its raw chunk rather than replacing it
         db.append(&mut reg, hour + 3600, &[1]).unwrap();

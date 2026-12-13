@@ -91,7 +91,9 @@ stopping to listen, alerts firing and clearing. `Subscription::events()`
 takes those that have arrived without waiting; `next_event(timeout)` waits
 for the next. Samples that arrive meanwhile are held for `next()` and the
 others, and events that arrive during a request are kept, so samples,
-answers and events share one connection.
+answers and events share one connection. A daemon from before events
+refuses the subscribe with `Server` `Corrupt`; `subscribe()` works with
+every protocol-4 daemon.
 
 ```rust,no_run
 use bedside_client::{Client, EventKind};

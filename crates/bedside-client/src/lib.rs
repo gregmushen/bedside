@@ -209,6 +209,7 @@ mod win;
 
 pub use addr::Addr;
 pub use bedside_proto as proto;
+pub use bedside_proto::changes::{Changes, Cursor};
 pub use bedside_proto::events::{AgentDetails, AgentSession, Event, EventKind, Job};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
@@ -704,7 +705,8 @@ impl Client {
     /// follows the daemon's `[api]` disclosure settings, as for the
     /// answers: without agent details a session is known by its
     /// [`AgentSession::id`] only, without `proc_args` a listening process
-    /// comes without its command line.
+    /// comes without its command line. A daemon from before events
+    /// (protocol 4 without them) refuses it: `Server` `Corrupt`.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -1556,9 +1558,9 @@ mod tests {
     #[test]
     fn sample_times_to_the_millisecond() {
         let (mut s, mut d) = subscribed();
-        let mut sent = [0u8; 6];
+        let mut sent = [0u8; 5];
         std::io::Read::read_exact(&mut d, &mut sent).unwrap();
-        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, 0]);
+        assert_eq!(sent, [1, 0, 0, 0, req::SUBSCRIBE]);
         let mut out = Vec::new();
         for ms in [0, 250, 500, 750] {
             proto::encode_live(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
@@ -2058,10 +2060,10 @@ mod tests {
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
-            // the subscribe (6 bytes), then the info request (5)
-            let mut sent = [0u8; 11];
+            // the subscribe (5 bytes), then the info request (5)
+            let mut sent = [0u8; 10];
             std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
-            assert_eq!((sent[4], sent[10]), (req::SUBSCRIBE, req::INFO));
+            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();

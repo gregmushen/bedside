@@ -44,6 +44,7 @@
 
 pub mod alerts;
 pub mod auth;
+pub mod changes;
 pub mod codec;
 pub mod events;
 pub mod info;
@@ -135,6 +136,10 @@ pub mod req {
     /// reloads (answer `O`, as [`RELOAD`]). Daemons with `storage_cfg=1`;
     /// local socket or pipe only.
     pub const SET_STORAGE: u8 = b'u';
+    /// a 40-byte cursor ([`crate::changes::Cursor`]): what changed since
+    /// the sync that handed it out (answer `Y`, text; see
+    /// [`crate::changes`])
+    pub const CHANGES: u8 = b'y';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
@@ -184,6 +189,8 @@ pub mod resp {
     /// text: events, on a subscription that asked for them
     /// ([`crate::SUBSCRIBE_EVENTS`], [`crate::events`]); not an answer
     pub const EVENTS: u8 = b'H';
+    /// text: what changed since a cursor (see [`crate::changes`])
+    pub const CHANGES: u8 = b'Y';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -627,10 +634,12 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
 /// with the live samples.
 pub const SUBSCRIBE_EVENTS: u8 = 1;
 
-/// A subscribe request (`s`) as the frame carries it: u8 flags
-/// ([`SUBSCRIBE_EVENTS`]; the other bits are reserved and must be 0). Every
-/// field is always there; a payload of another length, or with a reserved
-/// bit set, is `E` `Corrupt`.
+/// A subscribe request (`s`) as the frame carries it: no payload (live
+/// samples only, as protocol 4 began), or u8 flags ([`SUBSCRIBE_EVENTS`];
+/// the other bits are reserved and must be 0). Without flags it is sent
+/// with no payload, so that every protocol-4 daemon takes it; a daemon
+/// from before events answers a flags byte with `E` `Corrupt`, as it does
+/// a payload of another length or a reserved bit.
 ///
 /// ```
 /// use bedside_proto::{SUBSCRIBE_EVENTS, Subscribe};
@@ -640,7 +649,11 @@ pub const SUBSCRIBE_EVENTS: u8 = 1;
 /// s.encode(&mut b);
 /// assert_eq!(b, [2, 0, 0, 0, b's', 1]);
 /// assert_eq!(Subscribe::decode(&b[5..]).unwrap(), s);
-/// assert!(Subscribe::decode(&[]).is_err() && Subscribe::decode(&[2]).is_err());
+/// let mut plain = Vec::new();
+/// Subscribe::default().encode(&mut plain);
+/// assert_eq!(plain, [1, 0, 0, 0, b's']);
+/// assert_eq!(Subscribe::decode(&[]).unwrap(), Subscribe::default());
+/// assert!(Subscribe::decode(&[2]).is_err() && Subscribe::decode(&[1, 0]).is_err());
 /// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Subscribe {
@@ -652,14 +665,17 @@ impl Subscribe {
     /// The `s` frame.
     pub fn encode(&self, b: &mut Vec<u8>) {
         let at = begin(b, req::SUBSCRIBE);
-        b.push(self.flags);
+        if self.flags != 0 {
+            b.push(self.flags);
+        }
         end(b, at);
     }
 
-    /// Read an `s` payload (after the type byte): Corrupt when it is not
-    /// exactly the fields above, or sets a reserved bit.
+    /// Read an `s` payload (after the type byte): Corrupt when it is
+    /// neither empty nor one byte of flags, or sets a reserved bit.
     pub fn decode(payload: &[u8]) -> Result<Subscribe, Corrupt> {
         match payload {
+            [] => Ok(Subscribe::default()),
             [flags] if flags & !SUBSCRIBE_EVENTS == 0 => Ok(Subscribe { flags: *flags }),
             _ => Err(Corrupt),
         }
@@ -677,7 +693,7 @@ impl Subscribe {
 /// ```
 /// let mut b = Vec::new();
 /// bedside_proto::encode_subscribe(&mut b);
-/// assert_eq!(b, [2, 0, 0, 0, b's', 0]);
+/// assert_eq!(b, [1, 0, 0, 0, b's']);
 /// ```
 pub fn encode_subscribe(b: &mut Vec<u8>) {
     Subscribe::default().encode(b);
@@ -865,7 +881,7 @@ mod tests {
         assert_eq!(hex(&e), "130000004cfa505c18a301000002007b00000000080000");
         let mut s = Vec::new();
         encode_subscribe(&mut s);
-        assert_eq!(s, [2, 0, 0, 0, b's', 0]);
+        assert_eq!(s, [1, 0, 0, 0, b's']);
         l[8] = 200;
         assert!(decode_live(&l, &mut v).is_err());
     }

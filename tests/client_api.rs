@@ -356,15 +356,17 @@ fn storage_settings_over_the_socket_not_tcp() {
     };
     let o = run(&[]);
     assert!(
-        o.contains("\ntotal        auto ")
+        o.contains("\ndisk limit   ")
+            && o.contains(" ★auto, levels off at ~")
             && o.contains("(a limit, not reserved)")
+            && o.contains("\nevery 1 s ")
             && o.contains("--target auto|SIZE|off")
             && o.contains("auto is the recommendation capped at 256M (here "),
         "{o}"
     );
-    // 4G: every keep of the planner's grows to its ceiling
+    // 4G: every row scaled up to its ceiling, where the limit stops
     let o = run(&["--target", "4G", "--dry-run"]);
-    assert!(o.contains("\ntotal        auto ") && o.contains(" → 4G, projected ~") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
+    assert!(o.contains(" ★auto → ") && o.contains("→ 1 year") && o.contains("→ 50 years") && o.contains("every row at its ceiling"), "{o}");
     assert!(o.ends_with("\ndry run: nothing written\n") && std::fs::read_to_string(&file).unwrap() == before, "{o}");
     let mut set = proto::storage::Settings::default();
     set.retention[0] = Some(7 * 86400);
@@ -374,17 +376,18 @@ fn storage_settings_over_the_socket_not_tcp() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}\n[retention]\nraw = 7\n\n[budget]\ntotal = \"1G\"\n"));
     let info = c.info().unwrap();
     assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
+    // a size: every row as written (raw 7 d by hand, the others their default)
     let o = run(&[]);
-    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, projected ~") && o.contains("bedside storage --target "), "{o}");
-    // raw kept 7 d by hand (~21M at the estimated 3 MiB a day): a 16M
-    // total is raised to hold it, and the dry run says so
+    assert!(o.contains("\nrecommended  data on ") && o.contains("\ndisk limit   1G, levels off at ~") && o.contains("bedside storage --target "), "{o}");
+    assert!(o.contains("7 days ") && o.contains("2 years ") && o.contains(" set"), "{o}");
+    // 16M is below every row's minimum (~56M): the limit stops there
     let o = run(&["--target", "16M", "--dry-run"]);
-    assert!(o.contains("\ntotal        1G → 32M (raised to fit raw 7 d), projected ~"), "{o}");
+    assert!(o.contains("\ndisk limit   1G → ") && o.contains("disk limit can't go below ") && o.contains("every row at its minimum"), "{o}");
     let o = run(&["--target", "256M", "--dry-run"]);
-    assert!(o.contains("\ntotal        1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
+    assert!(o.contains("\ndisk limit   1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"1G\""));
     let o = run(&["--target", "256M"]);
-    assert!(o.contains("\nset 256M: reloaded "), "{o}");
+    assert!(o.contains("\nset disk limit 256M: reloaded "), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""));
     let o = run(&["--target", "256M"]);
     assert!(o.ends_with("\nnothing to change\n"), "{o}");
@@ -423,4 +426,65 @@ fn storage_settings_over_the_socket_not_tcp() {
         assert_eq!((b[0], &b[1..]), (resp::ERR, &b"LocalOnly"[..]));
     }
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""), "unchanged");
+}
+
+/// `y` end to end: a first sync is full, a later one starts at the last
+/// sample the client could have seen, a restart keeps the cursor good
+/// (the journal is a file), and a lost journal makes it a full sync again.
+#[test]
+fn changes_follow_a_cursor_across_restarts() {
+    use bedside_client::{Changes, Cursor};
+    let s = scratch("changes");
+    let ask = |cursor: &Cursor| -> Changes {
+        let mut c = Client::open(&sock(&s.0), None).unwrap();
+        c.changes(cursor).unwrap()
+    };
+    let d = start_daemon(&s.0);
+    // wait for a sample in the store
+    let until = Instant::now() + Duration::from_secs(10);
+    let first = loop {
+        let ch = ask(&Cursor::NONE);
+        if ch.history_from.is_some() {
+            break ch;
+        }
+        assert!(Instant::now() < until, "no history: {ch:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(first.full && first.agents.is_none() && first.jobs.is_none(), "{first:?}");
+    assert!(first.history_from <= Some(first.t) && first.history_from == first.history_oldest.iter().flatten().min().copied(), "{first:?}");
+    std::thread::sleep(Duration::from_millis(2200));
+    let second = ask(&first.cursor);
+    assert!(!second.full, "{second:?}");
+    let from = second.history_from.unwrap();
+    // the newest sample when the cursor was handed out
+    assert!(from <= first.t && from >= first.t - 3, "{from} vs {}", first.t);
+    assert_ne!(second.cursor, first.cursor);
+    let third = ask(&second.cursor);
+    assert!(!third.full && third.history_from >= Some(first.t), "{third:?}");
+    // a payload of another length is Corrupt
+    let mut c = Client::open(&sock(&s.0), None).unwrap();
+    let mut b = Vec::new();
+    let at = proto::begin(&mut b, req::CHANGES);
+    b.extend_from_slice(&[0; 39]);
+    proto::end(&mut b, at);
+    assert!(matches!(c.request(&b, resp::CHANGES), Err(ConnError::Server(ServerError::Corrupt))));
+    // a restart: the cursor still holds (without storage nothing is kept:
+    // a full sync)
+    drop(d);
+    let d = start_daemon(&s.0);
+    let after = ask(&second.cursor);
+    if !cfg!(feature = "storage") {
+        assert!(after.full, "{after:?}");
+        return;
+    }
+    assert!(!after.full && after.history_from <= third.history_from && after.history_from >= Some(first.t), "{after:?}");
+    // a cursor from somewhere else, or a lost journal: a full sync
+    let mut alien = second.cursor;
+    alien.0[0] ^= 0xff;
+    assert!(ask(&alien).full);
+    drop(d);
+    std::fs::remove_file(s.0.join("data").join("changes")).unwrap();
+    let _d = start_daemon(&s.0);
+    let lost = ask(&second.cursor);
+    assert!(lost.full, "{lost:?}");
 }
