@@ -2735,3 +2735,21 @@ fn a_smaller_cost_correction_comes_off_earlier_buckets() {
     take_back_cost(&mut usage, 1800, "m", "/r", 10.0);
     assert!(usage.values().all(|r| r.u.cost.unwrap() >= 0.0));
 }
+
+/// A line longer than a pass's budget (but under MAX_LINE) is read whole
+/// once, not cut at the budget and dropped every pass: the log goes on.
+#[test]
+fn a_line_longer_than_the_budget_does_not_stall_its_log() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    let long = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(3 << 20));
+    append(&cl, &(claude_line(now - 10, "1", 30) + &long + &claude_line(now, "2", 60)));
+    // the log is a backlog (not written in the last minutes)
+    set_mtime(&cl, now - 3600);
+    let mut tr = Tracker::new(opts(&st));
+    for k in 0..4 {
+        tr.pass(now + 5 * k);
+    }
+    assert_eq!(out_total(&tr), 90);
+}

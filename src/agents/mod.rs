@@ -1017,6 +1017,7 @@ impl Tracker {
         let mut buf = std::mem::take(&mut self.buf);
         'logs: for i in todo {
             // a log in steps of the budget (one step but while converting)
+            let mut stretched = false;
             loop {
                 if budget == 0 {
                     match slice_end {
@@ -1028,8 +1029,10 @@ impl Tracker {
                 let mut found = Found::default();
                 self.fs_ops += 1;
                 let seen = &mut self.seen;
+                let off0 = (self.files[i].off, self.files[i].skipping);
                 let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
                 let mut more = false;
+                let mut stuck = false;
                 if let Ok(nb) = res {
                     self.bytes_read += nb;
                     if nb > 0 {
@@ -1039,12 +1042,25 @@ impl Tracker {
                         }
                     }
                     let f = &self.files[i];
-                    more = nb > 0 && budget == 0 && (f.off < f.size || f.skipping);
+                    let left = nb > 0 && budget == 0 && (f.off < f.size || f.skipping);
+                    // a line longer than the budget (up to MAX_LINE) would
+                    // be read up to the budget and dropped again each pass
+                    stuck = left && (f.off, f.skipping) == off0;
+                    more = left && !stuck;
                 }
                 self.account(i, kind, found, t);
+                if stuck && !stretched {
+                    // once: room for the whole line (or to start skipping it)
+                    stretched = true;
+                    budget = tail::MAX_LINE + tail::CHUNK;
+                    continue;
+                }
                 if !(more && slice_end.is_some()) {
                     break;
                 }
+            }
+            if stretched {
+                budget = budget.min(self.o.read_per_pass);
             }
         }
         buf.clear();
