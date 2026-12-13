@@ -191,7 +191,7 @@ pub fn frames(data: &[u8]) {
                             break;
                         }
                     }
-                    assert!(s.events().map_or(0, |v| v.len()) <= bedside_client::MAX_EVENTS);
+                    assert!(s.drain_events().map_or(0, |d| d.events.len()) <= bedside_client::MAX_EVENTS);
                 }
                 for _ in 0..64 {
                     match s.next() {

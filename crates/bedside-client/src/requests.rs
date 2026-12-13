@@ -1,10 +1,10 @@
-//! Typed forms of requests that [`Client::request`] can also send by hand:
-//! coding agents ([`AgentsRequest`], [`Client::agents`]), history over a
-//! range of [`SystemTime`]s ([`Client::history_range`]), processes
-//! ([`Client::processes`]) and listening sockets with environment
-//! variables ([`ListeningRequest`], [`Client::listening_with`]).
-use crate::{Client, ConnError, Listening, Process, Processes, RFrame, ServerError, SortKey, Subscription};
-use bedside_proto::{self as proto, resp};
+//! The typed requests, one method for each request of the protocol, the
+//! same on a [`Client`], a [`Subscription`] and a [`Timed`] view of either
+//! (a per-call timeout); the request types of those with options
+//! ([`AgentsRequest`], [`JobsRequest`], [`ListeningRequest`]).
+use crate::conn::Conn;
+use crate::{Client, ConnError, Info, Listening, Pending, Process, Processes, RFrame, ServerError, SortKey, Subscription};
+use bedside_proto::{self as proto, req, resp};
 use std::ops::Range;
 use std::time::{Duration, SystemTime};
 
@@ -185,32 +185,89 @@ impl ListeningRequest {
     }
 }
 
-/// A `y` request frame.
+/// A jobs request (`j`; docs/PROTOCOL.md, "`J` objects"), for
+/// [`Client::jobs`]. The default asks for the live jobs only;
+/// [`JobsRequest::finished_since`] adds the jobs that ended since a time,
+/// and [`JobsRequest::grouped`] sums those by label instead of listing
+/// them.
+///
+/// ```
+/// use bedside_client::JobsRequest;
+/// use std::time::{Duration, UNIX_EPOCH};
+///
+/// let r = JobsRequest::new().finished_since(UNIX_EPOCH + Duration::from_secs(1_800_000_000)).grouped();
+/// assert_eq!((r.since(), r.flags()), (1_800_000_000, bedside_client::proto::JOBS_GROUPS));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JobsRequest {
+    since: i64,
+    flags: u8,
+}
+
+impl JobsRequest {
+    /// The live jobs only.
+    pub fn new() -> JobsRequest {
+        JobsRequest::default()
+    }
+
+    /// Add the jobs that ended at or after `t` (`done`).
+    pub fn finished_since(mut self, t: SystemTime) -> JobsRequest {
+        self.since = proto::unix_secs(t).max(1);
+        self
+    }
+
+    /// Sum the finished jobs by label (`groups`, [`proto::JOBS_GROUPS`])
+    /// instead of listing them one by one.
+    pub fn grouped(mut self) -> JobsRequest {
+        self.flags |= proto::JOBS_GROUPS;
+        self
+    }
+
+    /// The `since` it sends, Unix seconds (0: live jobs only).
+    pub fn since(&self) -> i64 {
+        self.since
+    }
+
+    /// The `j` flags it sends.
+    pub fn flags(&self) -> u8 {
+        self.flags
+    }
+
+    /// The request frame.
+    pub fn frame(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(14);
+        proto::jobs_frame(&mut b, self.since, self.flags);
+        b
+    }
+}
+
 /// A `Y` payload, or Corrupt.
 fn decode_changes(p: &[u8]) -> Result<proto::changes::Changes, ConnError> {
     proto::changes::parse(p).map_err(|_| ConnError::corrupt("changes answer"))
 }
 
+/// A `y` request frame.
 fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
     proto::changes::request_frame(&mut b, cursor);
     b
 }
 
-/// A `N` payload, or Corrupt.
-fn decode_sensors(p: &[u8]) -> Result<proto::sensors::Sensors, ConnError> {
-    proto::sensors::parse(p).map_err(|_| ConnError::corrupt("sensors answer"))
-}
-
-fn sensors_frame() -> Vec<u8> {
+/// A frame without a payload.
+fn empty(ty: u8) -> Vec<u8> {
     let mut b = Vec::with_capacity(5);
-    proto::empty_frame(&mut b, proto::req::SENSORS);
+    proto::empty_frame(&mut b, ty);
     b
 }
 
-/// The JSON text of a `G` answer.
-fn agents_text(p: Vec<u8>) -> Result<String, ConnError> {
-    String::from_utf8(p).map_err(|_| ConnError::corrupt("agents answer"))
+/// The JSON text of a `G` or `J` answer.
+fn json_text(p: Vec<u8>, what: &'static str) -> Result<String, ConnError> {
+    String::from_utf8(p).map_err(|_| ConnError::corrupt(what))
+}
+
+/// A `C` payload, or Corrupt.
+fn decode_history(p: &[u8]) -> Result<RFrame, ConnError> {
+    proto::decode_history(p).map_err(|_| ConnError::corrupt("history answer"))
 }
 
 /// A history request over SystemTimes as the protocol has it: whole
@@ -257,6 +314,17 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
     Ok(b)
 }
 
+/// A `k` request frame; a key the protocol cannot carry is
+/// [`ServerError::TooLarge`], before anything is sent.
+fn job_series_frame(key: &str) -> Result<Vec<u8>, ConnError> {
+    if key.len() > u16::MAX as usize {
+        return Err(ServerError::TooLarge.into());
+    }
+    let mut b = Vec::with_capacity(7 + key.len());
+    proto::job_series_frame(&mut b, key);
+    Ok(b)
+}
+
 /// The answer to an empty pid list, which is not sent.
 fn no_pids() -> Processes {
     let mut p = Processes::default();
@@ -264,15 +332,214 @@ fn no_pids() -> Processes {
     p
 }
 
+/// A [`Client`] or [`Subscription`] whose requests wait `timeout` for
+/// their answers instead of its own timeout, which stays as it is
+/// ([`Client::with_timeout`], [`Subscription::with_timeout`]). It has the
+/// same typed requests as they do, and [`Timed::request`] for the rest.
+/// The timeout is the same kind as theirs: how long the answer may take to
+/// start arriving or stall once it has (None: no limit).
+///
+/// ```no_run
+/// # fn main() -> Result<(), bedside_client::ConnError> {
+/// use std::time::Duration;
+/// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+/// // the sensors within a second, or a timeout; the client still waits
+/// // its own timeout for the next request
+/// let s = c.with_timeout(Some(Duration::from_secs(1))).sensors_at_most(64)?;
+/// // a slow listing, waited for as long as it takes
+/// let l = c.with_timeout(None).listening()?;
+/// # let _ = (s, l);
+/// # Ok(())
+/// # }
+/// ```
+pub struct Timed<'a> {
+    conn: &'a mut Conn,
+    pend: &'a mut Pending,
+    interval: &'a mut Option<Duration>,
+    timeout: Option<Duration>,
+    /// on a subscription: no subscribe frame through `request`
+    subscribed: bool,
+}
+
+impl std::fmt::Debug for Timed<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Timed").field("timeout", &self.timeout).field("subscribed", &self.subscribed).finish_non_exhaustive()
+    }
+}
+
 impl Client {
+    /// This client's requests, waiting `timeout` for each answer instead
+    /// of the client's timeout ([`Client::set_timeout`]), which stays as it
+    /// is: `c.with_timeout(Some(d)).sensors()`. Every typed request is
+    /// there, and [`Timed::request`] for a frame built by hand.
+    pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: false }
+    }
+}
+
+impl Subscription {
+    /// [`Client::with_timeout`] on the subscribed connection: requests that
+    /// wait `timeout` instead of the subscription's timeout. Samples and
+    /// events that arrive meanwhile are held as for
+    /// [`Subscription::request`].
+    pub fn with_timeout(&mut self, timeout: Option<Duration>) -> Timed<'_> {
+        Timed { conn: &mut self.conn, pend: &mut self.pend, interval: &mut self.interval, timeout, subscribed: true }
+    }
+}
+
+impl Timed<'_> {
+    /// The timeout its requests wait for their answers.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// [`Client::request`] (or [`Subscription::request`]) waiting this
+    /// timeout.
+    pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
+        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
+        if !self.subscribed && one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
+            self.conn.send_req(frame)?;
+            return self.pend.await_answer(self.conn, &[], self.timeout, true).map(|(_, p)| p);
+        }
+        self.pend.request(self.conn, frame, &[want], self.timeout).map(|(_, p)| p)
+    }
+}
+
+/// The typed requests, written once: on [`Timed`] they are what is written
+/// here; [`Client`] and [`Subscription`] get the same with their own
+/// timeout, `Client`'s with the docs.
+macro_rules! typed_requests {
+    ($(
+        $(#[$doc:meta])*
+        fn $name:ident(&mut $self:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty $body:block
+    )*) => {
+        impl Timed<'_> {
+            $(
+                #[doc = concat!("[`Client::", stringify!($name), "`], waiting this timeout for the answer.")]
+                pub fn $name(&mut $self $(, $arg: $ty)*) -> $ret $body
+            )*
+        }
+        impl Client {
+            $(
+                $(#[$doc])*
+                pub fn $name(&mut $self $(, $arg: $ty)*) -> $ret {
+                    let t = $self.timeout;
+                    $self.with_timeout(t).$name($($arg),*)
+                }
+            )*
+        }
+        impl Subscription {
+            $(
+                #[doc = concat!("[`Client::", stringify!($name), "`] on the subscribed connection ([`Subscription::request`]).")]
+                pub fn $name(&mut $self $(, $arg: $ty)*) -> $ret {
+                    let t = $self.timeout;
+                    $self.with_timeout(t).$name($($arg),*)
+                }
+            )*
+        }
+    };
+}
+
+typed_requests! {
+    /// The daemon's info (`i` → `I`): host, version, protocol, and what it
+    /// serves. Its sampling interval is kept for [`Client::subscribe`]
+    /// (on a subscription, for [`Subscription::interval`]).
+    ///
+    /// The info describes the host as the daemon sees it now: when a
+    /// subscription's directory grows (a new [`Directory::generation`](crate::Directory::generation): a
+    /// GPU, disk, filesystem or interface appeared), ask for it again to
+    /// learn the newcomers' names (`gpu.*`, `fs.*`, ...). The daemon
+    /// updates its info before it sends the new directory.
+    fn info(&mut self) -> Result<Info, ConnError> {
+        let info = Info::parse(&self.request(&empty(req::INFO), resp::INFO)?);
+        *self.interval = info.interval_duration().or(*self.interval);
+        Ok(info)
+    }
+
+    /// History of `names` over `[start, end)` (Unix seconds) in buckets of
+    /// `step` seconds (`c` → `C`); the daemon answers from its finest tier
+    /// that covers the range. A range the daemon would refuse fails here,
+    /// without a round trip, with the error it would send
+    /// ([`ServerError::BadRange`], [`ServerError::TooLarge`]); so does a
+    /// request the protocol cannot carry (more than 65535 names, a name
+    /// over 65535 bytes, a frame over [`proto::MAX_REQUEST`]), as
+    /// [`ServerError::TooLarge`].
+    ///
+    /// `names` is any slice of strings: `&["cpu", "mem.used"]`, a
+    /// `&[String]`, a `&Vec<&str>`.
+    fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
+        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+        let b = crate::checked_query_frame(start, end, step, &names)?;
+        decode_history(&self.request(&b, resp::COMPACT)?)
+    }
+
+    /// [`Client::history`] over a range of [`SystemTime`]s, in buckets of
+    /// `step`: whole seconds, as the protocol has them (the start rounded
+    /// down, the end and the step up). Buckets start at `range.start`;
+    /// for buckets on whole multiples of the step, widen the range with
+    /// [`proto::align`] first.
+    fn history_range(&mut self, range: Range<SystemTime>, step: Duration, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
+        let (s, e, st) = secs_of(&range, step)?;
+        self.history(s, e, st, names)
+    }
+
+    /// The jobs (`j` → `J`): the `J` answer's JSON text (docs/PROTOCOL.md,
+    /// "`J` objects"), live jobs and, as `req` asks, the finished ones
+    /// listed or grouped by label. A daemon with job tracking off answers
+    /// with no jobs; [`Info::tracks_jobs`] tells beforehand.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::JobsRequest;
+    /// use std::time::{Duration, SystemTime};
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let day = SystemTime::now() - Duration::from_secs(86400);
+    /// let json = c.jobs(&JobsRequest::new().finished_since(day))?;
+    /// # let _ = json;
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn jobs(&mut self, req: &JobsRequest) -> Result<String, ConnError> {
+        json_text(self.request(&req.frame(), resp::JOBS)?, "jobs answer")
+    }
+
+    /// One job's series (`k` → `C`, tier `job`), by its lease id (`L123`)
+    /// or its unit name: what the job used over its run, as a history
+    /// answer. A daemon with job tracking off answers
+    /// [`ServerError::NoJobs`]; a key over 65535 bytes is
+    /// [`ServerError::TooLarge`], before anything is sent.
+    fn job_series(&mut self, key: &str) -> Result<RFrame, ConnError> {
+        decode_history(&self.request(&job_series_frame(key)?, resp::COMPACT)?)
+    }
+
+    /// The host's top `n` processes by `key` (`p` → `P`; docs/PROTOCOL.md,
+    /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
+    /// come where the daemon's `[api] proc_args` allows: by default to
+    /// local clients and to TCP clients authenticated over an encrypted
+    /// session. The daemon reads processes only while asked: the first
+    /// answer after a pause has no rates ([`Processes::window`] is zero);
+    /// [`Client::processes_report`] says so. A daemon that serves no
+    /// processes answers [`ServerError::UnknownRequest`];
+    /// [`Info::serves_procs`] tells beforehand.
+    fn processes(&mut self, key: SortKey, n: u16) -> Result<Vec<Process>, ConnError> {
+        Ok(self.processes_report(key, n)?.processes)
+    }
+
+    /// [`Client::processes`] with the answer's header: the key used, the
+    /// keys the host supports, how many processes there are and how long
+    /// the rates are averaged over.
+    fn processes_report(&mut self, key: SortKey, n: u16) -> Result<Processes, ConnError> {
+        decode_procs(&self.request(&procs_frame(key, n), resp::PROCS)?)
+    }
+
     /// The processes whose pid is in `pids` (`p` with a pid list;
     /// docs/PROTOCOL.md, "Processes"), by CPU: the same rows as
     /// [`Client::processes`], with the same rule for command lines. A pid
     /// that has exited, or whose counters the daemon cannot read, has no
     /// row. At most [`proto::procs::MAX_PIDS`] pids: more is an
-    /// [`ConnError::Io`] of kind `InvalidInput`, before anything is sent; none asks
-    /// nothing and returns none. As for [`Client::processes`], the first
-    /// answer after a pause has no rates.
+    /// [`ConnError::Io`] of kind `InvalidInput`, before anything is sent;
+    /// none asks nothing and returns none. As for [`Client::processes`],
+    /// the first answer after a pause has no rates.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -283,49 +550,16 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
+    fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
         Ok(self.processes_by_pid_report(pids)?.processes)
     }
 
     /// [`Client::processes_by_pid`] with the answer's header.
-    pub fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
+    fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
         if pids.is_empty() {
             return Ok(no_pids());
         }
         decode_procs(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
-    }
-
-    /// The host's top `n` processes by `key` (`p`; docs/PROTOCOL.md,
-    /// "Processes"): at most [`proto::procs::MAX_ROWS`]. Command lines
-    /// come where the daemon's `[api] proc_args` allows: by default to
-    /// local clients and to TCP clients authenticated over an encrypted
-    /// session. The daemon reads processes only while asked: the first
-    /// answer after a pause has no rates ([`Processes::window`] is zero);
-    /// [`Client::processes_report`] says so. A daemon that serves no
-    /// processes answers [`ServerError::UnknownRequest`];
-    /// [`crate::Info::serves_procs`] tells beforehand.
-    pub fn processes(&mut self, key: SortKey, n: u16) -> Result<Vec<Process>, ConnError> {
-        Ok(self.processes_report(key, n)?.processes)
-    }
-
-    /// [`Client::processes`] with the answer's header: the key used, the
-    /// keys the host supports, how many processes there are and how long
-    /// the rates are averaged over.
-    pub fn processes_report(&mut self, key: SortKey, n: u16) -> Result<Processes, ConnError> {
-        decode_procs(&self.request(&procs_frame(key, n), resp::PROCS)?)
-    }
-
-    /// [`Client::listening_report`] for a [`ListeningRequest`]: with
-    /// environment variables of each listener's process.
-    pub fn listening_with(&mut self, req: &ListeningRequest) -> Result<Listening, ConnError> {
-        let t = self.timeout();
-        self.listening_with_timeout(req, t)
-    }
-
-    /// [`Client::listening_with`] waiting `timeout` for this answer (None:
-    /// no limit) instead of the client's timeout.
-    pub fn listening_with_timeout(&mut self, req: &ListeningRequest, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        crate::decode_listening(&self.request_with_timeout(&req.frame()?, resp::LISTENING, timeout)?)
     }
 
     /// The host's sensor readings (`n` → `N`; docs/PROTOCOL.md,
@@ -333,8 +567,9 @@ impl Client {
     /// reading it exposes, with its group, name, unit and, where the host
     /// gives one, its upper bound ([`proto::sensors::Reading::max`]).
     /// [`proto::sensors::Sensors::sort_by_group`] orders them for display.
-    /// Daemons whose info has `sensors=1` ([`crate::Info::serves_sensors`])
+    /// Daemons whose info has `sensors=1` ([`Info::serves_sensors`])
     /// answer it; the info names no sensors, as they are read when asked.
+    /// [`Client::sensors_at_most`] keeps fewer.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -346,33 +581,103 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
-        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
+    fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
+        self.sensors_at_most(usize::MAX)
     }
 
-    /// The host's coding agents (`g`): the `G` answer's JSON text
+    /// [`Client::sensors`], keeping at most `max` readings, the first in
+    /// the daemon's order ([`proto::sensors::parse_at_most`]): a display
+    /// that shows a bounded number holds no more than that of a host with
+    /// many sensors. [`Sensors::truncated`](proto::sensors::Sensors::truncated)
+    /// says whether some were left out. (The request has no bound of its
+    /// own, unlike [`Client::processes`]' `n`: the whole answer arrives and
+    /// the rest of it is not read.)
+    fn sensors_at_most(&mut self, max: usize) -> Result<proto::sensors::Sensors, ConnError> {
+        let p = self.request(&empty(req::SENSORS), resp::SENSORS)?;
+        proto::sensors::parse_at_most(&p, max).map_err(|_| ConnError::corrupt("sensors answer"))
+    }
+
+    /// The host's coding agents (`g` → `G`): the answer's JSON text
     /// (docs/PROTOCOL.md, "`G` object"). A daemon with agent tracking off
-    /// answers [`ServerError::NoAgents`]; [`crate::Info::serves_agents`]
-    /// tells beforehand.
-    pub fn agents(&mut self, req: &AgentsRequest) -> Result<String, ConnError> {
-        agents_text(self.request(&req.frame(), resp::AGENTS)?)
+    /// answers [`ServerError::NoAgents`]; [`Info::serves_agents`] tells
+    /// beforehand.
+    fn agents(&mut self, req: &AgentsRequest) -> Result<String, ConnError> {
+        json_text(self.request(&req.frame(), resp::AGENTS)?, "agents answer")
     }
 
-    /// [`Client::history`] over a range of [`SystemTime`]s, in buckets of
-    /// `step`: whole seconds, as the protocol has them (the start rounded
-    /// down, the end and the step up). Buckets start at `range.start`;
-    /// for buckets on whole multiples of the step, widen the range with
-    /// [`proto::align`] first.
-    pub fn history_range(&mut self, range: Range<SystemTime>, step: Duration, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
-        let (s, e, st) = secs_of(&range, step)?;
-        self.history(s, e, st, names)
+    /// The daemon's active alerts and its recent cleared ones (`w` → `W`;
+    /// [`proto::alerts`]). A daemon without alert rules (no `alerts=1` in
+    /// its info, [`Info::serves_alerts`]) fails it with
+    /// [`ServerError::NoAlerts`].
+    fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
+        Ok(proto::alerts::parse(&self.request(&empty(req::ALERTS), resp::ALERTS)?))
+    }
+
+    /// The host's listening sockets (`t` → `T`): each TCP socket in the
+    /// listen state and each unconnected UDP socket, with the process
+    /// holding it (docs/PROTOCOL.md, "Listening sockets"). Command lines
+    /// ([`Listener::args`](crate::Listener::args)) come where the daemon's `[api] proc_args`
+    /// allows: by default to local clients and to TCP clients
+    /// authenticated over an encrypted session.
+    ///
+    /// [`Client::listening_report`] also says whether the list is
+    /// complete. A host with many processes can take a while to list:
+    /// [`Client::with_timeout`] waits longer for this one answer.
+    fn listening(&mut self) -> Result<Vec<crate::Listener>, ConnError> {
+        Ok(self.listening_report()?.listeners)
+    }
+
+    /// [`Client::listening`] with what the daemon says of the list:
+    /// whether it could look into every process ([`Listening::complete`]),
+    /// and how many it could not.
+    fn listening_report(&mut self) -> Result<Listening, ConnError> {
+        self.listening_with(&ListeningRequest::new())
+    }
+
+    /// [`Client::listening_report`] for a [`ListeningRequest`]: with
+    /// environment variables of each listener's process.
+    fn listening_with(&mut self, req: &ListeningRequest) -> Result<Listening, ConnError> {
+        crate::decode_listening(&self.request(&req.frame()?, resp::LISTENING)?)
+    }
+
+    /// What a planner of the host's `[retention]` and `[budget]` needs
+    /// (`v` → `V`; [`proto::storage`]): the data directory and its
+    /// filesystem, each category's use, growth and settings, and the files
+    /// a budget could delete. Served on the local socket or pipe only (a
+    /// TCP connection gets [`ServerError::LocalOnly`]) by daemons with
+    /// `storage_cfg=1` ([`Info::serves_storage_cfg`]); one built without
+    /// storage answers [`ServerError::UnknownRequest`].
+    fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
+        Ok(proto::storage::parse(&self.request(&empty(req::STORAGE), resp::STORAGE)?))
+    }
+
+    /// Set `[retention]` and `[budget]` keys (`u` → `O`): the daemon
+    /// writes them into its own config file, changing nothing else there,
+    /// and reloads them as [`Client::reload`] does. Returns the daemon's
+    /// description of the settings now in use. Local socket or pipe only,
+    /// as [`Client::storage`]; a file it cannot write is
+    /// [`ServerError::SaveFailed`], a file that then fails to load
+    /// [`ServerError::ReloadFailed`].
+    fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
+        let mut b = Vec::with_capacity(64);
+        proto::storage::set_frame(&mut b, s);
+        Ok(String::from_utf8_lossy(&self.request(&b, resp::RELOADED)?).into_owned())
+    }
+
+    /// Reload the daemon's config file (`l` → `O`), as `SIGHUP` and
+    /// `bedside reload` do: returns its description of the retention and
+    /// budgets now in use and of what changed in the alert rules. Local
+    /// socket or pipe only (over TCP, [`ServerError::LocalOnly`]); a
+    /// config file that does not load is [`ServerError::ReloadFailed`].
+    fn reload(&mut self) -> Result<String, ConnError> {
+        Ok(String::from_utf8_lossy(&self.request(&empty(req::RELOAD), resp::RELOADED)?).into_owned())
     }
 
     /// What changed on the daemon since the sync that handed out `cursor`
     /// (`y` → `Y`; docs/PROTOCOL.md, "Changes"): per store, the time from
     /// which what it holds may differ from what the client fetched then,
     /// the oldest time it keeps, and the cursor for next time. Daemons
-    /// whose info lists it ([`Info::serves_changes`](crate::Info::serves_changes))
+    /// whose info lists it ([`Info::serves_changes`])
     /// answer it; another answers `E` `Corrupt`
     /// ([`ServerError::Corrupt`]). An answer that does not read
     /// ([`proto::changes::parse`]) is [`ConnError::Corrupt`].
@@ -437,71 +742,7 @@ impl Client {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
-        let p = self.request_with_timeout(&changes_frame(cursor), resp::CHANGES, self.timeout())?;
-        decode_changes(&p)
-    }
-}
-
-impl Subscription {
-    /// The host's sensor readings, as [`Client::sensors`], on the
-    /// subscribed connection.
-    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
-        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
-    }
-
-    /// The processes of `pids`, as [`Client::processes_by_pid`], on the
-    /// subscribed connection.
-    pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
-        Ok(self.processes_by_pid_report(pids)?.processes)
-    }
-
-    /// [`Client::processes_by_pid_report`] on the subscribed connection.
-    pub fn processes_by_pid_report(&mut self, pids: &[u32]) -> Result<Processes, ConnError> {
-        if pids.is_empty() {
-            return Ok(no_pids());
-        }
-        decode_procs(&self.request(&procs_pids_frame(pids)?, resp::PROCS)?)
-    }
-
-    /// The top processes, as [`Client::processes`], on the subscribed
-    /// connection.
-    pub fn processes(&mut self, key: SortKey, n: u16) -> Result<Vec<Process>, ConnError> {
-        Ok(self.processes_report(key, n)?.processes)
-    }
-
-    /// [`Client::processes_report`] on the subscribed connection.
-    pub fn processes_report(&mut self, key: SortKey, n: u16) -> Result<Processes, ConnError> {
-        decode_procs(&self.request(&procs_frame(key, n), resp::PROCS)?)
-    }
-
-    /// [`Client::listening_with`] on the subscribed connection.
-    pub fn listening_with(&mut self, req: &ListeningRequest) -> Result<Listening, ConnError> {
-        let t = self.timeout();
-        self.listening_with_timeout(req, t)
-    }
-
-    /// [`Client::listening_with_timeout`] on the subscribed connection.
-    pub fn listening_with_timeout(&mut self, req: &ListeningRequest, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        crate::decode_listening(&self.request_with_timeout(&req.frame()?, resp::LISTENING, timeout)?)
-    }
-
-    /// The coding agents, as [`Client::agents`], on the subscribed
-    /// connection ([`Subscription::request`]).
-    pub fn agents(&mut self, req: &AgentsRequest) -> Result<String, ConnError> {
-        agents_text(self.request(&req.frame(), resp::AGENTS)?)
-    }
-
-    /// History over a range of [`SystemTime`]s, as
-    /// [`Client::history_range`], on the subscribed connection.
-    pub fn history_range(&mut self, range: Range<SystemTime>, step: Duration, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
-        let (s, e, st) = secs_of(&range, step)?;
-        self.history(s, e, st, names)
-    }
-
-    /// What changed since `cursor`, as [`Client::changes`], on the
-    /// subscribed connection.
-    pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
+    fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
         decode_changes(&self.request(&changes_frame(cursor), resp::CHANGES)?)
     }
 }
@@ -549,7 +790,7 @@ mod tests {
         assert_eq!(r.start, Some(std::time::UNIX_EPOCH + Duration::from_secs(1_797_000_000)));
         let l = c.listening_with(&ListeningRequest::new().env(["A", "B", "A"])).unwrap();
         assert_eq!((l.env, l.listeners[0].env.clone()), (proto::listening::EnvStatus::Sent, Some(vec![("A".to_string(), "x y".to_string())])));
-        let l = c.listening_report_with_timeout(Some(Duration::from_secs(1))).unwrap();
+        let l = c.with_timeout(Some(Duration::from_secs(1))).listening_report().unwrap();
         assert_eq!((l.time, l.env), (6, proto::listening::EnvStatus::NotAsked));
         let (ty, body) = d.request().unwrap();
         assert_eq!((ty, body.as_slice()), (proto::req::PROCS, &[1u8, 10, 0, 0, 0][..]));
@@ -633,20 +874,116 @@ mod tests {
         use crate::testing::FakeDaemon;
         use proto::sensors::{Group, Reading, Sensors, Unit, Value};
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
-        let mut s = Sensors::default();
-        s.t = Some(1_800_000_000);
-        let mut fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0));
-        fan.max = Some(5000.0);
-        s.readings = vec![fan, Reading::new(Group::Battery, "State", Unit::None, Value::Text("charging".into()))];
+        let fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0)).with_max(5000.0);
+        let state = Reading::new(Group::Battery, "State", Unit::None, Value::Text("charging".into()));
+        let s = Sensors::default().with_t(1_800_000_000).with_readings([fan, state]);
         d.sensors(&s).unwrap();
         assert_eq!(c.sensors().unwrap(), s);
         assert_eq!(d.request().unwrap(), (proto::req::SENSORS, vec![]));
         d.frame(resp::SENSORS, b"\xff").unwrap();
         assert!(matches!(c.sensors(), Err(ConnError::Corrupt { what: "sensors answer" })));
+        // bounded: the first readings, and whether there were more
+        d.sensors(&s).unwrap();
+        d.sensors(&s).unwrap();
+        let one = c.sensors_at_most(1).unwrap();
+        assert_eq!((one.readings.len(), one.truncated, one.readings[0].label.as_str()), (1, true, "F0Ac"));
+        let two = c.sensors_at_most(2).unwrap();
+        assert_eq!((two.readings.len(), two.truncated), (2, false));
         d.directory(&[("cpu", 10)]).unwrap();
         let Ok(mut sub) = c.subscribe() else { panic!("subscribed") };
         d.sensors(&s).unwrap();
         assert_eq!(sub.sensors().unwrap().readings[0].fraction(), Some(0.24));
+        d.sensors(&s).unwrap();
+        assert!(sub.with_timeout(None).sensors_at_most(0).unwrap().truncated);
+    }
+
+    /// Every typed request takes a per-call timeout through `with_timeout`,
+    /// on a client and a subscription; the late answer of one that timed
+    /// out is skipped, and the own timeout stays as it was.
+    #[test]
+    fn per_call_timeouts() {
+        use crate::testing::FakeDaemon;
+        let quick = Some(Duration::from_millis(30));
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        c.set_timeout(Some(Duration::from_secs(5)));
+        assert_eq!(c.with_timeout(quick).timeout(), quick);
+        assert!(matches!(c.with_timeout(quick).sensors(), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(quick).jobs(&JobsRequest::new()), Err(ConnError::Timeout)));
+        assert_eq!(c.timeout(), Some(Duration::from_secs(5)));
+        // the two late answers, then this one's
+        d.sensors(&Default::default()).unwrap();
+        d.frame(resp::JOBS, b"{}").unwrap();
+        d.alerts(&proto::alerts::Alerts::default().with_t(5)).unwrap();
+        assert_eq!(c.alerts().unwrap().t, 5);
+        assert_eq!(d.request().unwrap().0, proto::req::SENSORS);
+        assert_eq!(d.request().unwrap(), (proto::req::JOBS, vec![0; 9]));
+        assert_eq!(d.request().unwrap().0, proto::req::ALERTS);
+        // on a subscription: samples that arrive meanwhile are held
+        d.directory(&[("cpu", 10)]).unwrap();
+        let Ok(mut s) = c.subscribe() else { panic!("subscribed") };
+        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
+        d.sample(10, &[Some(1.0)]).unwrap();
+        assert!(matches!(s.with_timeout(quick).processes(SortKey::Cpu, 5), Err(ConnError::Timeout)));
+        d.frame(resp::PROCS, b"sort=cpu\n\n").unwrap();
+        d.sample(11, &[Some(2.0)]).unwrap();
+        d.frame(resp::RELOADED, b"retention raw 7d\n").unwrap();
+        assert_eq!(s.with_timeout(None).reload().unwrap(), "retention raw 7d\n");
+        assert_eq!((s.next().unwrap().time(), s.next().unwrap().time()), (10, 11));
+        assert_eq!(d.request().unwrap().0, proto::req::PROCS);
+        assert_eq!(d.request().unwrap().0, proto::req::RELOAD);
+    }
+
+    /// The requests that had no typed call before (`j`, `k`, `l`) and those
+    /// that were on a client only (`w`, `v`, `u`): the frames they send,
+    /// checked as a daemon checks them, and the answers they read, on a
+    /// client and on a subscription.
+    #[test]
+    fn every_request_is_typed() {
+        use crate::testing::FakeDaemon;
+        let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
+        let mut s = c.subscribe().unwrap();
+        assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
+        let mut res = proto::QueryResult::new(&["cpu"], 1_800_000_000, 1_800_000_060, 30, "job");
+        res.series[0].scale = 10;
+        res.series[0].aggs[0].add_raw(125);
+        d.frame(resp::JOBS, br#"{"live":[],"done":[]}"#).unwrap();
+        d.history(&res).unwrap();
+        d.frame(resp::RELOADED, b"ok\n").unwrap();
+        d.frame(resp::STORAGE, b"now=1800000000\ndata=/d\n").unwrap();
+        d.frame(resp::RELOADED, b"set\n").unwrap();
+        d.alerts(&proto::alerts::Alerts::default().with_t(9)).unwrap();
+        assert_eq!(s.jobs(&JobsRequest::new().finished_since(t).grouped()).unwrap(), r#"{"live":[],"done":[]}"#);
+        let h = s.job_series("L123").unwrap();
+        assert_eq!((h.tier.as_str(), h.find("cpu").unwrap().avg(0)), ("job", Some(12.5)));
+        assert_eq!(s.reload().unwrap(), "ok\n");
+        assert_eq!(s.storage().unwrap().data_dir, "/d");
+        assert_eq!(s.set_storage(&proto::storage::Settings::default()).unwrap(), "set\n");
+        assert_eq!(s.alerts().unwrap().t, 9);
+        let mut want = Vec::new();
+        proto::jobs_frame(&mut want, 1_800_000_000, proto::JOBS_GROUPS);
+        assert_eq!(d.request().unwrap(), (proto::req::JOBS, want[5..].to_vec()));
+        want.clear();
+        proto::job_series_frame(&mut want, "L123");
+        assert_eq!(d.request().unwrap(), (proto::req::JOB_SERIES, want[5..].to_vec()));
+        for ty in [proto::req::RELOAD, proto::req::STORAGE, proto::req::SET_STORAGE, proto::req::ALERTS] {
+            assert_eq!(d.request().unwrap().0, ty);
+        }
+        // the daemon's errors, and a key the protocol cannot carry
+        d.error(proto::err::NO_JOBS).unwrap();
+        assert!(matches!(s.job_series("L1"), Err(ConnError::Server(ServerError::NoJobs))));
+        assert!(matches!(s.job_series(&"k".repeat(65536)), Err(ConnError::Server(ServerError::TooLarge))));
+        d.error(proto::err::LOCAL_ONLY).unwrap();
+        assert!(matches!(s.reload(), Err(ConnError::Server(ServerError::LocalOnly))));
+        // a jobs answer that is not text
+        d.frame(resp::JOBS, b"\xff").unwrap();
+        assert!(matches!(s.jobs(&JobsRequest::new()), Err(ConnError::Corrupt { what: "jobs answer" })));
+        assert_eq!(JobsRequest::new().frame(), {
+            let mut b = Vec::new();
+            proto::jobs_frame(&mut b, 0, 0);
+            b
+        });
     }
 
     #[test]

@@ -66,11 +66,73 @@
 //! grow ([`Subscribe`], [`usage::AgentsRequest`]) are `#[non_exhaustive]`:
 //! a later version may add fields and variants without breaking a build.
 //! Match their enums with a `_` arm, and build them with their
-//! constructors (`new`) or from `Default`, setting the fields. The wire's
+//! constructors (`new`, which takes what has no default) or from
+//! `Default`, then set the rest with their `with_<field>` methods, one per
+//! public field. A text or list field's takes anything that converts
+//! into it (`with_label("F0Ac")`), a number's the number itself, and an
+//! optional field's takes the value (`with_max(5000.0)` sets `max` to
+//! `Some(5000.0)`):
+//!
+//! ```
+//! use bedside_proto::sensors::{Group, Reading, Sensors, Unit, Value};
+//!
+//! let fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0)).with_max(5000.0);
+//! let s = Sensors::default().with_t(1_800_000_000).with_readings([fan]);
+//! assert_eq!(s.readings[0].fraction(), Some(0.24));
+//! ```
+//!
+//! The wire's
 //! fixed values ([`Bucket`], [`LiveTime`]) and the encoder's inputs
 //! ([`QueryResult`], [`Agg`]) are plain structs. [`changes::Cursor`] is
 //! opaque.
 #![warn(missing_docs)]
+
+/// `with_<field>` builders for a non_exhaustive struct with public
+/// fields: `with_fields!(Type { with_x => x: T, with_n => n = u32 } opt {
+/// with_y => y: U, with_m => m = i64 })`. `x: T` takes `impl Into<T>`
+/// (texts, lists); `n = u32` takes the type itself, so that an integer
+/// literal infers it. In `opt`, the field is an `Option` of the type and
+/// is set to `Some`.
+macro_rules! with_fields {
+    ($ty:ident { $($with:ident => $field:ident $sep:tt $fty:ty),* $(,)? } $(opt { $($owith:ident => $ofield:ident $osep:tt $ofty:ty),* $(,)? })?) => {
+        impl $ty {
+            $( with_fields!(@plain $ty, $with, $field $sep $fty); )*
+            $($( with_fields!(@opt $ty, $owith, $ofield $osep $ofty); )*)?
+        }
+    };
+    (@plain $ty:ident, $with:ident, $field:ident : $fty:ty) => {
+        #[doc = concat!("This, with [`", stringify!($field), "`](Self::", stringify!($field), ") set to `v` (to build one in a test or a fake daemon).")]
+        #[must_use]
+        pub fn $with(mut self, v: impl Into<$fty>) -> $ty {
+            self.$field = v.into();
+            self
+        }
+    };
+    (@plain $ty:ident, $with:ident, $field:ident = $fty:ty) => {
+        #[doc = concat!("This, with [`", stringify!($field), "`](Self::", stringify!($field), ") set to `v` (to build one in a test or a fake daemon).")]
+        #[must_use]
+        pub fn $with(mut self, v: $fty) -> $ty {
+            self.$field = v;
+            self
+        }
+    };
+    (@opt $ty:ident, $with:ident, $field:ident : $fty:ty) => {
+        #[doc = concat!("This, with [`", stringify!($field), "`](Self::", stringify!($field), ") set to `Some(v)` (to build one in a test or a fake daemon).")]
+        #[must_use]
+        pub fn $with(mut self, v: impl Into<$fty>) -> $ty {
+            self.$field = Some(v.into());
+            self
+        }
+    };
+    (@opt $ty:ident, $with:ident, $field:ident = $fty:ty) => {
+        #[doc = concat!("This, with [`", stringify!($field), "`](Self::", stringify!($field), ") set to `Some(v)` (to build one in a test or a fake daemon).")]
+        #[must_use]
+        pub fn $with(mut self, v: $fty) -> $ty {
+            self.$field = Some(v);
+            self
+        }
+    };
+}
 
 pub mod alerts;
 pub mod auth;

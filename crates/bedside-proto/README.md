@@ -49,7 +49,8 @@ listening sockets: `listening::parse`, `listening::write`) and `storage`
 `u` request that sets `[retention]` and `[budget]`: `storage::set_frame`,
 `storage::decode_set`) and `sensors` (`n` → `N`: `sensors::parse` gives
 readings with a typed `Group` and `Unit`, a value and the upper bound
-when the host gives one; `sensors::write_row`, `sensors::write`).
+when the host gives one; `sensors::parse_at_most` reads the first rows
+only; `sensors::write_row`, `sensors::write`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):
@@ -73,7 +74,11 @@ The decoded answers (`events::Event`, `alerts::Alert`,
 `listening::Listener`, `RFrame`, ...) and the requests that may grow
 (`Subscribe`, `usage::AgentsRequest`) are `#[non_exhaustive]`, so that a
 later version can add fields and variants without breaking a build:
-build them with their `new` or from `Default`, setting the fields. The
+build them with their `new` or from `Default`, then their
+`with_<field>` methods, one per public field (a text takes anything that
+converts into it, an optional field the value itself:
+`sensors::Reading::new(..).with_max(5000.0)`,
+`events::Job::default().with_label("build").with_lease("L7")`). The
 wire's fixed values (`Bucket`, `LiveTime`) are plain structs, and
 `changes::Cursor` is opaque (`from_bytes`, `as_bytes`, or its text).
 

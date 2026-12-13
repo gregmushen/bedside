@@ -198,6 +198,35 @@ impl FakeDaemon {
         self.frame(resp::SENSORS, text.as_bytes())
     }
 
+    /// Send a listening-sockets answer (`T`) of `l`, as for a `t` request
+    /// ([`Client::listening`]).
+    pub fn listening(&mut self, l: &proto::listening::Listening) -> io::Result<()> {
+        let mut text = String::new();
+        proto::listening::write(&mut text, l);
+        self.frame(resp::LISTENING, text.as_bytes())
+    }
+
+    /// Send an alerts answer (`W`) of `a`, as for a `w` request
+    /// ([`Client::alerts`]).
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::{Alert, Alerts, proto::alerts::State};
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// let hot = Alert::default().with_state(State::Active).with_rule("hot").with_subject("cpu").with_since(1_800_000_000).with_value(97.5);
+    /// daemon.alerts(&Alerts::default().with_t(1_800_000_060).with_list([hot])).unwrap();
+    /// let got = client.alerts().unwrap();
+    /// assert_eq!(got.active().next().map(|a| a.value), Some(Some(97.5)));
+    /// ```
+    pub fn alerts(&mut self, a: &proto::alerts::Alerts) -> io::Result<()> {
+        let mut text = format!("t={}\n", a.t);
+        for x in &a.list {
+            proto::alerts::write_line(&mut text, x);
+        }
+        self.frame(resp::ALERTS, text.as_bytes())
+    }
+
     /// Send an error answer (`E`): one of [`proto::err`], or any name.
     pub fn error(&mut self, name: &str) -> io::Result<()> {
         self.frame(resp::ERR, name.as_bytes())
@@ -211,8 +240,8 @@ impl FakeDaemon {
     /// decoders ([`proto::check_request`]): a request a daemon would refuse
     /// (a payload that is not the request's fields, a query out of range,
     /// a type no daemon knows) is answered with the `E` a daemon sends (one
-    /// over [`proto::MAX_REQUEST`] by closing the connection, as a daemon
-    /// does), and
+    /// over [`proto::MAX_REQUEST`] by closing the connection as soon as its
+    /// length is in, unread, as a daemon does), and
     /// returned as an `InvalidData` error whose inner error is a
     /// [`RejectedRequest`], so a test of a client that sends a malformed
     /// request fails here rather than against a real daemon.
@@ -237,14 +266,7 @@ impl FakeDaemon {
 
     /// [`FakeDaemon::request`], waiting up to `timeout` (None: no limit).
     pub fn request_timeout(&mut self, timeout: Option<Duration>) -> io::Result<(u8, Vec<u8>)> {
-        let (ty, payload) = self.raw_request_timeout(timeout)?;
-        // a daemon reads no request over MAX_REQUEST: it closes the
-        // connection
-        if 1 + payload.len() > proto::MAX_REQUEST as usize {
-            self.close()?;
-            let error = proto::err::TOO_LARGE;
-            return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload, error }));
-        }
+        let (ty, payload) = self.read_request(timeout, Some(proto::MAX_REQUEST as usize))?;
         if let Err(error) = proto::check_request(ty, &payload) {
             self.error(error)?;
             return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload, error }));
@@ -262,16 +284,42 @@ impl FakeDaemon {
     /// [`FakeDaemon::raw_request`], waiting up to `timeout` (None: no
     /// limit).
     pub fn raw_request_timeout(&mut self, timeout: Option<Duration>) -> io::Result<(u8, Vec<u8>)> {
+        self.read_request(timeout, None)
+    }
+
+    /// The next request; one whose length is over `limit` is not read: as
+    /// a daemon does, the connection is closed as soon as the length is in
+    /// (both ways, so a client still sending it fails rather than blocks).
+    fn read_request(&mut self, timeout: Option<Duration>, limit: Option<usize>) -> io::Result<(u8, Vec<u8>)> {
         loop {
+            self.refuse_oversized(limit)?;
             if let Some(f) = self.conn.poll_frame().map_err(io::Error::from)? {
                 return Ok(f);
             }
-            match self.conn.fill(timeout).map_err(io::Error::from)? {
+            // (a length over the frame limit fails `fill` itself: it is
+            // refused as one over `limit`, not passed on as that error)
+            let filled = self.conn.fill(timeout);
+            self.refuse_oversized(limit)?;
+            match filled.map_err(io::Error::from)? {
                 Fill::Ready => {}
                 Fill::Eof => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Fill::WouldBlock => return Err(io::Error::from(io::ErrorKind::TimedOut)),
             }
         }
+    }
+
+    /// Close the connection both ways when the request arriving claims a
+    /// length over `limit`, and say why.
+    fn refuse_oversized(&mut self, limit: Option<usize>) -> io::Result<()> {
+        if let (Some(n), Some(max)) = (self.conn.head_len(), limit)
+            && n > max
+        {
+            let ty = self.conn.partial_type().unwrap_or(0);
+            self.conn.stream().shutdown_both()?;
+            let error = proto::err::TOO_LARGE;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload: Vec::new(), error }));
+        }
+        Ok(())
     }
 
     /// Answer requests in a thread of its own until the client is gone:
@@ -315,7 +363,9 @@ pub struct RejectedRequest {
     /// the error a daemon answers it with ([`proto::err`]), which the fake
     /// daemon sent; [`proto::err::TOO_LARGE`] for a request over
     /// [`proto::MAX_REQUEST`], which a daemon answers by closing the
-    /// connection (and so did the fake daemon)
+    /// connection once it has read the length (and so did the fake daemon:
+    /// then `payload` is empty, as it was not read, and `ty` is 0 if the
+    /// type byte had not arrived)
     pub error: &'static str,
 }
 
@@ -419,16 +469,37 @@ mod tests {
         assert!(matches!(c.request(&twice, resp::JOBS), Err(ConnError::Server(crate::ServerError::Corrupt))));
         let e = h.join().unwrap().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
-        // over MAX_REQUEST: the connection is closed, as a daemon does
+        // over MAX_REQUEST: the connection is closed as soon as the length
+        // is in, unread, as a daemon does: the client's send ends (fails or
+        // is discarded, by platform) rather than blocks on a daemon that no
+        // longer reads
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         let mut big = Vec::new();
-        proto::frame(&mut big, req::INFO, &vec![0; proto::MAX_REQUEST as usize]);
-        let h = std::thread::spawn(move || c.conn().send(&big).map(|_| c));
+        proto::frame(&mut big, req::INFO, &vec![0; 4 * proto::MAX_REQUEST as usize]);
+        let h = std::thread::spawn(move || {
+            let sent = c.conn().send(&big);
+            (sent, c)
+        });
+        let e = d.request().unwrap_err();
+        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+        assert_eq!((r.error, r.payload.len()), (proto::err::TOO_LARGE, 0));
+        let (_, mut c) = h.join().unwrap();
+        assert!(c.info().is_err());
+        // the length alone is enough
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        c.conn().send(&(proto::MAX_REQUEST + 1).to_le_bytes()).unwrap();
+        let e = d.request().unwrap_err();
+        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+        assert_eq!((r.ty, r.error), (0, proto::err::TOO_LARGE));
+        assert!(c.info().is_err());
+        // a length over the frame limit too, which the connection itself
+        // refuses to buffer
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        c.conn().send(&(proto::MAX_FRAME + 1).to_le_bytes()).unwrap();
         let e = d.request().unwrap_err();
         let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
         assert_eq!(r.error, proto::err::TOO_LARGE);
-        let mut c = h.join().unwrap().unwrap();
-        assert!(c.info().unwrap_err().is_closed());
+        assert!(c.info().is_err());
         // raw_request takes it as it is
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         c.conn().send(&b).unwrap();
@@ -474,12 +545,24 @@ mod tests {
         d.sample(9, &[Some(1.0)]).unwrap();
         let Ok(mut s) = c.subscribe_events() else { panic!("subscribed") };
         assert_eq!(s.next().unwrap().cpu(), Some(1.0));
-        let got: Vec<EventKind> = s.events().unwrap().into_iter().map(|e| e.kind).collect();
+        let got = s.drain_events().unwrap();
+        assert_eq!((got.dropped, got.malformed_dropped), (2, 0));
+        let bad = got.malformed;
+        let got: Vec<EventKind> = got.events.into_iter().map(|e| e.kind).collect();
         assert_eq!(got, [EventKind::Unknown("disk.full".into()), EventKind::Resync { dropped: 2 }]);
-        let bad = s.malformed_events().unwrap();
         assert_eq!(bad.iter().map(|m| m.why).collect::<Vec<_>>(), ["bad dropped", "an events frame without its t= header, or not UTF-8"]);
         assert_eq!(bad[0].line, "ev=resync\tdropped=x");
-        assert!(s.malformed_events().unwrap().is_empty());
+        assert!(s.drain_events().unwrap().is_empty());
+        // past MAX_MALFORMED, in a frame and across frames: counted
+        let many: String = (0..crate::MAX_MALFORMED + 6).map(|i| format!("ev=resync\tdropped=x{i}\n")).collect();
+        d.frame(resp::EVENTS, format!("t=9000\n{many}").as_bytes()).unwrap();
+        d.frame(resp::EVENTS, b"t=9001\nev=resync\tdropped=y\n").unwrap();
+        d.events(9_002, &[EventKind::Resync { dropped: 3 }, EventKind::Resync { dropped: 4 }]).unwrap();
+        d.sample(10, &[Some(2.0)]).unwrap();
+        assert_eq!(s.next().unwrap().cpu(), Some(2.0));
+        let got = s.drain_events().unwrap();
+        assert_eq!((got.events.len(), got.dropped, got.malformed.len(), got.malformed_dropped), (2, 7, crate::MAX_MALFORMED, 7));
+        assert_eq!(got.malformed.last().unwrap().line, "ev=resync\tdropped=y");
     }
 
     #[test]
