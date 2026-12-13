@@ -872,7 +872,7 @@ Sources:
 - **Linux**: every hwmon `temp*/fan*/in*/curr*/power*_input` (power
   `_average` when there is no `_input`), labelled `<chip> <label>` (nvme and
   drivetemp chips by their device); readings outside plausible ranges (0,
-  −273 °C) are dropped. RAPL package/core power, NVIDIA temperature/fan/power
+  −273 °C) are dropped. RAPL package and core or DRAM power, NVIDIA temperature/fan/power
   (NVML), AMD APU power, and the first `power_supply` of type Battery (charge,
   state, health, cycles, power, voltage, current, temperature, time left).
   On Jetson AGX Orin, the three INA3221 module inputs also appear in
@@ -1144,7 +1144,8 @@ bucket of its first response that day), so `sessions` summed over another
 zone's day can differ by a session from that zone's own count.
 
 `bedside_proto::usage` (crates/bedside-proto) is the request's encoder
-and decoder.
+and decoder; `bedside_proto::agents` reads the `G` answer into types
+(and `bedside_proto::jobs` the `J` answer).
 
 ## Info keys
 
@@ -1286,7 +1287,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.module.gpu_soc`, `p.module.cpu_cv`, `p.module.5v` | W | 10 | INA3221 VDD_GPU_SOC, VDD_CPU_CV and VIN_SYS_5V0 respectively (mV × mA / 10⁶) |
 | `p.pkg`, `p.core` | W | 10 | RAPL package / cores |
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
-| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages) |
+| `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages). On Linux, `p.dram` is RAPL DRAM power. |
 | `p.sys` | W | 10 | whole Mac, battery controller |
 | `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
@@ -1357,9 +1358,12 @@ target in the same answer, else the answer's source address; a missing
 `bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
 stdout, one line each way:
 
-- each request line (bedside sends `z\n`) → `<pkg_uj> <core_uj> <pkg_max_uj>
-  <core_max_uj>\n`, `-` for an unavailable field;
+- each request line (bedside sends `z\n`) → `<pkg_uj> <child_uj> <pkg_max_uj>
+  <child_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 Counters are the raw `energy_uj` values of `intel-rapl:0` and `intel-rapl:0:0`
 (AMD exposes the same powercap names); they wrap at `max_energy_range_uj`.
+The Linux collector reads the second zone’s `name` for both direct and helper
+reads. It publishes `core` as `p.core` and `dram` as `p.dram`. An unknown or
+unreadable name leaves only `p.pkg` from RAPL.

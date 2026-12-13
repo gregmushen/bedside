@@ -134,12 +134,15 @@ macro_rules! with_fields {
     };
 }
 
+pub mod agents;
 pub mod alerts;
 pub mod auth;
 pub mod changes;
 pub mod codec;
 pub mod events;
 pub mod info;
+pub mod jobs;
+pub mod json;
 pub mod listening;
 pub mod procs;
 pub mod query;

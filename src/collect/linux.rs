@@ -207,9 +207,31 @@ struct Ids {
     arc: u32,
     archit: u32,
     pkg: u32,
-    core: u32,
+    rapl_child: Option<(u32, &'static str)>,
     procs: u32,
     ag: [u32; 3],
+}
+
+impl Ids {
+    // Both direct reads and the four-field helper use the first child of
+    // intel-rapl:0. On Xeon D-1541 that is DRAM, not the CPU cores.
+    fn add_rapl(&mut self, reg: &mut Registry, child: Option<&str>) {
+        self.pkg = reg.add("p.pkg", 10);
+        self.rapl_child = match child {
+            Some("core") => Some((reg.add("p.core", 10), "CPU cores")),
+            Some("dram") => Some((reg.add("p.dram", 10), "DRAM")),
+            _ => None,
+        };
+    }
+
+    fn sample_rapl(&self, s: &mut Sample, watts: [Option<f64>; 2]) {
+        if let Some(v) = watts[0] {
+            s.set_f(self.pkg, 10, v);
+        }
+        if let (Some((id, _)), Some(v)) = (self.rapl_child, watts[1]) {
+            s.set_f(id, 10, v);
+        }
+    }
 }
 
 pub struct Linux {
@@ -491,8 +513,8 @@ impl Linux {
     }
 
     fn add_rapl(&mut self, reg: &mut Registry) {
-        self.id.pkg = reg.add("p.pkg", 10);
-        self.id.core = reg.add("p.core", 10);
+        let child = super::rapl::child_name();
+        self.id.add_rapl(reg, child.as_deref());
     }
 
     fn register_fixed(&mut self, r: &mut Registry) {
@@ -710,7 +732,9 @@ impl Linux {
         }
         if self.rapl.mode != Mode::None {
             sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
-            sensors::write_row(out, "cpu", "CPU cores", "W", sval(self.id.core), None);
+            if let Some((id, label)) = self.id.rapl_child {
+                sensors::write_row(out, "cpu", label, "W", sval(id), None);
+            }
         }
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
@@ -1005,12 +1029,7 @@ impl Linux {
 
         if self.rapl.mode != Mode::None {
             let w = self.rapl.watts(now_ns);
-            if let Some(v) = w[0] {
-                s.set_f(self.id.pkg, 10, v);
-            }
-            if let Some(v) = w[1] {
-                s.set_f(self.id.core, 10, v);
-            }
+            self.id.sample_rapl(s, w);
             self.shared.pkg_w = w[0];
         } else {
             self.shared.pkg_w = None;
@@ -1437,6 +1456,25 @@ const _: () = assert!(nvml::MAX_DEVS == super::MAX_GPUS);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rapl_child_follows_powercap_name() {
+        for (name, expected) in [(Some("dram"), Some(("p.dram", "DRAM"))), (Some("core"), Some(("p.core", "CPU cores"))), (Some("uncore"), None), (None, None)]
+        {
+            let mut reg = Registry::new();
+            let mut ids = Ids::default();
+            ids.add_rapl(&mut reg, name);
+            let mut s = Sample::new();
+            s.reset(reg.count(), sys::now());
+            ids.sample_rapl(&mut s, [Some(21.5), Some(3.2)]);
+            assert_eq!(s.get(reg.find("p.pkg").unwrap()), 215);
+            assert_eq!(ids.rapl_child.map(|(_, label)| label), expected.map(|(_, label)| label));
+            for series in ["p.core", "p.dram"] {
+                let want = expected.is_some_and(|(key, _)| key == series);
+                assert_eq!(reg.find(series).map(|id| s.get(id)), want.then_some(32));
+            }
+        }
+    }
 
     fn put(root: &Path, p: &str, body: &str) {
         let path = root.join(p);

@@ -1302,43 +1302,40 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
     };
     // the reply comes from the socket or the network: anything but an
     // object is Corrupt
-    let v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
-    if !matches!(v, json::Value::Obj(_)) {
-        return Err(crate::codec::Corrupt.into());
-    }
+    let v = crate::proto::jobs::parse(text.as_bytes()).map_err(io::Error::from)?;
     let mut rows: Vec<JobRow> = Vec::new();
     let now = sys::now() as f64;
-    for part in ["live", "done"] {
-        let Some(arr) = v.get(part).and_then(json::Value::as_arr) else { continue };
-        for m in arr.iter().filter(|o| matches!(o, json::Value::Obj(_))) {
-            let num = |k: &str| m.num_of(k).unwrap_or(0.0);
-            let key = m.str_of(key_field.unwrap_or("lease"));
-            let idx = match key_field.and_then(|_| rows.iter().position(|r| r.key == key)) {
-                Some(i) => i,
-                None => {
-                    let label = m.str_of("label");
-                    let k = if key_field.is_none() && !label.is_empty() { label } else { key };
-                    rows.push(JobRow { key: k.to_string(), ..Default::default() });
-                    rows.len() - 1
-                }
-            };
-            let r = &mut rows[idx];
-            let wall = num("wall");
-            r.count += 1;
-            if part == "live" {
-                r.live += 1;
+    for (live, m) in v.live.iter().map(|m| (true, m)).chain(v.done.iter().map(|m| (false, m))) {
+        let key = match key_field {
+            Some("label") => m.label.as_str(),
+            Some("as") => m.requester.as_str(),
+            Some(_) => m.repo.as_str(),
+            None => m.lease.as_str(),
+        };
+        let idx = match key_field.and_then(|_| rows.iter().position(|r| r.key == key)) {
+            Some(i) => i,
+            None => {
+                let k = if key_field.is_none() && !m.label.is_empty() { m.label.as_str() } else { key };
+                rows.push(JobRow { key: k.to_string(), ..Default::default() });
+                rows.len() - 1
             }
-            r.wall += wall;
-            r.res_core_s += num("res_cores") * wall;
-            r.used_core_s += num("cores_avg") * wall;
-            r.p95_max = r.p95_max.max(num("cores_p95"));
-            r.mem_peak = r.mem_peak.max(num("mem_peak"));
-            r.res_mem = r.res_mem.max(num("res_mem"));
-            r.vram_peak = r.vram_peak.max(num("vram_peak"));
-            r.gpu_s += num("gpu_active_s");
-            r.wh += num("e_wh");
-            r.last_end = r.last_end.max(if m.get("end").is_some() { num("end") } else { now });
+        };
+        let r = &mut rows[idx];
+        let wall = m.wall;
+        r.count += 1;
+        if live {
+            r.live += 1;
         }
+        r.wall += wall;
+        r.res_core_s += m.res_cores * wall;
+        r.used_core_s += m.cores_avg * wall;
+        r.p95_max = r.p95_max.max(m.cores_p95);
+        r.mem_peak = r.mem_peak.max(m.mem_peak as f64);
+        r.res_mem = r.res_mem.max(m.res_mem as f64);
+        r.vram_peak = r.vram_peak.max(m.vram_peak.unwrap_or(0) as f64);
+        r.gpu_s += m.gpu_active_s.unwrap_or(0.0);
+        r.wh += m.e_wh;
+        r.last_end = r.last_end.max(m.end.map_or(now, |e| e as f64));
     }
     rows.sort_by(|x, y| y.wh.total_cmp(&x.wh));
     let price = src.num("price_per_kwh");

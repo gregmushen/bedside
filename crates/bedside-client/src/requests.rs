@@ -260,11 +260,6 @@ fn empty(ty: u8) -> Vec<u8> {
     b
 }
 
-/// The JSON text of a `G` or `J` answer.
-fn json_text(p: Vec<u8>, what: &'static str) -> Result<String, ConnError> {
-    String::from_utf8(p).map_err(|_| ConnError::corrupt(what))
-}
-
 /// A `C` payload, or Corrupt.
 fn decode_history(p: &[u8]) -> Result<RFrame, ConnError> {
     proto::decode_history(p).map_err(|_| ConnError::corrupt("history answer"))
@@ -338,6 +333,34 @@ fn no_pids() -> Processes {
 /// same typed requests as they do, and [`Timed::request`] for the rest.
 /// The timeout is the same kind as theirs: how long the answer may take to
 /// start arriving or stall once it has (None: no limit).
+///
+/// Its typed calls are methods of one `Timed<'a>` (the lifetime is the
+/// type's, which Rust fixes where the method is named), so
+/// `Timed::alerts` as a function value takes that one lifetime only, and
+/// does not fit where a function of any `&mut Timed<'_>` is wanted (a
+/// `for<'a> FnOnce(&mut Timed<'a>)` bound). Pass a closure there:
+/// `|t: &mut Timed<'_>| t.alerts()`. [`Client`]'s and [`Subscription`]'s
+/// own calls (`Client::alerts`) have no such lifetime, and pass as they
+/// are.
+///
+/// ```no_run
+/// use bedside_client::{Client, ConnError, Timed};
+/// use std::time::Duration;
+///
+/// fn patiently<R>(c: &mut Client, call: impl FnOnce(&mut Timed<'_>) -> Result<R, ConnError>) -> Result<R, ConnError> {
+///     call(&mut c.with_timeout(Some(Duration::from_secs(30))))
+/// }
+/// # fn main() -> Result<(), ConnError> {
+/// let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
+/// // patiently(&mut c, Timed::alerts) does not compile; a closure does
+/// let alerts = patiently(&mut c, |t| t.alerts())?;
+/// // a client's own call passes as it is
+/// let call: fn(&mut Client) -> Result<_, ConnError> = Client::alerts;
+/// let again = call(&mut c)?;
+/// # let _ = (alerts, again);
+/// # Ok(())
+/// # }
+/// ```
 ///
 /// ```no_run
 /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -483,10 +506,15 @@ typed_requests! {
         self.history(s, e, st, names)
     }
 
-    /// The jobs (`j` → `J`): the `J` answer's JSON text (docs/PROTOCOL.md,
-    /// "`J` objects"), live jobs and, as `req` asks, the finished ones
-    /// listed or grouped by label. A daemon with job tracking off answers
-    /// with no jobs; [`Info::tracks_jobs`] tells beforehand.
+    /// The jobs (`j` → `J`; docs/PROTOCOL.md, "`J` objects",
+    /// [`proto::jobs`]): the running jobs and, as `req` asks, the finished
+    /// ones listed ([`Jobs::done`](proto::jobs::Jobs::done)) or summed by
+    /// label ([`Jobs::groups`](proto::jobs::Jobs::groups)). A daemon with
+    /// job tracking off answers with no jobs; [`Info::tracks_jobs`] tells
+    /// beforehand. An answer that is not a JSON object is
+    /// [`ConnError::Corrupt`]; the JSON text itself, as the daemon sent
+    /// it, is [`Client::request`]'s with [`JobsRequest::frame`] and
+    /// [`resp::JOBS`].
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -494,13 +522,15 @@ typed_requests! {
     /// use std::time::{Duration, SystemTime};
     /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
     /// let day = SystemTime::now() - Duration::from_secs(86400);
-    /// let json = c.jobs(&JobsRequest::new().finished_since(day))?;
-    /// # let _ = json;
+    /// let jobs = c.jobs(&JobsRequest::new().finished_since(day))?;
+    /// for j in jobs.live.iter().chain(&jobs.done) {
+    ///     println!("{} {} {:.1} Wh, cores now {:?}", j.lease, j.label, j.e_wh, j.now("cpu"));
+    /// }
     /// # Ok(())
     /// # }
     /// ```
-    fn jobs(&mut self, req: &JobsRequest) -> Result<String, ConnError> {
-        json_text(self.request(&req.frame(), resp::JOBS)?, "jobs answer")
+    fn jobs(&mut self, req: &JobsRequest) -> Result<proto::jobs::Jobs, ConnError> {
+        proto::jobs::parse(&self.request(&req.frame(), resp::JOBS)?).map_err(|_| ConnError::corrupt("jobs answer"))
     }
 
     /// One job's series (`k` → `C`, tier `job`), by its lease id (`L123`)
@@ -597,12 +627,33 @@ typed_requests! {
         proto::sensors::parse_at_most(&p, max).map_err(|_| ConnError::corrupt("sensors answer"))
     }
 
-    /// The host's coding agents (`g` → `G`): the answer's JSON text
-    /// (docs/PROTOCOL.md, "`G` object"). A daemon with agent tracking off
-    /// answers [`ServerError::NoAgents`]; [`Info::serves_agents`] tells
-    /// beforehand.
-    fn agents(&mut self, req: &AgentsRequest) -> Result<String, ConnError> {
-        json_text(self.request(&req.frame(), resp::AGENTS)?, "agents answer")
+    /// The host's coding agents (`g` → `G`; docs/PROTOCOL.md, "`G`
+    /// object", [`proto::agents`]): the sessions running, token totals
+    /// per kind (today, per period, per day, per range, as `req` asks),
+    /// plan limits and the host's tokens per minute. A daemon with agent
+    /// tracking off answers [`ServerError::NoAgents`];
+    /// [`Info::serves_agents`] tells beforehand. An answer that is not a
+    /// JSON object is [`ConnError::Corrupt`]; the JSON text itself is
+    /// [`Client::request`]'s with [`AgentsRequest::frame`] and
+    /// [`resp::AGENTS`].
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::AgentsRequest;
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let a = c.agents(&AgentsRequest::new().periods(None))?;
+    /// for s in a.working() {
+    ///     println!("{} {} {} tok/min, ${:.2}", s.kind, s.model, s.tok_min, s.cost.unwrap_or(0.0));
+    /// }
+    /// for p in &a.periods {
+    ///     let cost: f64 = p.kinds.iter().filter_map(|k| k.cost).sum();
+    ///     println!("{}: ${cost:.2}", p.name);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    fn agents(&mut self, req: &AgentsRequest) -> Result<proto::agents::Agents, ConnError> {
+        proto::agents::parse(&self.request(&req.frame(), resp::AGENTS)?).map_err(|_| ConnError::corrupt("agents answer"))
     }
 
     /// The daemon's active alerts and its recent cleared ones (`w` → `W`;
@@ -954,7 +1005,7 @@ mod tests {
         d.frame(resp::STORAGE, b"now=1800000000\ndata=/d\n").unwrap();
         d.frame(resp::RELOADED, b"set\n").unwrap();
         d.alerts(&proto::alerts::Alerts::default().with_t(9)).unwrap();
-        assert_eq!(s.jobs(&JobsRequest::new().finished_since(t).grouped()).unwrap(), r#"{"live":[],"done":[]}"#);
+        assert_eq!(s.jobs(&JobsRequest::new().finished_since(t).grouped()).unwrap(), proto::jobs::Jobs::default());
         let h = s.job_series("L123").unwrap();
         assert_eq!((h.tier.as_str(), h.find("cpu").unwrap().avg(0)), ("job", Some(12.5)));
         assert_eq!(s.reload().unwrap(), "ok\n");

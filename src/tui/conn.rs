@@ -27,7 +27,7 @@ pub(super) struct HostCache {
     h_rx: Hist,
     h_tx: Hist,
     jobs: jobsview::Feed,
-    agents: Vec<u8>,
+    agents: Option<crate::proto::agents::Agents>,
     panels: panels::PanelData,
 }
 
@@ -53,7 +53,7 @@ impl<'c> State<'c> {
             h_rx: self.h_rx.clone(),
             h_tx: self.h_tx.clone(),
             jobs: std::mem::take(&mut self.jobs.feed),
-            agents: std::mem::take(&mut self.agents.raw),
+            agents: self.agents.answer.take(),
             panels: self.pv.take_data(),
         }));
     }
@@ -80,8 +80,8 @@ impl<'c> State<'c> {
         if hc.jobs.have() {
             self.jobs.restore(hc.jobs, hc.saved);
         }
-        if !hc.agents.is_empty() {
-            self.agents.restore(&hc.agents, hc.saved);
+        if let Some(a) = hc.agents {
+            self.agents.restore(a, hc.saved);
         }
         self.pv.restore_data(hc.panels);
         Some(hc.saved)

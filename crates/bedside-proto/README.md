@@ -50,7 +50,11 @@ listening sockets: `listening::parse`, `listening::write`) and `storage`
 `storage::decode_set`) and `sensors` (`n` → `N`: `sensors::parse` gives
 readings with a typed `Group` and `Unit`, a value and the upper bound
 when the host gives one; `sensors::parse_at_most` reads the first rows
-only; `sensors::write_row`, `sensors::write`).
+only; `sensors::write_row`, `sensors::write`), and `procs` (`p` → `P`:
+`procs::parse`, `procs::write`). The two JSON answers read into types
+too: `agents` (`g` → `G`, the coding agents: `agents::parse`,
+`agents::write`) and `jobs` (`j` → `J`: `jobs::parse`, `jobs::write`),
+with `json`, a small strict JSON reader and writer, under them.
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):

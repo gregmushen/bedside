@@ -3300,7 +3300,7 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     println!(
         "live request: {} us CPU, {} sessions listed",
         (sys::thread_cpu_ns() - c3) / 1000,
-        json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0)
+        crate::proto::agents::parse(js.as_bytes()).map_or(0, |a| a.live.len())
     );
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

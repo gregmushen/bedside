@@ -9,8 +9,8 @@ use super::anon::Kind;
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, SBuf, more_tag, pct_color, sf, ulen, watts_str};
-use crate::json::{self, Value};
 use crate::proto::Conn;
+use crate::proto::jobs::{Job, JobGroup};
 use crate::sys;
 
 const MAX_ROWS: usize = 48;
@@ -93,55 +93,50 @@ struct Row {
 }
 
 impl Row {
-    fn from_json(o: &Value) -> Row {
-        let n = |k: &str| o.num_of(k).unwrap_or(0.0);
+    fn from_job(o: &Job) -> Row {
         let mut r = Row {
-            lease: o.str_of("lease").into(),
-            unit: o.str_of("unit").into(),
-            start: n("start"),
-            label: o.str_of("label").into(),
-            who: o.str_of("as").into(),
-            agent_kind: o.str_of("agent_kind").into(),
-            agent_session: o.str_of("agent_session").into(),
-            wall: n("wall"),
-            res_cores: n("res_cores"),
-            res_mem: n("res_mem"),
-            cores_avg: n("cores_avg"),
-            cores_p95: n("cores_p95"),
-            mem_peak: n("mem_peak"),
-            vram_peak: n("vram_peak"),
-            gpu_s: n("gpu_active_s"),
-            e_wh: n("e_wh"),
-            end: n("end"),
+            lease: o.lease.clone(),
+            unit: o.unit.clone(),
+            start: o.start as f64,
+            label: o.label.clone(),
+            who: o.requester.clone(),
+            agent_kind: o.agent_kind.clone().unwrap_or_default(),
+            agent_session: o.agent_session.clone().unwrap_or_default(),
+            wall: o.wall,
+            res_cores: o.res_cores,
+            res_mem: o.res_mem as f64,
+            cores_avg: o.cores_avg,
+            cores_p95: o.cores_p95,
+            mem_peak: o.mem_peak as f64,
+            vram_peak: o.vram_peak.unwrap_or(0) as f64,
+            gpu_s: o.gpu_active_s.unwrap_or(0.0),
+            e_wh: o.e_wh,
+            end: o.end.unwrap_or(0) as f64,
             spark: vec![None; 60],
-            repo: o.str_of("repo").into(),
-            locks: o.str_of("locks").into(),
-            user_s: n("cpu_user_s"),
-            sys_s: n("cpu_sys_s"),
-            cores_max: n("cores_max"),
-            mem_avg: n("mem_avg"),
-            io_r: n("io_r"),
-            io_w: n("io_w"),
-            psi_s: [o.num_of("psi_cpu_s"), o.num_of("psi_mem_s"), o.num_of("psi_io_s")],
-            e_cpu_wh: n("e_cpu_wh"),
-            e_gpu_wh: n("e_gpu_wh"),
-            sm_avg: o.num_of("sm_avg"),
+            repo: o.repo.clone(),
+            locks: o.locks.join(","),
+            user_s: o.cpu_user_s,
+            sys_s: o.cpu_sys_s,
+            cores_max: o.cores_max,
+            mem_avg: o.mem_avg as f64,
+            io_r: o.io_r as f64,
+            io_w: o.io_w as f64,
+            psi_s: [o.psi_cpu_s, o.psi_mem_s, o.psi_io_s],
+            e_cpu_wh: o.e_cpu_wh,
+            e_gpu_wh: o.e_gpu_wh,
+            sm_avg: o.sm_avg,
             ..Row::default()
         };
-        if let Some(now) = o.get("now").filter(|v| matches!(v, Value::Obj(_))) {
-            r.cores_now = now.num_of("cpu");
-            r.mem_now = now.num_of("mem");
-            r.vram = now.num_of("vram");
-            r.sm = now.num_of("sm");
-            r.watts = now.num_of("w");
-            for (slot, name) in r.now.iter_mut().zip(SERIES) {
-                *slot = now.num_of(name);
-            }
+        r.cores_now = o.now("cpu");
+        r.mem_now = o.now("mem");
+        r.vram = o.now("vram");
+        r.sm = o.now("sm");
+        r.watts = o.now("w");
+        for (slot, name) in r.now.iter_mut().zip(SERIES) {
+            *slot = o.now(name);
         }
-        if let Some(sp) = o.get("spark").and_then(Value::as_arr) {
-            for (slot, e) in r.spark.iter_mut().zip(sp) {
-                *slot = e.as_f64().map(|f| f as f32);
-            }
+        for (slot, e) in r.spark.iter_mut().zip(&o.spark) {
+            *slot = e.map(|f| f as f32);
         }
         r
     }
@@ -254,19 +249,18 @@ struct Group {
 }
 
 impl Group {
-    fn from_json(o: &Value) -> Group {
-        let n = |k: &str| o.num_of(k).unwrap_or(0.0);
+    fn from_group(o: &JobGroup) -> Group {
         Group {
-            label: o.str_of("label").to_string(),
-            jobs: n("jobs"),
-            wall: n("wall_s"),
-            used_core_h: n("used_core_h"),
-            res_core_h: n("res_core_h"),
-            p95: n("cores_p95_max"),
-            mem_peak: n("mem_peak"),
-            vram_peak: n("vram_peak"),
-            gpu_h: n("gpu_h"),
-            wh: n("wh"),
+            label: o.label.clone(),
+            jobs: o.jobs as f64,
+            wall: o.wall_s,
+            used_core_h: o.used_core_h,
+            res_core_h: o.res_core_h,
+            p95: o.cores_p95_max,
+            mem_peak: o.mem_peak as f64,
+            vram_peak: o.vram_peak as f64,
+            gpu_h: o.gpu_h,
+            wh: o.wh,
             ..Group::default()
         }
     }
@@ -348,21 +342,21 @@ impl Feed {
     /// added (a job already held is kept once), those older than 24 h
     /// dropped. False when the answer does not parse (nothing changes).
     pub fn merge(&mut self, payload: &[u8], now: i64) -> bool {
-        let Some(val) = parse_obj(payload) else {
+        let Ok(val) = crate::proto::jobs::parse(payload) else {
             return false;
         };
-        self.no_agent_coord = matches!(val.get("agent_coord"), Some(Value::Bool(false)));
+        self.no_agent_coord = !val.agent_coord;
         // a `JOBS_GROUPS` answer: the running jobs and the totals by label
-        if let Some(g) = val.get("groups").and_then(Value::as_arr) {
-            self.groups = g.iter().filter(|o| matches!(o, Value::Obj(_))).map(Group::from_json).collect();
-            self.groups_from = val.num_of("from").unwrap_or(1.0) as i64;
-            self.groups_more = val.num_of("groups_more").unwrap_or(0.0);
-            self.oldest = val.num_of("oldest").unwrap_or(0.0) as i64;
+        if let Some(g) = &val.groups {
+            self.groups = g.iter().map(Group::from_group).collect();
+            self.groups_from = val.from.unwrap_or(1);
+            self.groups_more = val.groups_more as f64;
+            self.oldest = val.oldest.unwrap_or(0);
         }
-        self.live_n = val.get("live").and_then(Value::as_arr).map_or(0, |a| a.iter().filter(|o| matches!(o, Value::Obj(_))).count());
-        self.live = rows(val.get("live"), MAX_ROWS);
+        self.live_n = val.live.len();
+        self.live = val.live.iter().take(MAX_ROWS).map(Row::from_job).collect();
         self.live.sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
-        self.done.extend(rows(val.get("done"), usize::MAX));
+        self.done.extend(val.done.iter().map(Row::from_job));
         let cutoff = (now - DAY) as f64;
         self.done.retain(|r| r.end >= cutoff);
         self.done.sort_by(|x, y| {
@@ -442,10 +436,6 @@ pub fn periods(c: u16) -> Vec<u16> {
 /// (`Feed::since`).
 pub fn request_frame(b: &mut Vec<u8>, since: i64) {
     crate::proto::jobs_frame(b, since, 0);
-}
-
-fn rows(v: Option<&Value>, max: usize) -> Vec<Row> {
-    v.and_then(Value::as_arr).unwrap_or(&[]).iter().filter(|o| matches!(o, Value::Obj(_))).take(max).map(Row::from_json).collect()
 }
 
 fn dur(s: f64) -> SBuf<24> {
@@ -1480,11 +1470,6 @@ fn gpu_tag(cx: &Ctx, r: &Row) -> SBuf<48> {
         (false, true) => sf!(48, "  VRAM {}", cx.human(r.vram_peak, "")),
         _ => SBuf::new(),
     }
-}
-
-fn parse_obj(payload: &[u8]) -> Option<Value> {
-    let v = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
-    matches!(v, Value::Obj(_)).then_some(v)
 }
 
 #[cfg(test)]
