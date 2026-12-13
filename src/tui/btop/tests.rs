@@ -715,7 +715,7 @@ pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
 #[test]
 fn pi_under_voltage_reads_no_now_or_ago() {
     let cfg = Config::default();
-    for (alarm, last, want) in [(false, None, "no"), (true, Some(1000), "now"), (false, Some(280), "12m ago")] {
+    for (alarm, age, want) in [(false, None, "no"), (true, Some(0), "now"), (false, Some(720), "12m ago")] {
         let mut st = fake_state(&cfg, false);
         st.info.set(b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
         // the cpu box and the sensors box, as on a small terminal
@@ -726,7 +726,7 @@ fn pi_under_voltage_reads_no_now_or_ago() {
         let mut b = String::from("t=1000\n\n");
         crate::sensors::write_row(&mut b, "cpu", "cpu_thermal temp1", "C", Some(36.511), None);
         crate::sensors::write_row(&mut b, "gpu", "V3D busy", "%", Some(0.0), Some(100.0));
-        crate::sensors::write_under_voltage(&mut b, alarm, last, 1000);
+        crate::sensors::write_under_voltage(&mut b, alarm, age);
         st.pv.on_sensors(b.as_bytes());
         let mut s = Screen::default();
         for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 50)] {

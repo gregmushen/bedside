@@ -294,8 +294,9 @@ pub struct Linux {
     v3d: Option<(File, Option<V3dReading>, u32)>,
     /// Raspberry Pi firmware under-voltage alarm (rpi_volt in0_lcrit_alarm), pi.uv id
     uv: Option<(File, u32)>,
-    /// when the under-voltage alarm was last seen set (Unix seconds)
-    uv_last: Option<i64>,
+    /// when the under-voltage alarm was last seen set (monotonic ns: a
+    /// Pi without a clock battery steps its wall clock at NTP sync)
+    uv_last: Option<u64>,
 }
 
 /// gpu_stats timestamp and per-queue runtimes (ns)
@@ -671,7 +672,8 @@ impl Linux {
         if let Some((_, id)) = self.uv
             && let Some(v) = sval(id)
         {
-            sensors::write_under_voltage(out, v != 0.0, self.uv_last, sys::now());
+            let age_s = self.uv_last.map(|t| sys::mono_ns().saturating_sub(t) / 1_000_000_000);
+            sensors::write_under_voltage(out, v != 0.0, age_s);
         }
         if let Some((_, _, id)) = self.v3d {
             sensors::write_row(out, "gpu", "V3D busy", "%", sval(id), Some(100.0));
@@ -1266,7 +1268,7 @@ impl Linux {
         {
             s.set(*id, i64::from(v != 0));
             if v != 0 {
-                self.uv_last = Some(sys::now());
+                self.uv_last = Some(sys::mono_ns());
             }
         }
     }

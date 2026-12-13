@@ -66,15 +66,15 @@ pub fn write_row(out: &mut String, group: &str, label: &str, unit: &str, value: 
 }
 
 /// The Raspberry Pi firmware's under-voltage alarm: "now" (value 0 in unit
-/// `ago`), seconds since the daemon last saw it, or "no" when it has not
-/// seen it since it started. (The firmware's own since-boot bit is no help:
+/// `ago`), `age_s`, the seconds since the daemon last saw it, or "no" when
+/// it has not seen it since it started. (The firmware's own since-boot bit is no help:
 /// the rpi_volt driver clears it at every poll.)
-pub fn write_under_voltage(out: &mut String, alarm: bool, last_seen: Option<i64>, now: i64) {
+pub fn write_under_voltage(out: &mut String, alarm: bool, age_s: Option<u64>) {
     let g = "power";
     let label = "Under-voltage";
-    match (alarm, last_seen) {
+    match (alarm, age_s) {
         (true, _) => write_row(out, g, label, "ago", Some(0.0), None),
-        (false, Some(t)) => write_row(out, g, label, "ago", Some(now.saturating_sub(t).max(1) as f64), None),
+        (false, Some(a)) => write_row(out, g, label, "ago", Some(a.max(1) as f64), None),
         (false, None) => write_text(out, g, label, "no"),
     }
 }
@@ -706,11 +706,11 @@ mod tests {
     #[test]
     fn under_voltage_row_says_no_now_or_when() {
         let mut b = String::from("t=1\n\n");
-        write_under_voltage(&mut b, false, None, 1000);
-        write_under_voltage(&mut b, true, Some(1000), 1000);
-        write_under_voltage(&mut b, false, Some(280), 1000);
+        write_under_voltage(&mut b, false, None);
+        write_under_voltage(&mut b, true, Some(0));
+        write_under_voltage(&mut b, false, Some(720));
         // seen in this very second but already clear: not "now"
-        write_under_voltage(&mut b, false, Some(1000), 1000);
+        write_under_voltage(&mut b, false, Some(0));
         assert_eq!(&b[5..], "power\tUnder-voltage\t\tno\npower\tUnder-voltage\tago\t0\npower\tUnder-voltage\tago\t720\npower\tUnder-voltage\tago\t1\n");
         let rows = parse(b.as_bytes(), 8);
         assert_eq!((rows[0].value, rows[0].text.as_str()), (None, "no"));
