@@ -104,15 +104,17 @@ fn start_daemon(dir: &Path, sock: &Path) -> Daemon {
 }
 
 /// A daemon with the config `cfg(port)`, answering on its local socket and
-/// listening on `port`: another free port while the one tried was still
-/// held (see [`free_port`]).
+/// listening on 127.0.0.1:`port`: another free port while the one tried
+/// was still held (see [`free_port`]). Only the IPv4 listener counts: the
+/// `[::1]` one fails for good on a host without an IPv6 loopback, and the
+/// tests skip their IPv6 checks there.
 fn start_daemon_listening(dir: &Path, sock: &Path, port: &mut u16, cfg: impl Fn(u16) -> String) -> Daemon {
     for _ in 0..10 {
         std::fs::write(dir.join("config.toml"), cfg(*port)).unwrap();
         let d = start_daemon(dir, sock);
         // past its local socket's hello, it has tried its TCP ports
         wait_for("the daemon's local socket", || bedside_client::Client::open(sock.to_str().unwrap(), None).is_ok(), 20);
-        if !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on") {
+        if !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains(&format!("cannot listen on 127.0.0.1:{port}")) {
             return d;
         }
         *port = free_port();
