@@ -328,7 +328,9 @@ by default, so agent-coord's scopes have none), they are the sum of
 `cgroup.procs`, sampled every 2 s. A process's counters include the
 children it reaped, which are counted once. Missed there: processes that
 lived less than one sample and were reaped outside the cgroup, and the I/O
-of processes that exited before bedside found the job. To get exact
+of processes that exited before bedside found the job; a process orphaned
+and reaped outside the cgroup can hide up to its own bytes of its
+ancestor's later I/O. To get exact
 cgroup figures, delegate the io controller to the user manager (for
 example `Delegate=cpu cpuset io memory pids` in a drop-in for
 `user@.service`).

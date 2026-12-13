@@ -1567,11 +1567,13 @@ struct IoMember {
 /// read_bytes and write_bytes over the processes in cgroup.procs.
 ///
 /// A process's counters include those of the children it reaped, so a
-/// vanished member's counted bytes become a credit of its parent that
-/// offsets the parent's jump when it reaps the child (as for CPU in
-/// [`Tree`]). Not counted: processes that lived less than one 2 s tick and
-/// were reaped outside the cgroup, and bytes of processes that exited
-/// before bedside started.
+/// vanished member's counted bytes become a credit of its nearest ancestor
+/// still in the cgroup, which offsets the jump of its counters when the
+/// child is reaped (as for CPU in [`Tree`]). Not counted: processes that
+/// lived less than one 2 s tick and were reaped outside the cgroup, and
+/// bytes of processes that exited before bedside started. Undercounted:
+/// an ancestor's own I/O up to the bytes of a vanished descendant that was
+/// orphaned and reaped elsewhere (its credit is never used up).
 #[derive(Default)]
 struct ProcIo {
     members: Vec<IoMember>,
@@ -1600,16 +1602,28 @@ impl ProcIo {
         }
         next.sort_unstable_by_key(|m| m.pid);
         next.dedup_by_key(|m| m.pid);
-        // vanished members: what was counted of them goes to the parent's credit
+        // vanished members: what was counted of them goes to the credit of
+        // the nearest ancestor still here (a child and its parent reaped in
+        // the same tick both end in the grandparent's counters). The
+        // ancestor must be the process seen last time, not a reused pid.
         for o in &self.members {
             if find_io(&next, o.pid, o.start).is_some() {
                 continue;
             }
-            let i = next.partition_point(|m| m.pid < o.ppid);
-            if let Some(p) = next.get_mut(i).filter(|p| p.pid == o.ppid) {
-                for k in 0..2 {
-                    p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
+            let mut ppid = o.ppid;
+            for _ in 0..self.members.len() {
+                let j = self.members.partition_point(|m| m.pid < ppid);
+                let Some(&a) = self.members.get(j).filter(|m| m.pid == ppid) else { break };
+                let i = next.partition_point(|m| m.pid < a.pid);
+                if let Some(p) = next.get_mut(i).filter(|p| p.pid == a.pid) {
+                    if p.start == a.start {
+                        for k in 0..2 {
+                            p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
+                        }
+                    }
+                    break;
                 }
+                ppid = a.ppid;
             }
         }
         for m in next.iter_mut() {
@@ -2817,5 +2831,18 @@ mod tests {
         assert_eq!(p.sample([(10, 1, 100, Some([1104, 2014]))]), [1104, 2014]);
         // processes reaped outside the cgroup: what was seen stays counted
         assert_eq!(p.sample([]), [1104, 2014]);
+
+        // a child and a grandchild both reaped within one tick: their counted
+        // bytes reach the root's credit through the vanished child
+        let mut p = ProcIo::default();
+        assert_eq!(p.sample([(1, 0, 10, Some([0, 0])), (2, 1, 20, Some([100, 0])), (3, 2, 30, Some([1000, 0]))]), [1100, 0]);
+        assert_eq!(p.sample([(1, 0, 10, Some([1100, 0]))]), [1100, 0]);
+        assert_eq!(p.sample([(1, 0, 10, Some([1105, 0]))]), [1105, 0]);
+
+        // the parent's pid now names another process: it reaped nothing
+        let mut p = ProcIo::default();
+        assert_eq!(p.sample([(10, 1, 100, Some([100, 0])), (11, 10, 110, Some([50, 0]))]), [150, 0]);
+        assert_eq!(p.sample([(10, 1, 999, Some([20, 0]))]), [170, 0]);
+        assert_eq!(p.sample([(10, 1, 999, Some([30, 0]))]), [180, 0]);
     }
 }
