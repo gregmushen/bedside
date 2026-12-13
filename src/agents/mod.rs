@@ -71,9 +71,19 @@ pub const STATE_FILES: [&str; 5] = [STATE_FILE, COLD_FILE, DAYS_FILE, SEEN_FILE,
 /// when one of them changes (a day ends, a backfill, the retention), so a
 /// year of them does not ride along in every state file write.
 pub const DAYS_FILE: &str = "days";
-/// Days kept in the state file itself: today and the two before (a late
-/// Claude cost figure or a slow log still changes them).
+/// Days kept in the state file itself: today and the two before (UTC; a
+/// late Claude cost figure or a slow log still changes them).
 const RECENT_DAYS: i64 = 3;
+
+/// While converting an older store: how long each tick's pass reads logs
+/// (the daemon answers nothing meanwhile), in `read_per_pass` steps.
+const MIGRATE_SLICE_NS: u64 = 250_000_000;
+
+/// The first bucket the state file and journal hold (older ones are in
+/// the days file): the start of the UTC day RECENT_DAYS - 1 days back.
+fn recent_from(now: i64) -> i64 {
+    (now.div_euclid(86400) - (RECENT_DAYS - 1)) * 86400
+}
 /// Logs not written for a week (`C` lines): rewritten at most daily, and
 /// only when they changed, so a year of logs does not ride along in every
 /// state file write. A week: past the window in which Claude responses are
@@ -90,7 +100,13 @@ const COLD_BATCH: usize = 256;
 /// a higher one leaves the files alone (see `Tracker::load`), and reads the
 /// older ones it knows. 2: the state file is completed by the journal (an
 /// older build would read logs again from the offsets the state file holds).
-pub const FORMAT: u32 = 2;
+/// 3: usage in UTC 15-minute buckets (`B` lines) instead of local days (`D`
+/// lines); the daemon converts an older store once (`Tracker::migrate`).
+pub const FORMAT: u32 = 3;
+/// In the agents directory while an older store is converted: the path of
+/// its copy (`agents.pre-utc`), whose day rows are added for the days the
+/// logs no longer cover once the logs are read.
+pub const MIGRATING_FILE: &str = "pre-utc";
 const MAGIC: &str = "bedside-agents";
 
 /// The first line of the agents' files.
@@ -125,6 +141,10 @@ pub struct Opts {
     pub read_per_pass: usize,
     /// learn of changes from the system (`watch`) instead of polling
     pub watch: bool,
+    /// the daemon's tracker: it converts an older version's per-day store
+    /// (`Tracker::load`; others leave it alone and save nothing), and its
+    /// first pass waits for the second tick
+    pub migrate: bool,
 }
 
 impl Opts {
@@ -141,6 +161,7 @@ impl Opts {
             scan_secs: cfg.agents_scan.max(1),
             read_per_pass: cfg.agents_read_kib.max(64) * 1024,
             watch: cfg.agents_watch,
+            migrate: false,
         }
     }
 }
@@ -215,7 +236,19 @@ fn is_remote_mirror(base: &Path, p: &Path) -> bool {
         && p.strip_prefix(base).ok().and_then(|r| r.components().next()).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("remote-"))
 }
 
-/// One row of the per-day table: a local day, kind, model and repository.
+/// Seconds in a bucket of the usage table. Usage is kept in UTC buckets
+/// of 15 minutes: every UTC offset in use is a whole multiple of it
+/// (+5:30, +5:45 included), so a local day of any zone is a whole number
+/// of buckets and a client can sum them into the days of the zone it shows.
+pub const BUCKET_SECS: i64 = 900;
+
+/// The bucket of a Unix time: its start.
+pub fn bucket_of(ts: i64) -> i64 {
+    ts.div_euclid(BUCKET_SECS) * BUCKET_SECS
+}
+
+/// One row of the usage table (a bucket, kind, model and repository), or
+/// of a table summed from it (a day, a range).
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct DayRow {
     pub u: Usage,
@@ -225,6 +258,9 @@ pub struct DayRow {
     /// tokens of responses without a cost (the model has no price): a row
     /// partly priced by logged costs still names its model in `unpriced`
     pub unpriced: u64,
+    /// converted from a per-day row of an older version whose logs were
+    /// gone: the whole day in the bucket at its local start
+    pub approx: bool,
 }
 
 impl DayRow {
@@ -241,9 +277,13 @@ impl DayRow {
         self.reqs = self.reqs.saturating_add(o.reqs);
         self.sessions = self.sessions.saturating_add(o.sessions);
         self.active_min = self.active_min.saturating_add(o.active_min);
+        self.approx |= o.approx;
     }
 }
 
+/// A row of the usage table: bucket start (UTC), kind, model, repository.
+pub type BucketKey = (i64, Kind, String, String);
+/// A row of a per-day table: local day (YYYY-MM-DD), kind, model, repository.
 pub type DayKey = (String, Kind, String, String);
 
 #[derive(Default)]
@@ -294,7 +334,7 @@ pub struct Tracker {
     journal_keys: Vec<(u64, i64)>,
     /// recent day rows, and the hash of the `P`, `L` and `O` lines, as the
     /// state file and journal hold them
-    saved_days: BTreeMap<DayKey, DayRow>,
+    saved_days: BTreeMap<BucketKey, DayRow>,
     saved_misc: u64,
     /// bytes written to the state file and journal (tests and bench)
     pub state_bytes: u64,
@@ -323,7 +363,15 @@ pub struct Tracker {
     ids: [Option<Ids>; NKINDS],
     tot_ids: Option<(Ids, u32)>,
     lim_ids: HashMap<String, u32>,
-    pub days: BTreeMap<DayKey, DayRow>,
+    /// usage by UTC bucket, kind, model and repository
+    pub usage: BTreeMap<BucketKey, DayRow>,
+    /// the machine's zones over time: the daemon's own per-day rows
+    pub zones: crate::zonelog::ZoneLog,
+    /// an older version's per-day store being converted (see `migrate`)
+    migration: Option<Migration>,
+    /// the daemon's first tick went by (its first pass waits for the next
+    /// one, so the first sample and answers go out at once)
+    ticked: bool,
     pub limits: Vec<(Kind, Limit)>,
     /// tokens per minute of the last hour, all kinds (minute, tokens)
     spark: Minutes,
@@ -374,6 +422,7 @@ fn local_day(ts: i64) -> String {
 /// The local day `n` calendar days before the day of `now`. Counted from
 /// local noon: `now - n * 86400` lands on the wrong day near midnight when
 /// a DST change made a day 23 or 25 hours long (or 23.5, 24.5).
+#[cfg(test)]
 fn local_day_back(now: i64, n: i64) -> String {
     let tm = sys::local_tm(now);
     let noon = now - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64 + 12 * 3600;
@@ -497,7 +546,10 @@ impl Tracker {
             ids: [None; NKINDS],
             tot_ids: None,
             lim_ids: HashMap::new(),
-            days: BTreeMap::new(),
+            usage: BTreeMap::new(),
+            zones: crate::zonelog::ZoneLog::default(),
+            migration: None,
+            ticked: false,
             limits: Vec::new(),
             spark: Vec::new(),
             repos: HashMap::new(),
@@ -882,7 +934,11 @@ impl Tracker {
 
     /// Called every sample: a pass when due, then the series values.
     pub fn tick(&mut self, t: i64, reg: &mut Registry, s: &mut Sample) {
-        if self.last_pass_t == 0 || t - self.last_pass_t >= self.o.scan_secs {
+        // the daemon's first sample goes out before the first pass (which
+        // looks through every log directory); while converting an older
+        // store, a slice of the logs is read every tick (`MIGRATE_SLICE_NS`)
+        let first = self.o.migrate && !std::mem::replace(&mut self.ticked, true);
+        if !first && (self.last_pass_t == 0 || self.migration.is_some() || t - self.last_pass_t >= self.o.scan_secs) {
             self.pass(t);
         }
         self.set_series(t, reg, s);
@@ -953,27 +1009,59 @@ impl Tracker {
             }
         }
         self.read_order(&mut todo);
+        // converting an older store: the logs are read again, a slice of
+        // time each tick (`read_per_pass` at a time), so the daemon goes on
+        // answering in between
         let mut budget = self.o.read_per_pass;
+        let slice_end = self.migration.as_ref().map(|_| sys::mono_ns() + MIGRATE_SLICE_NS);
         let mut buf = std::mem::take(&mut self.buf);
-        for i in todo {
-            if budget == 0 {
-                break;
-            }
-            let kind = self.files[i].kind.unwrap_or(Kind::Claude);
-            let mut found = Found::default();
-            self.fs_ops += 1;
-            let seen = &mut self.seen;
-            let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
-            if let Ok(nb) = res {
-                self.bytes_read += nb;
-                if nb > 0 {
-                    self.dirty = true;
-                    if kind == Kind::Grok {
-                        grok_side_files(&mut self.files[i], &mut found);
+        'logs: for i in todo {
+            // a log in steps of the budget (one step but while converting)
+            let mut stretched = false;
+            loop {
+                if budget == 0 {
+                    match slice_end {
+                        Some(end) if sys::mono_ns() < end => budget = self.o.read_per_pass,
+                        _ => break 'logs,
                     }
                 }
+                let kind = self.files[i].kind.unwrap_or(Kind::Claude);
+                let mut found = Found::default();
+                self.fs_ops += 1;
+                let seen = &mut self.seen;
+                let off0 = (self.files[i].off, self.files[i].skipping);
+                let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
+                let mut more = false;
+                let mut stuck = false;
+                if let Ok(nb) = res {
+                    self.bytes_read += nb;
+                    if nb > 0 {
+                        self.dirty = true;
+                        if kind == Kind::Grok {
+                            grok_side_files(&mut self.files[i], &mut found);
+                        }
+                    }
+                    let f = &self.files[i];
+                    let left = nb > 0 && budget == 0 && (f.off < f.size || f.skipping);
+                    // a line longer than the budget (up to MAX_LINE) would
+                    // be read up to the budget and dropped again each pass
+                    stuck = left && (f.off, f.skipping) == off0;
+                    more = left && !stuck;
+                }
+                self.account(i, kind, found, t);
+                if stuck && !stretched {
+                    // once: room for the whole line (or to start skipping it)
+                    stretched = true;
+                    budget = tail::MAX_LINE + tail::CHUNK;
+                    continue;
+                }
+                if !(more && slice_end.is_some()) {
+                    break;
+                }
             }
-            self.account(i, kind, found, t);
+            if stretched {
+                budget = budget.min(self.o.read_per_pass);
+            }
         }
         buf.clear();
         if buf.capacity() > 4 * tail::CHUNK {
@@ -1020,6 +1108,9 @@ impl Tracker {
             if !f.spark.is_empty() {
                 f.spark.retain(|(m, _)| *m > min_m);
             }
+        }
+        if self.migration.is_some() && self.backlog_done() {
+            self.finish_migration(t);
         }
         if self.dirty && t - self.last_save_t >= SAVE_SECS {
             self.save(t);
@@ -1172,7 +1263,8 @@ impl Tracker {
             if ts < cutoff {
                 continue;
             }
-            let day = local_day(ts);
+            // the machine's day then (the zone it was in: its zone log)
+            let day = self.zones.date(ts);
             let f = &mut self.files[i];
             let new_session = !sub && f.last_day != day;
             if new_session {
@@ -1180,7 +1272,7 @@ impl Tracker {
             }
             let new_min = ts / 60 != f.last_min;
             f.last_min = ts / 60;
-            let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
+            let row = self.usage.entry((bucket_of(ts), kind, ev.model, repo.clone())).or_default();
             if ev.usage.cost.is_none() {
                 row.unpriced = row.unpriced.saturating_add(ev.usage.tokens());
             }
@@ -1240,8 +1332,12 @@ impl Tracker {
                 parse::add_to(&mut f.ctx.adj, &model, delta);
                 f.ctx.sum.cost = Some(f.ctx.sum.cost.unwrap_or(0.0) + delta);
                 if ts >= t - self.o.retention {
-                    let row = self.days.entry((local_day(ts), Kind::Claude, model, repo.clone())).or_default();
-                    row.u.cost = Some(row.u.cost.unwrap_or(0.0) + delta);
+                    if delta > 0.0 {
+                        let row = self.usage.entry((bucket_of(ts), Kind::Claude, model, repo.clone())).or_default();
+                        row.u.cost = Some(row.u.cost.unwrap_or(0.0) + delta);
+                    } else {
+                        take_back_cost(&mut self.usage, bucket_of(ts), &model, &repo, -delta);
+                    }
                 }
             }
             self.files[i].ctx.pending = false;
@@ -1334,6 +1430,15 @@ impl Tracker {
     /// `days`: a period of the last `days` days besides the usual ones (0: none).
     #[allow(clippy::too_many_arguments)]
     pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::links::JobLink], flags: u8, days: u16) {
+        let req = crate::proto::usage::AgentsRequest { since, flags, days, ..Default::default() };
+        self.write_answer(out, now, details, jobs, &req);
+    }
+
+    /// The `G` answer to `req` (docs/PROTOCOL.md, "`G` object"). Totals of
+    /// days (`today`, `periods`, `days`) are of the machine's local days
+    /// (`zones`); `ranges` are of the spans the client gave.
+    pub fn write_answer(&mut self, out: &mut String, now: i64, details: bool, jobs: &[crate::links::JobLink], req: &crate::proto::usage::AgentsRequest) {
+        let flags = req.flags;
         let periods = flags & crate::proto::AGENTS_PERIODS != 0;
         let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
@@ -1358,33 +1463,35 @@ impl Tracker {
         out.push_str("],\"unpriced\":");
         write_unpriced(out, live.iter().filter(|s| s.u.cost.is_none() && s.u.tokens() > 0).map(|s| s.model.as_str()));
         out.push_str(",\"today\":");
-        let today = local_day(now);
-        self.write_kinds(out, &today, &today);
+        let today = self.zones.day_start(now);
+        let tomorrow = self.zones.day_start_add(now, 1);
+        self.write_kinds(out, today, tomorrow);
         if periods {
             // calendar days, today included
             out.push_str(",\"periods\":[");
-            let yesterday = local_day_back(now, 1);
+            let back = |n: i64| self.zones.day_start_add(now, -n);
             let mut list = vec![
-                ("today".to_string(), today.clone(), today.clone()),
-                ("yesterday".to_string(), yesterday.clone(), yesterday),
-                ("7d".to_string(), local_day_back(now, 6), today.clone()),
-                ("30d".to_string(), local_day_back(now, 29), today.clone()),
+                ("today".to_string(), today, tomorrow),
+                ("yesterday".to_string(), back(1), today),
+                ("7d".to_string(), back(6), tomorrow),
+                ("30d".to_string(), back(29), tomorrow),
             ];
+            let days = req.days;
             if days > 0 && days != 7 && days != 30 {
-                list.push((format!("{days}d"), local_day_back(now, days as i64 - 1), today));
+                list.push((format!("{days}d"), back(days as i64 - 1), tomorrow));
             }
             for (i, (name, from, to)) in list.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }
-                let _ = write!(out, "{{\"name\":{},\"from\":{},\"kinds\":", q(name), q(from));
-                self.write_kinds(out, from, to);
+                let _ = write!(out, "{{\"name\":{},\"from\":{},\"kinds\":", q(name), q(&self.zones.date(*from)));
+                self.write_kinds(out, *from, *to);
                 out.push('}');
             }
             out.push(']');
             // the oldest day kept: a period reaching back further has no more
-            if let Some(((d, ..), _)) = self.days.first_key_value() {
-                let _ = write!(out, ",\"oldest\":{}", q(d));
+            if let Some(((b, ..), _)) = self.usage.first_key_value() {
+                let _ = write!(out, ",\"oldest\":{}", q(&self.zones.date(*b)));
             }
         }
         out.push_str(",\"limits\":");
@@ -1399,7 +1506,21 @@ impl Tracker {
             let _ = write!(out, "{v}");
         }
         out.push_str("],\"days\":");
-        write_days(out, &self.days, since, details);
+        let table = if req.since > 0 { self.day_table(req.since) } else { BTreeMap::new() };
+        write_days(out, &table, details);
+        if !req.ranges.is_empty() {
+            out.push_str(",\"ranges\":");
+            self.write_ranges(out, req.by, &req.ranges, details);
+            // the first bucket kept (a range reaching back further has no more)
+            if let Some(((b, ..), _)) = self.usage.first_key_value() {
+                let _ = write!(out, ",\"oldest_t\":{b}");
+            }
+        }
+        if self.migration.is_some() {
+            // the logs are read again from the start (an older version's
+            // store is being converted): totals are still growing
+            out.push_str(",\"rebuilding\":true");
+        }
         // how logs are looked at, and what that has cost
         let _ = write!(
             out,
@@ -1418,55 +1539,37 @@ impl Tracker {
         out.push('}');
     }
 
-    /// Per-kind totals of the local days from..=to (YYYY-MM-DD) as a JSON array.
-    /// Today's cost (local day of `now`, USD) per kind, the kinds with any
-    /// cost only, for alert rules (`agents.<kind>.cost.today`).
+    /// The usage rows of the buckets that start in `[from, to)`.
+    pub fn rows_in(&self, from: i64, to: i64) -> impl Iterator<Item = (&BucketKey, &DayRow)> {
+        rows_in(&self.usage, from, to)
+    }
+
+    /// The usage summed per local day of the machine (`zones`), kind,
+    /// model and repository, from the day of `since` on (0 or less: all).
+    pub fn day_table(&self, since: i64) -> BTreeMap<DayKey, DayRow> {
+        day_table(&self.usage, &self.zones, since)
+    }
+
+    fn write_ranges(&self, out: &mut String, by: u8, ranges: &[(i64, i64)], details: bool) {
+        write_ranges(out, &self.usage, by, ranges, details);
+    }
+
+    fn write_kinds(&self, out: &mut String, from: i64, to: i64) {
+        write_kinds(out, &self.usage, from, to);
+    }
+
+    /// Today's cost (the machine's local day of `now`, USD) per kind, the
+    /// kinds with any cost only, for alert rules (`agents.<kind>.cost.today`).
     pub fn cost_today(&self, now: i64) -> Vec<(&'static str, f64)> {
-        let today = local_day(now);
         let mut out: Vec<(&'static str, f64)> = Vec::new();
-        for ((d, k, _, _), r) in &self.days {
+        for ((_, k, _, _), r) in self.rows_in(self.zones.day_start(now), self.zones.day_start_add(now, 1)) {
             let Some(c) = r.u.cost.filter(|c| *c > 0.0) else { continue };
-            if *d != today {
-                continue;
-            }
             match out.iter_mut().find(|(n, _)| *n == k.name()) {
                 Some((_, v)) => *v += c,
                 None => out.push((k.name(), c)),
             }
         }
         out
-    }
-
-    fn write_kinds(&self, out: &mut String, from: &str, to: &str) {
-        let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
-        for ((d, k, _, _), r) in &self.days {
-            if d.as_str() >= from && d.as_str() <= to {
-                per.entry(*k).or_default().add(r);
-            }
-        }
-        out.push('[');
-        for (i, (k, r)) in per.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{{\"kind\":{},", q(k.name()));
-            usage_json(out, &r.u);
-            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}", r.reqs, r.sessions, r.active_min);
-            // models of this kind and period whose tokens have no cost
-            let mut models = self
-                .days
-                .iter()
-                .filter(|((d, kk, _, _), r)| kk == k && d.as_str() >= from && d.as_str() <= to && r.has_unpriced())
-                .map(|((_, _, m, _), _)| m.as_str())
-                .filter(|m| !m.is_empty() && !prices::has_price(m))
-                .peekable();
-            if models.peek().is_some() {
-                out.push_str(",\"unpriced\":");
-                write_unpriced(out, models);
-            }
-            out.push('}');
-        }
-        out.push(']');
     }
 
     /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
@@ -1715,11 +1818,11 @@ impl Tracker {
     /// could not be written (it is tried again), or a newer build's files
     /// are left as they are.
     pub fn save(&mut self, now: i64) -> bool {
-        let cutoff = local_day(now - self.o.retention);
-        let before = self.days.len();
-        self.days.retain(|(d, ..), _| *d >= cutoff);
+        let cutoff = bucket_of(now - self.o.retention);
+        let before = self.usage.len();
+        self.usage.retain(|(b, ..), _| *b >= cutoff);
         // rows the journal cannot drop
-        self.compact_due |= self.days.len() < before;
+        self.compact_due |= self.usage.len() < before;
         if self.unsaved.is_some() {
             // a newer build's files stay as they are
             if now - self.seen_pruned_t >= 86400 && !self.files.iter().any(|f| f.off < f.size) {
@@ -1734,11 +1837,13 @@ impl Tracker {
         // first: a log moved to the cold file leaves the state file after
         // it is written there
         self.compact_due |= self.save_cold(now);
-        let recent = local_day_back(now, RECENT_DAYS - 1);
-        self.save_old_days(&recent);
+        let recent = recent_from(now);
+        // (the older rows stay in memory and are tried again at the next
+        // save; until then this one counts as failed)
+        let days_ok = self.save_old_days(recent);
         let today = local_day(now);
         let compact = self.compact_due || self.journal_len == 0 || self.compact_day != today || self.journal_len > self.state_len.max(64 << 10);
-        let ok = if compact { self.compact(now, &today, &recent) } else { self.append_journal(&recent) };
+        let ok = if compact { self.compact(now, &today, recent) } else { self.append_journal(recent) } && days_ok;
         if ok {
             self.dirty = false;
         }
@@ -1793,14 +1898,14 @@ impl Tracker {
 
     /// Note what the state file and journal now hold (each log's lines,
     /// the recent day rows, the other lines).
-    fn mark_saved(&mut self, recent: &str) {
+    fn mark_saved(&mut self, recent: i64) {
         let mut buf = String::new();
         for f in self.files.iter_mut().filter(|f| !f.cold) {
             buf.clear();
             Self::log_lines(&mut buf, f);
             f.saved = parse::Seen::hash(&buf);
         }
-        self.saved_days = self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent).map(|(k, r)| (k.clone(), r.clone())).collect();
+        self.saved_days = self.usage.iter().filter(|((b, ..), _)| *b >= recent).map(|(k, r)| (k.clone(), r.clone())).collect();
         buf.clear();
         self.misc_lines(&mut buf);
         self.saved_misc = parse::Seen::hash(&buf);
@@ -1809,7 +1914,7 @@ impl Tracker {
     /// Write the whole state file, under a new generation, then start an
     /// empty journal of that generation (a crash between the two leaves a
     /// journal of the old one, which is not read).
-    fn compact(&mut self, now: i64, today: &str, recent: &str) -> bool {
+    fn compact(&mut self, now: i64, today: &str, recent: i64) -> bool {
         // the journal's response keys go to the seen file first: a crash
         // after it leaves the journal they came from still valid
         if !self.save_seen(now) {
@@ -1817,13 +1922,13 @@ impl Tracker {
         }
         let generation = self.generation + 1;
         let hot = self.files.iter().filter(|f| !f.cold).count();
-        let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
+        let mut s = String::with_capacity(hot * 320 + self.usage.len() * 96 + 64);
         s.push_str(&header());
         let _ = writeln!(s, "G\t{generation}\t{today}");
         for f in self.files.iter().filter(|f| !f.cold) {
             Self::log_lines(&mut s, f);
         }
-        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent));
+        write_rows(&mut s, self.usage.iter().filter(|((b, ..), _)| *b >= recent));
         self.misc_lines(&mut s);
         if !(sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok()) {
             return false;
@@ -1848,7 +1953,7 @@ impl Tracker {
     /// Append what changed since the last save to the journal: one batch,
     /// ended by `E <lines> <hash>` (a batch without its `E` line, or whose
     /// hash differs, is a torn write: it and anything after it is ignored).
-    fn append_journal(&mut self, recent: &str) -> bool {
+    fn append_journal(&mut self, recent: i64) -> bool {
         let mut b = String::new();
         let mut line = String::new();
         let mut hashes: Vec<(usize, u64)> = Vec::new();
@@ -1861,8 +1966,8 @@ impl Tracker {
                 hashes.push((i, h));
             }
         }
-        let changed: Vec<(&DayKey, &DayRow)> = self.days.iter().filter(|(k, r)| k.0.as_str() >= recent && self.saved_days.get(*k) != Some(*r)).collect();
-        write_day_rows(&mut b, changed.into_iter());
+        let changed: Vec<(&BucketKey, &DayRow)> = self.usage.iter().filter(|(k, r)| k.0 >= recent && self.saved_days.get(*k) != Some(*r)).collect();
+        write_rows(&mut b, changed.into_iter());
         line.clear();
         self.misc_lines(&mut line);
         let misc = parse::Seen::hash(&line);
@@ -1898,7 +2003,7 @@ impl Tracker {
         for (i, h) in hashes {
             self.files[i].saved = h;
         }
-        for (k, r) in self.days.iter().filter(|((d, ..), _)| d.as_str() >= recent) {
+        for (k, r) in self.usage.iter().filter(|((b, ..), _)| *b >= recent) {
             self.saved_days.insert(k.clone(), r.clone());
         }
         self.saved_misc = misc;
@@ -1946,16 +2051,18 @@ impl Tracker {
     }
 
     /// The days file, when its rows differ from what was last written.
-    fn save_old_days(&mut self, recent: &str) {
+    fn save_old_days(&mut self, recent: i64) -> bool {
         let mut s = header();
-        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| d.as_str() < recent));
+        write_rows(&mut s, self.usage.iter().filter(|((b, ..), _)| *b < recent));
         let h = parse::Seen::hash(&s);
         if h == self.days_hash {
-            return;
+            return true;
         }
-        if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, DAYS_FILE, s.as_bytes()).is_ok() {
+        let ok = sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, DAYS_FILE, s.as_bytes()).is_ok();
+        if ok {
             self.days_hash = h;
         }
+        ok
     }
 
     /// The counted Claude responses (at a compaction): the journal's and
@@ -2022,12 +2129,47 @@ impl Tracker {
                 return;
             }
         }
+        // an older version's store (per local day): converted once by the
+        // daemon, left alone by everything else
+        let older = [&state, &cold, &days, &seen, &journal].iter().filter_map(|t| t.as_deref().and_then(format_of)).filter(|&v| v < FORMAT).max();
+        if let Some(v) = older {
+            if !self.o.migrate {
+                let why = format!(
+                    "{} is an older version's store (format {v}, per local day): the daemon converts it at its next start; not read or written",
+                    dir.display()
+                );
+                eprintln!("bedside: agents: {why}");
+                self.unsaved = Some(why);
+                return;
+            }
+            if let Err(e) = self.start_migration() {
+                let why = format!("{} could not be converted to UTC buckets ({e}): not read or written; counting from scratch without saving", dir.display());
+                eprintln!("bedside: agents: {why}");
+                self.unsaved = Some(why);
+            }
+            // the directory is empty now: a first start
+            return;
+        }
+        let empty = [&state, &cold, &days, &seen, &journal].iter().all(|t| t.is_none());
+        if self.o.migrate && empty && read(MIGRATING_FILE).is_none() {
+            self.resume_moved();
+        }
+        if self.o.migrate
+            && let Some(text) = read(MIGRATING_FILE)
+            && let Some(backup) = text.lines().nth(1).and_then(unq)
+        {
+            // a conversion the daemon was stopped in: the logs are read on
+            // from where it got to
+            let backup = PathBuf::from(backup);
+            let old = old_day_rows(&backup);
+            self.migration = Some(Migration { backup, old });
+        }
         // older days from their own file (read even without a state file,
         // which the next save would otherwise write over with nothing); the
         // state file's rows (newer, or an older version's, which kept them
         // all there) win
         if let Some(text) = &days {
-            self.days = parse_state(text).days;
+            self.usage = parse_state(text).usage;
         }
         // quiet logs from the cold file; the state file's line of a log in
         // both (it changed since the cold file was written) wins
@@ -2051,7 +2193,7 @@ impl Tracker {
         self.compact_day = std::mem::take(&mut st.compact_day);
         self.journal_keys = std::mem::take(&mut st.journal_keys);
         self.state_len = text.len() as u64;
-        self.days.extend(st.days);
+        self.usage.extend(st.usage);
         self.limits = st.limits;
         // an older version kept the keys in the state file; now their own
         self.seen = st.seen;
@@ -2085,8 +2227,98 @@ impl Tracker {
         // the journal goes on from here (a compaction on another day than
         // the state file's comes at the first save)
         if self.journal_len > 0 {
-            self.mark_saved(&local_day_back(sys::now(), RECENT_DAYS - 1));
+            self.mark_saved(recent_from(sys::now()));
         }
+    }
+
+    /// Convert an older version's store (per local day, formats 1 and 2):
+    /// the agents directory moves to `agents.pre-utc` (kept as a backup,
+    /// not read again but for its day rows), and the tracker starts empty,
+    /// so the logs are read again from the start, back to `[retention]
+    /// agents`, into UTC buckets. Once they are read (`finish_migration`),
+    /// the older day rows of days the logs no longer cover are added.
+    fn start_migration(&mut self) -> std::io::Result<()> {
+        let dir = self.o.dir.clone();
+        let name = dir.file_name().map_or("agents".into(), |n| n.to_string_lossy().into_owned());
+        let mut backup = dir.with_file_name(format!("{name}.pre-utc"));
+        if backup.exists() {
+            backup = dir.with_file_name(format!("{name}.pre-utc-{}", sys::now()));
+        }
+        let mut marker = header();
+        json::write_str(&mut marker, &backup.to_string_lossy());
+        marker.push('\n');
+        // the marker goes with the older files, so a start after a crash
+        // between the steps below finds the conversion (`resume_moved`)
+        sys::write_atomic(&dir, MIGRATING_FILE, marker.as_bytes())?;
+        std::fs::rename(&dir, &backup)?;
+        sys::mkdirp(&dir)?;
+        sys::write_atomic(&dir, MIGRATING_FILE, marker.as_bytes())?;
+        eprintln!(
+            "bedside: agents: converting the per-day totals to UTC 15-minute buckets: reading the agents' logs again from the start; the older files are in {}",
+            backup.display()
+        );
+        let old = old_day_rows(&backup);
+        self.migration = Some(Migration { backup, old });
+        Ok(())
+    }
+
+    /// A conversion stopped between moving the older files and starting the
+    /// new store (a crash, a full disk): the backup next to the empty
+    /// agents directory still holds its marker, naming itself. The marker
+    /// is written again here, and the conversion goes on from the start.
+    fn resume_moved(&mut self) {
+        let dir = self.o.dir.clone();
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name()) else { return };
+        let prefix = format!("{}.pre-utc", name.to_string_lossy());
+        let Ok(entries) = std::fs::read_dir(parent) else { return };
+        for e in entries.flatten() {
+            if !e.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path().join(MIGRATING_FILE)) else { continue };
+            if text.lines().nth(1).and_then(unq).map(PathBuf::from) != Some(e.path()) {
+                continue;
+            }
+            if sys::mkdirp(&dir).and_then(|_| sys::write_atomic(&dir, MIGRATING_FILE, text.as_bytes())).is_ok() {
+                eprintln!("bedside: agents: going on with the conversion of the older files in {}", e.path().display());
+            }
+            return;
+        }
+    }
+
+    /// Every log (and OpenCode database) read to its end.
+    fn backlog_done(&self) -> bool {
+        self.next_discover > 0
+            && !self.files.iter().any(|f| f.kind != Some(Kind::OpenCode) && (f.off < f.size || f.skipping))
+            && self.oc.iter().all(opencode::Db::caught_up)
+    }
+
+    /// The logs are read: the older store's day rows of days (kind, model
+    /// and repository) the logs gave nothing for are added, each as one
+    /// bucket at the start of its local day, marked approximate; then the
+    /// store is saved and the conversion is over.
+    fn finish_migration(&mut self, t: i64) {
+        let Some(m) = self.migration.take() else { return };
+        let (added, usd) = merge_old_days(&mut self.usage, &self.zones, m.old, bucket_of(t - self.o.retention));
+        eprintln!(
+            "bedside: agents: converted to UTC buckets: {} rows from the logs; {added} day rows without logs kept as approximate (${usd:.2}); the older files stay in {}",
+            self.usage.values().filter(|r| !r.approx).count(),
+            m.backup.display()
+        );
+        self.compact_due = true;
+        self.dirty = true;
+        if self.save(t) {
+            let _ = std::fs::remove_file(self.o.dir.join(MIGRATING_FILE));
+            let _ = std::fs::remove_file(m.backup.join(MIGRATING_FILE));
+        } else {
+            // the next start tries again (nothing of it was saved)
+            self.migration = Some(Migration { backup: m.backup, old: BTreeMap::new() });
+        }
+    }
+
+    /// The machine's zones over time (the daemon's zone log).
+    pub fn set_zones(&mut self, z: &crate::zonelog::ZoneLog) {
+        self.zones = z.clone();
     }
 
     /// A reloaded `[retention] agents`.
@@ -2120,6 +2352,89 @@ impl Tracker {
     pub fn file_count(&self) -> usize {
         self.files.len()
     }
+}
+
+/// An older version's store being converted (see `Tracker::start_migration`).
+struct Migration {
+    /// where its files are kept
+    backup: PathBuf,
+    /// its per-day rows
+    old: BTreeMap<DayKey, DayRow>,
+}
+
+/// The per-day rows of an older version's store in `dir`: its days file,
+/// then its state file with its journal (which win).
+pub fn old_day_rows(dir: &Path) -> BTreeMap<DayKey, DayRow> {
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let mut out = read(DAYS_FILE).map(|t| parse_state(&t).old_days).unwrap_or_default();
+    if let Some(text) = read(STATE_FILE) {
+        let mut st = parse_state(&text);
+        if let Some(j) = read(JOURNAL_FILE) {
+            replay(&mut st, &j);
+        }
+        out.extend(st.old_days);
+    }
+    out
+}
+
+/// Take `usd` of Claude cost of `model` in `repo` back from the rows at
+/// and before `bucket`, the latest first, none below zero: a correction
+/// smaller than one credited earlier (in a bucket before the session's
+/// last response now) comes off where that credit went, not as a
+/// negative cost in a later bucket (which a restart would not read).
+fn take_back_cost(usage: &mut BTreeMap<BucketKey, DayRow>, bucket: i64, model: &str, repo: &str, mut usd: f64) {
+    let mut keys: Vec<BucketKey> = Vec::new();
+    let mut found = 0.0;
+    for (key, row) in usage.range(..=(bucket, Kind::Claude, model.to_string(), repo.to_string())).rev() {
+        if found >= usd {
+            break;
+        }
+        if key.1 == Kind::Claude
+            && key.2 == model
+            && key.3 == repo
+            && let Some(c) = row.u.cost.filter(|c| *c > 0.0)
+        {
+            found += c;
+            keys.push(key.clone());
+        }
+    }
+    for key in keys {
+        let Some(row) = usage.get_mut(&key) else { continue };
+        let Some(c) = row.u.cost else { continue };
+        let take = c.min(usd);
+        row.u.cost = Some(c - take);
+        usd -= take;
+    }
+}
+
+/// Add the older per-day rows `old` of the days and kinds `usage` (counted
+/// from the logs) has nothing for, each as one bucket at the start of its
+/// local day (`zones`), marked approximate; rows before `cutoff` (the
+/// retention) are dropped. A day and kind the logs gave anything for is
+/// theirs alone: a recount can name a row's model or repository otherwise
+/// (a worktree since deleted is no longer seen as part of its repository),
+/// and the older rows would count its usage twice. Returns the rows added
+/// and their cost.
+pub fn merge_old_days(usage: &mut BTreeMap<BucketKey, DayRow>, zones: &crate::zonelog::ZoneLog, old: BTreeMap<DayKey, DayRow>, cutoff: i64) -> (usize, f64) {
+    let counted: std::collections::HashSet<(String, Kind)> = day_table(usage, zones, 0).into_keys().map(|(d, k, ..)| (d, k)).collect();
+    let (mut added, mut usd) = (0, 0.0);
+    for (key, mut row) in old {
+        if counted.contains(&(key.0.clone(), key.1)) {
+            continue;
+        }
+        let (d, k, m, r) = key;
+        // local noon of the day (12:00 UTC less the offset), then its day
+        let Some(t) = crate::timeutil::parse_iso(&format!("{d}T12:00:00Z")) else { continue };
+        let start = bucket_of(zones.day_start(t - zones.zone_at(t).offset_at(t) as i64));
+        if start < cutoff {
+            continue;
+        }
+        row.approx = true;
+        usd += row.u.cost.unwrap_or(0.0);
+        usage.entry((start, k, m, r)).or_default().add(&row);
+        added += 1;
+    }
+    (added, usd)
 }
 
 /// The session a log belongs to (its path when it has no session id).
@@ -2344,35 +2659,126 @@ fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
     out.push(']');
 }
 
-/// The per-day table from `since` (0: none) as a JSON array.
-pub fn write_days(out: &mut String, days: &BTreeMap<DayKey, DayRow>, since: i64, details: bool) {
+/// A row's totals as JSON fields (after the row's key fields).
+fn row_fields(out: &mut String, row: &DayRow) {
+    usage_json(out, &row.u);
+    let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}", row.reqs, row.sessions, row.active_min);
+    if row.approx {
+        out.push_str(",\"approx\":true");
+    }
+}
+
+/// The per-day table as a JSON array.
+pub fn write_days(out: &mut String, days: &BTreeMap<DayKey, DayRow>, details: bool) {
     out.push('[');
-    if since > 0 {
-        let from = local_day(since);
-        let mut first = true;
-        for ((d, k, m, r), row) in days {
-            if *d < from {
-                continue;
-            }
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            let _ = write!(out, "{{\"day\":{},\"kind\":{},\"model\":{},", q(d), q(k.name()), q(m));
-            if details {
-                let _ = write!(out, "\"repo\":{},", q(r));
-            }
-            usage_json(out, &row.u);
-            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", row.reqs, row.sessions, row.active_min);
+    for (i, ((d, k, m, r), row)) in days.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
+        let _ = write!(out, "{{\"day\":{},\"kind\":{},\"model\":{},", q(d), q(k.name()), q(m));
+        if details {
+            let _ = write!(out, "\"repo\":{},", q(r));
+        }
+        row_fields(out, row);
+        out.push('}');
     }
     out.push(']');
+}
+
+/// `ranges`: per range, its rows (per kind, or per kind, model and
+/// repository).
+pub fn write_ranges(out: &mut String, usage: &BTreeMap<BucketKey, DayRow>, by: u8, ranges: &[(i64, i64)], details: bool) {
+    out.push('[');
+    for (i, &(from, to)) in ranges.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"from\":{from},\"to\":{to},\"rows\":");
+        if by == crate::proto::usage::BY_KEY {
+            let mut per: BTreeMap<(Kind, &str, &str), DayRow> = BTreeMap::new();
+            for ((_, k, m, r), row) in rows_in(usage, from, to) {
+                per.entry((*k, m, if details { r } else { "" })).or_default().add(row);
+            }
+            out.push('[');
+            for (j, ((k, m, r), row)) in per.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"kind\":{},\"model\":{},", q(k.name()), q(m));
+                if details {
+                    let _ = write!(out, "\"repo\":{},", q(r));
+                }
+                row_fields(out, row);
+                out.push('}');
+            }
+            out.push(']');
+        } else {
+            write_kinds(out, usage, from, to);
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// Per-kind totals of the buckets in `[from, to)` as a JSON array.
+fn write_kinds(out: &mut String, usage: &BTreeMap<BucketKey, DayRow>, from: i64, to: i64) {
+    let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
+    for ((_, k, _, _), r) in rows_in(usage, from, to) {
+        per.entry(*k).or_default().add(r);
+    }
+    out.push('[');
+    for (i, (k, r)) in per.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"kind\":{},", q(k.name()));
+        row_fields(out, r);
+        // models of this kind and period whose tokens have no cost
+        let mut models: Vec<&str> = rows_in(usage, from, to)
+            .filter(|((_, kk, _, _), r)| kk == k && r.has_unpriced())
+            .map(|((_, _, m, _), _)| m.as_str())
+            .filter(|m| !m.is_empty() && !prices::has_price(m))
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        if !models.is_empty() {
+            out.push_str(",\"unpriced\":");
+            write_unpriced(out, models.into_iter());
+        }
+        out.push('}');
+    }
+    out.push(']');
+}
+
+/// The rows of `usage` whose buckets start in `[from, to)`.
+pub fn rows_in(usage: &BTreeMap<BucketKey, DayRow>, from: i64, to: i64) -> impl Iterator<Item = (&BucketKey, &DayRow)> {
+    usage.range((from, Kind::Claude, String::new(), String::new())..).take_while(move |((b, ..), _)| *b < to)
+}
+
+/// `usage` summed per local day of `zones`, kind, model and repository,
+/// from the day of `since` on (0 or less: all of it).
+pub fn day_table(usage: &BTreeMap<BucketKey, DayRow>, zones: &crate::zonelog::ZoneLog, since: i64) -> BTreeMap<DayKey, DayRow> {
+    let mut out: BTreeMap<DayKey, DayRow> = BTreeMap::new();
+    let from = if since > 0 { zones.day_start(since) } else { i64::MIN };
+    // the day of the last bucket: buckets are in time order
+    let (mut lo, mut hi, mut date) = (i64::MAX, i64::MIN, String::new());
+    for ((b, k, m, r), row) in rows_in(usage, from, i64::MAX) {
+        if *b < lo || *b >= hi {
+            (lo, hi, date) = (zones.day_start(*b), zones.day_start_add(*b, 1), zones.date(*b));
+        }
+        out.entry((date.clone(), *k, m.clone(), r.clone())).or_default().add(row);
+    }
+    out
 }
 
 #[derive(Default)]
 pub struct State {
     pub files: Vec<Tail>,
-    pub days: BTreeMap<DayKey, DayRow>,
+    /// `B` lines: usage by bucket
+    pub usage: BTreeMap<BucketKey, DayRow>,
+    /// `D` lines: an older version's per-day rows (formats 1 and 2), read
+    /// only to convert them (`Tracker::migrate`)
+    pub old_days: BTreeMap<DayKey, DayRow>,
     pub limits: Vec<(Kind, Limit)>,
     /// OpenCode databases: path, cursor (ms) and the ids counted near it
     pub opencode: Vec<(PathBuf, i64, opencode::Counted)>,
@@ -2444,7 +2850,8 @@ fn merge_state(st: &mut State, b: State) {
             None => st.minutes.push(m),
         }
     }
-    st.days.extend(b.days);
+    st.usage.extend(b.usage);
+    st.old_days.extend(b.old_days);
     for (h, t) in b.seen.keys {
         st.seen.keys.insert(h, t);
         st.journal_keys.push((h, t));
@@ -2456,11 +2863,11 @@ fn merge_state(st: &mut State, b: State) {
     }
 }
 
-/// `D` lines.
-pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a DayKey, &'a DayRow)>) {
-    for ((d, k, m, r), row) in rows {
+/// `B` lines (and `U` lines after rows with unpriced tokens).
+pub(super) fn write_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a BucketKey, &'a DayRow)>) {
+    for ((b, k, m, r), row) in rows {
         let u = &row.u;
-        let _ = write!(s, "D\t{d}\t{}\t", k.name());
+        let _ = write!(s, "B\t{b}\t{}\t", k.name());
         json::write_str(s, m);
         s.push('\t');
         json::write_str(s, r);
@@ -2471,10 +2878,10 @@ pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a
             }
             None => s.push('-'),
         }
-        let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
-        // a line kind of its own: older builds skip it and keep the D line
+        let _ = writeln!(s, "\t{}\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min, row.approx as u8);
+        // a line kind of its own: older builds skip it and keep the B line
         if row.unpriced > 0 {
-            let _ = write!(s, "U\t{d}\t{}\t", k.name());
+            let _ = write!(s, "U\t{b}\t{}\t", k.name());
             json::write_str(s, m);
             s.push('\t');
             json::write_str(s, r);
@@ -2598,7 +3005,8 @@ pub fn parse_state(text: &str) -> State {
                     ..Tail::default()
                 });
             }
-            Some("D") if f.len() == 14 => {
+            // B: a bucket's row; D: an older version's day row
+            Some(tag @ ("B" | "D")) if (tag == "B" && f.len() >= 14) || (tag == "D" && f.len() == 14) => {
                 let (Some(k), Some(m), Some(r)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4])) else { continue };
                 let u = Usage {
                     inp: unum(5).unwrap_or(0),
@@ -2608,13 +3016,28 @@ pub fn parse_state(text: &str) -> State {
                     reason: unum(9).unwrap_or(0),
                     cost: f[10].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0),
                 };
-                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0), unpriced: 0 };
-                st.days.insert((f[1].to_string(), k, m, r), row);
+                let row = DayRow {
+                    u,
+                    reqs: unum(11).unwrap_or(0),
+                    sessions: unum(12).unwrap_or(0),
+                    active_min: unum(13).unwrap_or(0),
+                    unpriced: 0,
+                    approx: f.get(14) == Some(&"1"),
+                };
+                if tag == "D" {
+                    st.old_days.insert((f[1].to_string(), k, m, r), row);
+                } else if let Some(b) = num(1).filter(|b| b.rem_euclid(BUCKET_SECS) == 0) {
+                    st.usage.insert((b, k, m, r), row);
+                }
             }
-            // the unpriced tokens of the D row before it
+            // the unpriced tokens of the B (or D) row before it
             Some("U") if f.len() == 6 => {
                 let (Some(k), Some(m), Some(r), Some(n)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]), unum(5)) else { continue };
-                if let Some(row) = st.days.get_mut(&(f[1].to_string(), k, m, r)) {
+                let row = match num(1) {
+                    Some(b) => st.usage.get_mut(&(b, k, m, r)),
+                    None => st.old_days.get_mut(&(f[1].to_string(), k, m, r)),
+                };
+                if let Some(row) = row {
                     row.unpriced = n;
                 }
             }
@@ -2659,18 +3082,42 @@ pub fn parse_state(text: &str) -> State {
     st
 }
 
-/// The `g` answer without a daemon: the per-day table and limits from the
-/// state file (no live sessions).
-pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
+/// The `g` answer without a daemon: the per-day table (in this machine's
+/// zones, `<data>/tz`) and limits from the agents' files (no live sessions).
+/// An older version's store, not converted yet, gives its day rows as
+/// they are.
+/// It answers `req`'s per-day rows and ranges.
+pub fn offline_answer(data_dir: &Path, now: i64, req: &crate::proto::usage::AgentsRequest) -> String {
+    let since = req.since;
     let dir = data_dir.join("agents");
-    let mut st = std::fs::read(dir.join(STATE_FILE)).map(|b| parse_state(&String::from_utf8_lossy(&b))).unwrap_or_default();
-    if let Ok(j) = std::fs::read(dir.join(JOURNAL_FILE)) {
-        replay(&mut st, &String::from_utf8_lossy(&j));
+    let read = |name: &str| std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let mut st = read(STATE_FILE).map(|t| parse_state(&t)).unwrap_or_default();
+    if let Some(j) = read(JOURNAL_FILE) {
+        replay(&mut st, &j);
     }
+    let older = read(DAYS_FILE).map(|t| parse_state(&t)).unwrap_or_default();
+    let mut usage = older.usage;
+    usage.extend(st.usage);
+    let zones = crate::zonelog::ZoneLog::load(data_dir);
+    if usage.is_empty() {
+        // an older version's store, not converted yet (the daemon does
+        // that): its day rows, each at the start of its day, approximate
+        let mut old = older.old_days;
+        old.extend(st.old_days);
+        merge_old_days(&mut usage, &zones, old, i64::MIN);
+    }
+    let table = if since > 0 { day_table(&usage, &zones, since) } else { BTreeMap::new() };
     let mut o = format!("{{\"t\":{now},\"details\":true,\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"limits\":");
     write_limits(&mut o, &st.limits, now);
     o.push_str(",\"spark\":[],\"days\":");
-    write_days(&mut o, &st.days, since, true);
+    write_days(&mut o, &table, true);
+    if !req.ranges.is_empty() {
+        o.push_str(",\"ranges\":");
+        write_ranges(&mut o, &usage, req.by, &req.ranges, true);
+        if let Some(((b, ..), _)) = usage.first_key_value() {
+            let _ = write!(o, ",\"oldest_t\":{b}");
+        }
+    }
     o.push('}');
     o
 }
@@ -2698,18 +3145,18 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
         e.1 += f.off;
     }
     println!(
-        "backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows",
+        "backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} bucket rows",
         tr.o.retention / 86400,
         tr.bytes_read / 1_000_000,
         (w1 - w0) as f64 / 1e9,
         (c1 - c0) as f64 / 1e9,
-        tr.days.len()
+        tr.usage.len()
     );
     for (k, (files, bytes)) in &per {
         println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
     }
     let mut cost: BTreeMap<(&str, &str), f64> = BTreeMap::new();
-    for ((_, k, m, _), r) in &tr.days {
+    for ((_, k, m, _), r) in &tr.usage {
         if let Some(c) = r.u.cost {
             *cost.entry((k.name(), m.as_str())).or_default() += c;
         }

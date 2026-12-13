@@ -17,11 +17,11 @@ bedside storage [--target SIZE|auto|off] [--dry-run]
                                                   one total size for this machine's history (below)
 bedside show [-n 30]                              the latest samples, one line each
 bedside tail [-n 10]                              the same, then follow new samples
-bedside summary --since 7d [--json]               avg/p5/p50/p95/max, time above thresholds,
+bedside summary --since 7d [--json] [--tz Z]      avg/p5/p50/p95/max, time above thresholds,
                                                   kWh, cost, idle floor and its yearly cost,
                                                   cpu/load1/mem.used by local hour of day
 bedside jobs [--since 7d] [--by label|as|repo] [--json]
-bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
+bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1] [--tz Z]
 bedside agents --live [--json] [--privacy 1]      running coding-agent sessions
 bedside agents-backfill [--since 30d] [--apply] [--days-only]
                                                   rebuild the tok.*/ses.* series from the agents' logs
@@ -29,7 +29,7 @@ bedside prices [--defaults]                       the agent price table in use, 
 bedside alerts [--json]                           active and recent alerts (docs/ALERTS.md)
 bedside ports [--json] [--env A,B]                listening TCP and UDP sockets and their processes
 bedside discover [--json]                         daemons on the local network that advertise themselves
-bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
+bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] [--tz Z] --csv
 bedside fsck                                      verify every chunk (CRC and decode)
 bedside connect --stdio                           the local daemon's protocol on stdin/stdout
 bedside token add NAME | list | revoke NAME       API client tokens (docs/SECURITY.md)
@@ -62,6 +62,18 @@ dev-build-version
 `--since` and `--until` accept `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a
 local time such as `2026-12-01` or `"2026-12-01 08:00"`.
 
+**Time zones.** `--tz` (the TUI, `summary`, `agents`, `export`; the
+config's `tz` sets the default) names the zone days and times are shown
+in: `local` (this machine's, the default), `host` (the host's: its
+daemon's `tz`, else its UTC offset), `UTC`, an IANA name
+(`Asia/Kolkata`) or an offset (`+05:30`). A `--since`/`--until` date or
+time is read in it. `summary` shows its range and the hour-of-day table
+in it; `export` writes its `time` column as ISO 8601 with the offset
+(`2026-12-08T14:00:05+01:00`) in it; `agents --by day` and the agents
+totals sum the host's UTC 15-minute buckets into the days of that zone
+(docs/CODING-AGENTS.md). With `host`, or a daemon from before the
+buckets, `agents` shows the daemon's own days and says so.
+
 Each command takes only the options listed for it: an unknown option, one
 the command does not use, a bad value (`--interval abc`, `-n 0`,
 `--privacy 3`) or an option missing its value is an error (exit code 2)
@@ -89,6 +101,8 @@ column is `mem press`, the memory-pressure percentage); disk and network
 are summed over physical disks and interfaces (not Tailscale or VPNs); `W`
 is the plug, the whole Mac, or the CPU package; the GPU is the first one.
 
+`export --csv` writes a `time` column (ISO 8601 with the UTC offset, in
+the `--tz` zone) and a `unix` column, then one column per series.
 `export --wall` adds a `wall_w` column, the estimated power at the wall.
 `--step` averages the samples into buckets of that size.
 

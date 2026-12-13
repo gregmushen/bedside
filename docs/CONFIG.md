@@ -42,6 +42,7 @@ agent_coord_dir = "~/.local/state/agent-coord"
 cgroup_root = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph per kind)
+tz = "local"                  # the zone days and times are shown in: local, host, UTC, an IANA name, +05:30
 ```
 
 | Key | Default | Meaning |
@@ -59,6 +60,7 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph 
 | `cgroup_root` | `/sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service` | Linux: the cgroup tree jobs' scopes are looked for in |
 | `mouse` | `true` | Mouse and touch reporting in the TUI; `--no-mouse` turns it off |
 | `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind |
+| `tz` | `"local"` | The zone the TUI, `summary`, `agents` and `export` show days and times in: `"local"` (this machine's), `"host"` (the host's), `"UTC"`, an IANA name (`"Asia/Kolkata"`) or an offset (`"+05:30"`); `--tz` overrides it (docs/CLI.md) |
 
 ## `[retention]`
 

@@ -163,7 +163,7 @@ pub struct View {
 
 impl View {
     /// Ask for the live list at most every 2 s (without details at
-    /// privacy 1 and above).
+    /// privacy 1 and above), the periods in the zone shown (`--tz`).
     pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8) {
         let now = sys::mono_ns();
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
@@ -171,12 +171,16 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+        let flags = o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 };
+        crate::agentzone::encode_periods(&mut b, flags, o.agent_days, &crate::agentzone::view(), sys::now());
         let _ = cn.send(&b);
     }
 
     /// `days`: the custom period (`agent_days`).
     pub fn on_agents(&mut self, payload: &[u8], days: u16) {
+        // ranges summed for the zone shown: as periods
+        let local = crate::agentzone::localize(payload, &crate::agentzone::view());
+        let payload = local.as_deref().unwrap_or(payload);
         self.raw.clear();
         self.raw.extend_from_slice(payload);
         self.cached_at = 0;

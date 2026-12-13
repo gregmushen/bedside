@@ -83,19 +83,25 @@ pub struct AgPeriod {
 // ------------------------------------------------------------- periods
 
 /// The local midnight that starts the last `days` calendar days, today
-/// included (as the agents' periods count them). The day is found from
-/// local noon stepped back whole days (a 23- or 25-hour day does not land
-/// on the wrong day), and its start from its date (subtracting the clock
-/// time is an hour off on a DST change day).
+/// included (as the agents' periods count them), in the zone shown
+/// (`--tz`; this machine's for `host`). Counted in calendar days, so a 23-
+/// or 25-hour day on the way does not land on the wrong day.
 pub fn period_start(days: u16, now: i64) -> i64 {
-    let since_midnight = |t: i64| {
-        let tm = sys::local_tm(t);
-        (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64
-    };
-    let noon = now - since_midnight(now) + 12 * 3600;
-    let t = noon - (days.max(1) as i64 - 1) * 86400;
-    let tm = sys::local_tm(t);
-    sys::parse_time(&format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday), now).unwrap_or(t - since_midnight(t))
+    let view = crate::agentzone::view();
+    let z = view.zone().unwrap_or(&crate::tz::Zone::Local);
+    z.day_start_add(now, -(days.max(1) as i64 - 1))
+}
+
+/// `period_start` for one host: with `--tz host`, in the host's own zone
+/// (its info's `tz`, else its offset), as its agents' periods are.
+pub(in crate::tui) fn host_period_start(info: &super::Info, days: u16, now: i64) -> i64 {
+    match crate::agentzone::view() {
+        crate::agentzone::View::Host => {
+            let z = crate::tz::Zone::of_host(info.get("tz"), info.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(crate::tz::Zone::Local);
+            z.day_start_add(now, -(days.max(1) as i64 - 1))
+        }
+        crate::agentzone::View::Zone(_) => period_start(days, now),
+    }
 }
 
 /// The agents' name of the period: "today", "7d", ...
@@ -158,7 +164,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
         return;
     }
     let now = sys::now();
-    let start = period_start(days, now);
+    let start = host_period_start(&h.info, days, now);
     if h.period_req_ns != 0 && now_ns.saturating_sub(h.period_req_ns) < PERIOD_EVERY_NS && h.period_start == start {
         return;
     }
@@ -168,7 +174,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
     let mut b = Vec::with_capacity(256);
     let mut pend = 0;
     if h.info.get("agents").is_some() {
-        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | proto::AGENTS_NO_DETAILS, agent_days);
+        crate::agentzone::encode_periods(&mut b, proto::AGENTS_NO_DETAILS, agent_days, &crate::agentzone::view(), now);
         pend |= PEND_AGENTS;
     }
     if h.info.get("jobs") == Some("1") {
@@ -307,10 +313,10 @@ pub(crate) fn order(f: &Fleet, privacy: u8) -> Vec<usize> {
 }
 
 /// The period view's hosts, in its order.
-fn porder(f: &Fleet, privacy: u8, start: i64, pname: &str) -> Vec<(usize, PRow)> {
+fn porder(f: &Fleet, privacy: u8, days: u16, now: i64, pname: &str) -> Vec<(usize, PRow)> {
     let needle = f.filter.to_lowercase();
     let mut v: Vec<usize> = (0..f.hosts.len()).filter(|&i| !f.hosts[i].dup && matches(&f.hosts[i], &needle, privacy)).collect();
-    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, start, pname)).collect();
+    let rows: Vec<PRow> = f.hosts.iter().map(|h| prow(h, host_period_start(&h.info, days, now), pname)).collect();
     if let Some(c) = f.psort {
         sort_by_key(
             &mut v,
@@ -859,10 +865,10 @@ pub(super) fn draw_period(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str,
     }
     refresh_agents(f);
     let days = f.period_days(cx.o.agent_days);
-    let start = period_start(days, sys::now());
-    f.refresh_copies(Some(start));
+    let now = sys::now();
+    f.refresh_copies(Some(days));
     let pname = period_name(days);
-    let rows = porder(f, cx.privacy, start, &pname);
+    let rows = porder(f, cx.privacy, days, now, &pname);
     let tx = super::super::view_title(s, "fleet", " · energy, cost, tokens · ", 0);
     s.text(tx, 0, &period_label(days), cx.hi_st(), w.saturating_sub(tx));
     let footer = hh >= 4;

@@ -24,6 +24,8 @@ pub struct AgentsRequest {
     since: i64,
     flags: u8,
     days: u16,
+    by: u8,
+    ranges: Vec<(i64, i64)>,
 }
 
 impl AgentsRequest {
@@ -56,6 +58,29 @@ impl AgentsRequest {
         self
     }
 
+    /// Add `ranges`: the usage summed over each `[from, to)` span of time
+    /// (docs/PROTOCOL.md, "Usage ranges"), such as the days of a time zone
+    /// the caller computes, per kind or, with `by_key`, per kind, model and
+    /// repository; at most [`proto::usage::MAX_RANGES`] are sent.
+    ///
+    /// ```
+    /// use bedside_client::AgentsRequest;
+    /// use std::time::{Duration, UNIX_EPOCH};
+    ///
+    /// let day = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    /// let r = AgentsRequest::new().ranges([day..day + Duration::from_secs(86400)], false);
+    /// assert_eq!(r.request().ranges.len(), 1);
+    /// ```
+    pub fn ranges(mut self, spans: impl IntoIterator<Item = Range<SystemTime>>, by_key: bool) -> AgentsRequest {
+        self.by = if by_key { proto::usage::BY_KEY } else { proto::usage::BY_KIND };
+        self.ranges = spans
+            .into_iter()
+            .map(|r| (proto::unix_secs(r.start), proto::unix_secs(r.end).max(proto::unix_secs(r.start))))
+            .take(proto::usage::MAX_RANGES)
+            .collect();
+        self
+    }
+
     /// Leave uncached input tokens out of the rates (tokens per minute and
     /// the graphs; [`proto::AGENTS_SKIP_INPUT`]).
     pub fn skip_input(mut self) -> AgentsRequest {
@@ -81,16 +106,16 @@ impl AgentsRequest {
         self.flags
     }
 
-    /// The request as the frame carries it ([`proto::AgentsQuery`]).
-    pub fn query(&self) -> proto::AgentsQuery {
+    /// The request as the frame carries it ([`proto::usage::AgentsRequest`]).
+    pub fn request(&self) -> proto::usage::AgentsRequest {
         let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
-        proto::AgentsQuery { since: self.since, flags: self.flags, days, bounds: Vec::new() }
+        proto::usage::AgentsRequest { since: self.since, flags: self.flags, days, by: self.by, ranges: self.ranges.clone() }
     }
 
     /// The request frame.
     pub fn frame(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(18);
-        self.query().encode(&mut b);
+        let mut b = Vec::with_capacity(19 + 16 * self.ranges.len());
+        proto::usage::encode(&mut b, &self.request());
         b
     }
 }
@@ -358,20 +383,28 @@ mod tests {
     #[test]
     fn agents_frames() {
         let mut b = Vec::new();
-        proto::AgentsQuery::default().encode(&mut b);
+        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
         assert_eq!(AgentsRequest::new().frame(), b);
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
-        let q = proto::AgentsQuery {
+        let q = proto::usage::AgentsRequest {
             since: 1_800_000_000,
             flags: proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED,
             days: 90,
-            bounds: Vec::new(),
+            ..Default::default()
         };
-        assert_eq!(r.query(), q);
-        assert_eq!(proto::AgentsQuery::decode(&r.frame()[5..]).unwrap(), q);
+        assert_eq!(r.request(), q);
+        assert_eq!(proto::usage::decode(&r.frame()[5..]).unwrap(), q);
         let r = AgentsRequest::new().skip_input().skip_output();
         assert_eq!(r.flags(), proto::AGENTS_SKIP_INPUT | proto::AGENTS_SKIP_OUTPUT);
+        // ranges: the whole request as the daemon decodes it
+        let r = AgentsRequest::new().periods(None).ranges([t..t + Duration::from_secs(900), t..t], true);
+        let f = r.frame();
+        let got = proto::usage::decode(&f[5..]).unwrap();
+        assert_eq!(
+            (got.flags, got.by, got.ranges),
+            (proto::AGENTS_PERIODS, proto::usage::BY_KEY, vec![(1_800_000_000, 1_800_000_900), (1_800_000_000, 1_800_000_000)])
+        );
     }
 
     /// The typed process and listening requests: the frames they send and

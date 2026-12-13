@@ -407,6 +407,13 @@ impl Db {
 
     /// A query is running, or one is due at `now` (a full batch, or a
     /// change not read yet).
+    /// Read up to where it was when last asked: no query running, none
+    /// cut short, and at least one answered or failed (a database that
+    /// cannot be read does not hold anything up).
+    pub fn caught_up(&self) -> bool {
+        self.job.is_none() && !self.more && (self.queries > 0 || self.errors > 0)
+    }
+
     pub fn pending(&self, now: i64) -> bool {
         self.job.is_some() || (now >= self.retry_at && self.sig().is_some_and(|s| self.more || Some(s) != self.done_sig))
     }
@@ -544,6 +551,8 @@ impl Db {
         self.done_sig = None;
         let Some(bin) = sqlite3() else {
             self.last_err = "sqlite3 not found".into();
+            // a failure too: nothing waits on a database it cannot read
+            self.errors += 1;
             self.retry_at = now + 10 * RETRY_SECS;
             return;
         };
@@ -553,8 +562,14 @@ impl Db {
         };
         let immutable = self.unopened();
         let target = if immutable { immutable_uri(&self.path) } else { self.path.to_string_lossy().into_owned() };
-        let (Some(out), Some(err)) = (scratch(&self.tmp), scratch(&self.tmp)) else { return };
-        let (Ok(o2), Ok(e2)) = (out.try_clone(), err.try_clone()) else { return };
+        let (Some(out), Some(err)) = (scratch(&self.tmp), scratch(&self.tmp)) else {
+            self.errors += 1;
+            return;
+        };
+        let (Ok(o2), Ok(e2)) = (out.try_clone(), err.try_clone()) else {
+            self.errors += 1;
+            return;
+        };
         let child = Command::new(bin)
             .args(["-init", "/dev/null", "-readonly", "-batch", "-bail", "-noheader", "-ascii", "-cmd"])
             .arg(format!(".timeout {BUSY_MS}"))

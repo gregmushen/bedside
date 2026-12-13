@@ -1483,7 +1483,7 @@ mod tests {
         let info = s.info().unwrap();
         assert!(info.host().is_some());
         let mut b = Vec::new();
-        proto::AgentsQuery::default().encode(&mut b);
+        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
         assert!(matches!(s.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
         let l = s.listening().unwrap();
         assert_eq!((l[0].port, l[0].pid), (7777, Some(9)));

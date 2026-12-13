@@ -11,11 +11,11 @@ use crate::sys::LocalStream;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-/// The coding-agents request (`g`, [`AgentsQuery`]): per-day rows from
-/// `since` (0: none), `flags` (`AGENTS_*`), and the last `days` days as a
-/// period (0: none) with `AGENTS_PERIODS`.
+/// The coding-agents request (`g`, [`usage::AgentsRequest`]) without
+/// ranges: per-day rows from `since` (0: none), `flags` (`AGENTS_*`), and
+/// the last `days` days as a period (0: none) with `AGENTS_PERIODS`.
 pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
-    AgentsQuery { since, flags, days, bounds: Vec::new() }.encode(b);
+    usage::encode(b, &usage::AgentsRequest { since, flags, days, ..Default::default() });
 }
 
 /// A timeout of `n` milliseconds, as the client calls take it.

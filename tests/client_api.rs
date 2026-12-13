@@ -102,7 +102,7 @@ fn exercise(mut c: Client) {
 
     // the daemon's errors, typed
     let mut b = Vec::new();
-    proto::AgentsQuery::default().encode(&mut b);
+    proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
     assert!(matches!(c.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
     let mut b = Vec::new();
     let at = proto::begin(&mut b, req::JOB_SERIES);
@@ -252,7 +252,7 @@ fn requests_while_subscribed() {
     let zero = Some(Duration::ZERO);
     assert!(matches!(c.history_with_timeout(t - 86400, t, 1, &["cpu", "mem.used"], zero), Err(ConnError::Timeout)));
     let mut b = Vec::new();
-    proto::AgentsQuery::default().encode(&mut b);
+    proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
     assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
     assert!(c.info().unwrap().host().is_some());
     assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
@@ -268,7 +268,7 @@ fn requests_while_subscribed() {
         let info = live.info().unwrap();
         assert!(info.host().is_some(), "{info:?}");
         let mut b = Vec::new();
-        proto::AgentsQuery::default().encode(&mut b);
+        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
         assert!(matches!(live.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
         let ls = live.listening_report().unwrap();
         let me = ls.listeners.iter().find(|r| r.port == port && r.pid == Some(std::process::id()));
