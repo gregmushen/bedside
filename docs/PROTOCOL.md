@@ -512,7 +512,11 @@ below) the subject is `agents.<kind>` and the message "claude session
 waiting for input for 2m". A finished job's message ends with the
 agent-coord agent that held it ("job train finished after 1h (L7); it
 used the GPU; leased by wt-3"); such a client gets the message without
-"; leased by …" (the label stays).
+"; leased by …" (the label stays); a job message the daemon cannot take
+apart is sent as "job LEASE finished". A history file from before
+protocol 4 ("job train finished after 1h (L7, wt-3)") is rewritten in
+this form once when the daemon starts; the old file stays as
+`alerts.pre-v4` in the data directory.
 
 ```
 t=1797069060
