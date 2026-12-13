@@ -292,23 +292,34 @@ impl FakeDaemon {
     /// (both ways, so a client still sending it fails rather than blocks).
     fn read_request(&mut self, timeout: Option<Duration>, limit: Option<usize>) -> io::Result<(u8, Vec<u8>)> {
         loop {
-            if let (Some(n), Some(max)) = (self.conn.head_len(), limit)
-                && n > max
-            {
-                let ty = self.conn.partial_type().unwrap_or(0);
-                self.conn.stream().shutdown_both()?;
-                let error = proto::err::TOO_LARGE;
-                return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload: Vec::new(), error }));
-            }
+            self.refuse_oversized(limit)?;
             if let Some(f) = self.conn.poll_frame().map_err(io::Error::from)? {
                 return Ok(f);
             }
-            match self.conn.fill(timeout).map_err(io::Error::from)? {
+            // (a length over the frame limit fails `fill` itself: it is
+            // refused as one over `limit`, not passed on as that error)
+            let filled = self.conn.fill(timeout);
+            self.refuse_oversized(limit)?;
+            match filled.map_err(io::Error::from)? {
                 Fill::Ready => {}
                 Fill::Eof => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                 Fill::WouldBlock => return Err(io::Error::from(io::ErrorKind::TimedOut)),
             }
         }
+    }
+
+    /// Close the connection both ways when the request arriving claims a
+    /// length over `limit`, and say why.
+    fn refuse_oversized(&mut self, limit: Option<usize>) -> io::Result<()> {
+        if let (Some(n), Some(max)) = (self.conn.head_len(), limit)
+            && n > max
+        {
+            let ty = self.conn.partial_type().unwrap_or(0);
+            self.conn.stream().shutdown_both()?;
+            let error = proto::err::TOO_LARGE;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload: Vec::new(), error }));
+        }
+        Ok(())
     }
 
     /// Answer requests in a thread of its own until the client is gone:
@@ -480,6 +491,14 @@ mod tests {
         let e = d.request().unwrap_err();
         let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
         assert_eq!((r.ty, r.error), (0, proto::err::TOO_LARGE));
+        assert!(c.info().is_err());
+        // a length over the frame limit too, which the connection itself
+        // refuses to buffer
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        c.conn().send(&(proto::MAX_FRAME + 1).to_le_bytes()).unwrap();
+        let e = d.request().unwrap_err();
+        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+        assert_eq!(r.error, proto::err::TOO_LARGE);
         assert!(c.info().is_err());
         // raw_request takes it as it is
         let (mut c, mut d) = FakeDaemon::pair().unwrap();

@@ -366,12 +366,13 @@ fn event_lines(p: &[u8]) -> usize {
     p.split(|&b| b == b'\n').filter(|l| l.starts_with(b"ev=")).count()
 }
 
-/// The events a dropped `H` payload stood for: one each, and what each
-/// resync in it counted.
-fn lost_in(p: &[u8]) -> u64 {
+/// What a dropped `H` payload stood for: its events (one each, and what
+/// each resync in it counted), and its lines that do not read (a frame
+/// without its header is one, as [`Subscription`] keeps it).
+fn lost_in(p: &[u8]) -> (u64, u64) {
     match proto::events::parse_bounded(p, 0, 0) {
-        Ok(f) => f.dropped,
-        Err(_) => event_lines(p) as u64,
+        Ok(f) => (f.dropped, f.malformed_dropped),
+        Err(_) => (event_lines(p) as u64, 1),
     }
 }
 
@@ -396,6 +397,8 @@ struct Pending {
     /// events in `H` frames dropped from `held` (past [`MAX_HELD`] frames
     /// or [`MAX_EVENTS`] events): owed as one [`EventKind::Resync`]
     events_lost: u64,
+    /// malformed event lines in those frames
+    malformed_lost: u64,
     /// answers still to come for requests that timed out: skipped
     stale: usize,
     /// a hello was sent and the daemon's challenge is still to come (a
@@ -422,7 +425,9 @@ impl Pending {
                 && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::EVENTS)
                 && let Some((_, f)) = self.held.remove(i)
             {
-                self.events_lost += lost_in(&f);
+                let (events, malformed) = lost_in(&f);
+                self.events_lost += events;
+                self.malformed_lost += malformed;
                 self.held_events -= 1;
                 self.held_event_count -= event_lines(&f);
             }
@@ -1034,6 +1039,7 @@ impl Subscription {
                 (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")], 0, 0)
             }
         };
+        let bad_past = bad_past.saturating_add(std::mem::take(&mut self.pend.malformed_lost));
         self.malformed_dropped = self.malformed_dropped.saturating_add(bad_past);
         for m in bad {
             if self.malformed.len() == MAX_MALFORMED {
@@ -1668,6 +1674,32 @@ mod tests {
         let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
         assert!(got.len() <= MAX_EVENTS);
         assert_eq!(dropped as usize + got.len() - 1, 100 + frames * per);
+    }
+
+    /// Malformed lines in frames dropped while a request waits are counted
+    /// in `malformed_dropped` with the rest: every line is either handed
+    /// out or counted.
+    #[test]
+    fn malformed_lines_dropped_during_a_request_are_counted() {
+        let (mut s, mut d) = subscribed();
+        let frames = MAX_HELD + 1;
+        let per = MAX_MALFORMED;
+        let bad: String = (0..per).map(|_| "ev=resync\tdropped=x\n").collect();
+        let mut out = Vec::new();
+        for f in 0..frames {
+            text_answer(&mut out, resp::EVENTS, format!("t={f}\n{bad}").as_bytes());
+        }
+        text_answer(&mut out, resp::INFO, b"host=h\n");
+        let w = std::thread::spawn(move || {
+            d.write_all(&out).unwrap();
+            d
+        });
+        s.set_timeout(Some(Duration::from_secs(10)));
+        assert_eq!(s.info().unwrap().host(), Some("h"));
+        let _d = w.join().unwrap();
+        let got = s.drain_events().unwrap();
+        assert_eq!(got.malformed.len(), MAX_MALFORMED);
+        assert_eq!(got.malformed.len() as u64 + got.malformed_dropped, (frames * per) as u64);
     }
 
     /// Events nobody takes are kept up to MAX_EVENTS; past that they are
