@@ -113,7 +113,7 @@ loop {
     let e = live.next_event(None)?;
     match e.kind {
         EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
-        EventKind::JobEnded(j) => println!("job {} ({}) ended at {:?}", j.lease, j.label, j.end),
+        EventKind::JobEnded(j) => println!("job {} ({}) ended at {:?}", j.lease.as_deref().unwrap_or("-"), j.label, j.end),
         EventKind::ListenerOpened(l) => println!("{} {}:{} opened by {}", l.proto.name(), l.addr, l.port, l.name),
         EventKind::AlertFired(a) => println!("alert: {}", a.msg),
         EventKind::Resync { dropped } => println!("{dropped} events lost: ask for the state again"),
@@ -122,6 +122,19 @@ loop {
 }
 # Ok::<(), bedside_client::ConnError>(())
 ```
+
+Events and samples are taken apart: events wait in the subscription
+until `events()` or `next_event()` takes them, and `next()`, `latest()`
+and `latest_or_wait()` read past them without dropping them.
+`latest()`/`latest_or_wait()` return only the newest sample (older
+samples are dropped, their events are not), so a program on a timer calls
+`latest_or_wait()` for the display and then drains `events()` each tick;
+events nobody drains pile up into one `Resync`. An event of a name this
+version does not know comes as `EventKind::Unknown(name)`; a line that
+does not read is not an event, and `malformed_events()` hands it out for
+logging. Fields the daemon leaves out (not known, or withheld) are `None`;
+`AgentSession::state` is an `AgentState` (`Working`, `Idle`, `Recent`,
+`Gone`, or `Other` for one this version does not know).
 
 Events say what changes after the subscribe: ask for the state as it is
 first (agents, jobs, `listening()`, `alerts()`) and apply them to it. The

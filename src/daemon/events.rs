@@ -5,7 +5,7 @@
 //! through a bounded queue per subscriber.
 use crate::links::{AgentSnap, JobLink};
 use crate::proto::alerts::{Alert, State};
-use crate::proto::events::{self, AgentDetails, AgentSession, EventKind, Job};
+use crate::proto::events::{self, AgentDetails, AgentSession, AgentState, EventKind, Job};
 use crate::proto::listening::Listener;
 use crate::proto::{self, resp};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -156,14 +156,25 @@ pub(super) struct Feed {
 /// to be cut down per view.
 pub(super) type Pass = Vec<EventKind>;
 
+/// A text that is there: None for an empty one.
+fn some(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// A time that is known: None for 0 (or before).
+fn known(t: i64) -> Option<i64> {
+    (t > 0).then_some(t)
+}
+
 fn session_of(s: &AgentSnap, id: u64, state: &str, details: bool) -> AgentSession {
     let mut a = AgentSession::default();
-    (a.id, a.kind, a.state, a.pid) = (id, s.kind.to_string(), state.to_string(), s.pid.max(0) as u32);
-    (a.model, a.start, a.last) = (s.model.clone(), s.start, s.last);
+    (a.id, a.kind, a.state) = (id, s.kind.to_string(), AgentState::from_name(state));
+    a.pid = u32::try_from(s.pid).ok().filter(|&p| p > 0);
+    (a.model, a.start, a.last) = (some(&s.model), known(s.start), known(s.last));
     a.details = details.then(|| {
         let mut d = AgentDetails::default();
-        (d.session, d.cwd, d.repo) = (s.session.clone(), s.cwd.clone(), s.repo.clone());
-        (d.worktree, d.branch, d.title) = (s.worktree.clone(), s.branch.clone(), s.title.clone());
+        (d.session, d.cwd, d.repo) = (some(&s.session), some(&s.cwd), some(&s.repo));
+        (d.worktree, d.branch, d.title) = (some(&s.worktree), some(&s.branch), some(&s.title));
         d
     });
     a
@@ -213,8 +224,8 @@ impl Feed {
         let mut prev = self.jobs.take().unwrap_or_default();
         let job = |j: &JobLink, end: Option<i64>| {
             let mut e = Job::default();
-            (e.lease, e.label, e.unit) = (j.lease.clone(), j.label.clone(), j.unit.clone());
-            (e.agent, e.repo, e.start, e.end) = (j.agent.clone(), j.repo.clone(), j.start, end);
+            (e.lease, e.label, e.unit) = (some(&j.lease), j.label.clone(), some(&j.unit));
+            (e.agent, e.repo, e.start, e.end) = (some(&j.agent), some(&j.repo), known(j.start), end);
             e
         };
         let mut next = BTreeMap::new();
@@ -417,10 +428,10 @@ fn for_view(e: &EventKind, view: View) -> std::borrow::Cow<'_, EventKind> {
         // as in `j`'s safe view: "job N" for the label, no agent or
         // repository, and no service's name for the unit
         EventKind::JobStarted(j) | EventKind::JobEnded(j) if !view.details => {
-            let label = crate::links::job_label(if j.lease.is_empty() { &j.unit } else { &j.lease });
-            let unit = crate::links::job_unit_safe(&j.unit).to_string();
+            let (lease, unit) = (j.lease.as_deref().unwrap_or(""), j.unit.as_deref().unwrap_or(""));
+            let label = crate::links::job_label(if lease.is_empty() { unit } else { lease });
             let mut b = j.clone();
-            (b.label, b.unit, b.agent, b.repo) = (label, unit, String::new(), String::new());
+            (b.label, b.unit, b.agent, b.repo) = (label, some(crate::links::job_unit_safe(unit)), None, None);
             Cow::Owned(if matches!(e, EventKind::JobStarted(_)) { EventKind::JobStarted(b) } else { EventKind::JobEnded(b) })
         }
         EventKind::ListenerOpened(l) | EventKind::ListenerClosed(l) if !view.args && l.args.is_some() => {
@@ -458,7 +469,7 @@ mod tests {
         AgentSnap { kind: "claude", session: session.into(), pid, state, cwd: "/src/secret-project".into(), title: "the title".into(), ..AgentSnap::default() }
     }
 
-    fn names(p: &Pass) -> Vec<&'static str> {
+    fn names(p: &Pass) -> Vec<&str> {
         p.iter().map(|e| e.name()).collect()
     }
 
@@ -485,12 +496,12 @@ mod tests {
         f.agents(vec![snap("a", 0, "recent"), snap("old", 0, "working")], &mut p);
         assert_eq!(names(&p), ["agent.ended", "agent.started", "agent.ended"]);
         let EventKind::AgentEnded(gone) = &p[2] else { panic!() };
-        assert_eq!(gone.state, "gone");
+        assert_eq!(gone.state, AgentState::Gone);
         p.clear();
         f.agents(vec![snap("a", 12, "idle"), snap("old", 0, "working")], &mut p);
         assert_eq!(names(&p), ["agent.started"]);
         let EventKind::AgentStarted(a) = &p[0] else { panic!() };
-        assert_eq!((a.id, a.state.as_str(), a.pid), (ids[0], "idle", 12), "the same id for the same session");
+        assert_eq!((a.id, &a.state, a.pid), (ids[0], &AgentState::Idle, Some(12)), "the same id for the same session");
         p.clear();
         f.agents(vec![snap("a", 12, "working"), snap("old", 0, "working")], &mut p);
         assert_eq!(names(&p), ["agent.working"]);
@@ -507,7 +518,7 @@ mod tests {
         f.jobs(vec![job("L2")], 102, &mut p);
         assert_eq!(names(&p), ["job.started", "job.ended"]);
         let EventKind::JobEnded(j) = &p[1] else { panic!() };
-        assert_eq!((j.lease.as_str(), j.start, j.end), ("L1", 100, Some(102)));
+        assert_eq!((j.lease.as_deref(), j.start, j.end), (Some("L1"), Some(100), Some(102)));
     }
 
     #[test]
@@ -531,7 +542,7 @@ mod tests {
         let without = frame(&p, View { details: true, args: false }, 5, &mut s);
         assert!(String::from_utf8_lossy(&with).contains("hunter2"));
         assert!(!String::from_utf8_lossy(&without).contains("hunter2"));
-        assert_eq!(events::parse(&without[5..]).len(), 3);
+        assert_eq!(events::parse(&without[5..]).unwrap().events.len(), 3);
     }
 
     #[test]
@@ -610,7 +621,7 @@ mod tests {
         q.drain(&mut out, 0, 7);
         let n = proto::frame_size(&out, usize::MAX).unwrap().unwrap();
         assert_eq!(out[4], resp::EVENTS);
-        let ev = events::parse(&out[5..n]);
+        let ev = events::parse(&out[5..n]).unwrap().events;
         assert_eq!(ev.len(), 1);
         assert_eq!(ev[0].kind, EventKind::Resync { dropped: QUEUE_EVENTS as u64 + 1 });
         // then the frame queued after the overflow

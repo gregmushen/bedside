@@ -147,12 +147,12 @@ impl FakeDaemon {
     /// let (client, mut daemon) = FakeDaemon::pair().unwrap();
     /// daemon.directory(&[("cpu", 10)]).unwrap();
     /// let mut job = Job::default();
-    /// job.lease = "L7".into();
+    /// job.lease = Some("L7".into());
     /// daemon.events(1_800_000_000_250, &[EventKind::JobStarted(job), EventKind::Resync { dropped: 2 }]).unwrap();
     ///
     /// let mut live = client.subscribe_events().unwrap();
     /// let e = live.next_event(None).unwrap();
-    /// assert!(matches!(&e.kind, EventKind::JobStarted(j) if j.lease == "L7"));
+    /// assert!(matches!(&e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L7")));
     /// assert_eq!(e.t_ms, 1_800_000_000_250);
     /// assert_eq!(live.next_event(None).unwrap().kind, EventKind::Resync { dropped: 2 });
     /// ```
@@ -430,6 +430,27 @@ mod tests {
         let Err(e) = c.subscribe() else { panic!("subscribed") };
         let (e, client) = e.into_parts();
         assert!(e.is_closed() && client.is_none(), "{e:?}");
+    }
+
+    /// Unknown events come as Unknown, malformed lines apart for logging,
+    /// and a frame without its header as one malformed line.
+    #[test]
+    fn unknown_and_malformed_events() {
+        use proto::events::EventKind;
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
+        d.events(7_000, &[EventKind::Unknown("disk.full".into())]).unwrap();
+        d.frame(resp::EVENTS, b"t=8000\nev=resync\tdropped=x\nev=resync\tdropped=2\n").unwrap();
+        d.frame(resp::EVENTS, b"ev=resync\tdropped=1\n").unwrap();
+        d.sample(9, &[Some(1.0)]).unwrap();
+        let Ok(mut s) = c.subscribe_events() else { panic!("subscribed") };
+        assert_eq!(s.next().unwrap().cpu(), Some(1.0));
+        let got: Vec<EventKind> = s.events().unwrap().into_iter().map(|e| e.kind).collect();
+        assert_eq!(got, [EventKind::Unknown("disk.full".into()), EventKind::Resync { dropped: 2 }]);
+        let bad = s.malformed_events().unwrap();
+        assert_eq!(bad.iter().map(|m| m.why).collect::<Vec<_>>(), ["bad dropped", "an events frame without its t= header, or not UTF-8"]);
+        assert_eq!(bad[0].line, "ev=resync\tdropped=x");
+        assert!(s.malformed_events().unwrap().is_empty());
     }
 
     #[test]

@@ -497,8 +497,8 @@ fn the_safe_view_names_jobs_generically() {
                 }
             };
             let started = (next_job(&mut events_full, false), next_job(&mut events_safe, false));
-            assert_eq!((started.0.label.as_str(), started.0.agent.as_str()), ("secret-live", "secret-agent"), "{tag}");
-            assert_eq!((started.1.lease.as_str(), started.1.agent.as_str(), started.1.repo.as_str()), ("L3", "", ""), "{tag}");
+            assert_eq!((started.0.label.as_str(), started.0.agent.as_deref()), ("secret-live", Some("secret-agent")), "{tag}");
+            assert_eq!((started.1.lease.as_deref(), started.1.agent.as_deref(), started.1.repo.as_deref()), (Some("L3"), None, None), "{tag}");
             let n3 = started.1.label.clone();
             assert!(n3.starts_with("job ") && n3 != l1.2 && n3 != l2.2, "{tag}: {n3}");
             // the live job in `j`: the same name
@@ -507,7 +507,7 @@ fn the_safe_view_names_jobs_generically() {
             child.kill().unwrap();
             child.wait().unwrap();
             let ended = next_job(&mut events_safe, true);
-            assert_eq!((ended.lease.as_str(), ended.label.as_str()), ("L3", n3.as_str()), "{tag}: the same name at the end");
+            assert_eq!((ended.lease.as_deref(), ended.label.as_str()), (Some("L3"), n3.as_str()), "{tag}: the same name at the end");
             // its summary is written once the tracker lets it go (about
             // 10 s after its process ended)
             let wait = Instant::now() + Duration::from_secs(30);

@@ -106,19 +106,20 @@ pub fn frames(data: &[u8]) {
                 }
             }
             resp::EVENTS => {
-                let got = proto::events::parse(p);
+                let Ok(got) = proto::events::parse(p) else { return };
                 let mut text = String::new();
-                proto::events::write_header(&mut text, got.first().map_or(0, |e| e.t_ms));
-                for e in &got {
+                proto::events::write_header(&mut text, got.t_ms);
+                for e in &got.events {
                     proto::events::write_line(&mut text, &e.kind);
                 }
-                let again = proto::events::parse(text.as_bytes());
-                assert_eq!(again.len(), got.len(), "events write back: {text:?}");
+                let again = proto::events::parse(text.as_bytes()).expect("events written read");
+                assert_eq!(again.events.len(), got.events.len(), "events write back: {text:?}");
+                assert!(again.malformed.is_empty(), "events written read: {text:?}");
                 // written again, they read the same (values are cut and
                 // cleaned on the first write only)
                 let mut text2 = String::new();
-                proto::events::write_header(&mut text2, again.first().map_or(0, |e| e.t_ms));
-                for e in &again {
+                proto::events::write_header(&mut text2, again.t_ms);
+                for e in &again.events {
                     proto::events::write_line(&mut text2, &e.kind);
                 }
                 assert_eq!(text, text2, "events written twice");
@@ -779,16 +780,16 @@ mod seeds {
             l.name = "mdns".into();
             l.args = Some("mdns -v".into());
             let mut details = AgentDetails::default();
-            (details.session, details.cwd) = ("s-1".into(), "/w".into());
+            (details.session, details.cwd) = (Some("s-1".into()), Some("/w".into()));
             let mut a = AgentSession::default();
-            (a.id, a.kind, a.state, a.pid, a.details) = (2, "codex".into(), "idle".into(), 77, Some(details));
+            (a.id, a.kind, a.state, a.pid, a.details) = (2, "codex".into(), proto::events::AgentState::Idle, Some(77), Some(details));
             let mut no_details = a.clone();
             no_details.details = None;
             let mut al = proto::alerts::Alert::default();
             (al.rule, al.subject, al.since, al.value) = ("busy".into(), "cpu".into(), BASE, Some(99.5));
             al.msg = "cpu 99.5 > 90".into();
             let mut job = Job::default();
-            (job.lease, job.label, job.start, job.end) = ("L3".into(), "test".into(), BASE, Some(BASE + 60));
+            (job.lease, job.label, job.start, job.end) = (Some("L3".into()), "test".into(), Some(BASE), Some(BASE + 60));
             let mut text = String::new();
             proto::events::write_header(&mut text, BASE * 1000 + 250);
             for k in [

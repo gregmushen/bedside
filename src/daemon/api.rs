@@ -1999,18 +1999,18 @@ mod tests {
     /// session's alert.
     fn every_kind() -> Vec<EventKind> {
         let mut details = AgentDetails::default();
-        details.session = "5e55-secret-id".into();
-        details.cwd = "/home/me/secret-project".into();
-        details.repo = "/home/me/secret-project".into();
-        details.branch = "secret-branch".into();
-        details.title = "secret title".into();
+        details.session = Some("5e55-secret-id".into());
+        details.cwd = Some("/home/me/secret-project".into());
+        details.repo = Some("/home/me/secret-project".into());
+        details.branch = Some("secret-branch".into());
+        details.title = Some("secret title".into());
         let mut session = AgentSession::default();
-        (session.id, session.kind, session.state, session.pid) = (1, "claude".into(), "working".into(), 4242);
-        (session.model, session.start, session.last) = ("opus".into(), 100, 160);
+        (session.id, session.kind, session.state, session.pid) = (1, "claude".into(), ev::AgentState::Working, Some(4242));
+        (session.model, session.start, session.last) = (Some("opus".into()), Some(100), Some(160));
         session.details = Some(details);
         let in_state = |state: &str| {
             let mut s = session.clone();
-            s.state = state.into();
+            s.state = ev::AgentState::from_name(state);
             s
         };
         let mut l = proto::listening::Listener::new(proto::listening::Proto::Tcp, "127.0.0.1".parse().unwrap(), 8080);
@@ -2021,8 +2021,8 @@ mod tests {
         (alert.rule, alert.subject, alert.since, alert.value) = ("wait".into(), "agents.claude.5e55-sec".into(), 150, Some(120.0));
         alert.msg = "claude session in secret-project (secret title) waiting for input for 2m".into();
         let mut job = Job::default();
-        (job.lease, job.label, job.unit) = ("L9".into(), "secret-label".into(), "secret-unit.service".into());
-        (job.agent, job.repo, job.start) = ("secret-agent".into(), "/home/me/secret-repo".into(), 100);
+        (job.lease, job.label, job.unit) = (Some("L9".into()), "secret-label".into(), Some("secret-unit.service".into()));
+        (job.agent, job.repo, job.start) = (Some("secret-agent".into()), Some("/home/me/secret-repo".into()), Some(100));
         let mut ended = job.clone();
         ended.end = Some(200);
         let mut v = vec![
@@ -2102,7 +2102,7 @@ mod tests {
         ];
         let kinds = every_kind();
         let check = |text: &str, open: bool, what: &str| {
-            let got = ev::parse(text.as_bytes());
+            let got = ev::parse(text.as_bytes()).unwrap().events;
             assert_eq!(got.len(), kinds.len(), "{what}: every event: {text}");
             for s in secrets {
                 assert_eq!(text.contains(s), open, "{what}: {s} in {text}");
@@ -2225,7 +2225,7 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(without_y, a, "the same bytes, less the events");
         assert!(!a.is_empty() && !ys.is_empty());
-        let all: Vec<ev::Event> = ys.iter().flat_map(|y| ev::parse(y.as_bytes())).collect();
+        let all: Vec<ev::Event> = ys.iter().flat_map(|y| ev::parse(y.as_bytes()).unwrap().events).collect();
         let mine = |e: &ev::Event, open: bool| match &e.kind {
             EventKind::ListenerOpened(l) if open => l.port == port && l.pid == Some(std::process::id()),
             EventKind::ListenerClosed(l) if !open => l.port == port && l.pid == Some(std::process::id()),
@@ -2252,7 +2252,7 @@ mod tests {
             (0..16)
                 .map(|k| {
                     let mut j = Job::default();
-                    (j.lease, j.label) = (format!("L{i}.{k}"), "x".repeat(1000));
+                    (j.lease, j.label) = (Some(format!("L{i}.{k}")), "x".repeat(1000));
                     EventKind::JobStarted(j)
                 })
                 .collect()
@@ -2299,7 +2299,7 @@ mod tests {
             rest = &rest[n..];
         }
         assert!(rest.is_empty());
-        let events: Vec<ev::Event> = events_of(&got).iter().flat_map(|y| ev::parse(y.as_bytes())).collect();
+        let events: Vec<ev::Event> = events_of(&got).iter().flat_map(|y| ev::parse(y.as_bytes()).unwrap().events).collect();
         let r = events.iter().position(|e| matches!(e.kind, EventKind::Resync { .. })).expect("a resync");
         assert_eq!(events.iter().filter(|e| matches!(e.kind, EventKind::Resync { .. })).count(), 1);
         let EventKind::Resync { dropped: told } = events[r].kind else { unreachable!() };

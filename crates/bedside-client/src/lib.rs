@@ -122,7 +122,49 @@
 //! meanwhile are held for [`Subscription::next`]. A client that stops
 //! reading loses events to one [`EventKind::Resync`], after which it asks
 //! for the state again. [`Info::serves_events`] says whether the daemon
-//! has events, before subscribing.
+//! has events, before subscribing; a daemon that refuses them gives the
+//! client back ([`SubscribeError`]).
+//!
+//! Events and samples are taken apart, and neither takes the other:
+//!
+//! - Events wait in the subscription (up to [`MAX_EVENTS`]) until
+//!   [`Subscription::events`] or [`Subscription::next_event`] takes them.
+//!   [`Subscription::next`], [`Subscription::latest`] and
+//!   [`Subscription::latest_or_wait`] read past them and keep them.
+//! - [`Subscription::latest`] and [`Subscription::latest_or_wait`] return
+//!   only the newest sample: the samples before it are dropped, the events
+//!   that came with them are not.
+//! - So a program on its own tick calls both each tick: the newest sample
+//!   for the display, then [`Subscription::events`] to drain what happened
+//!   meanwhile. One that only waits on samples still drains events now and
+//!   then, or they pile up to one [`EventKind::Resync`].
+//!
+//! ```no_run
+//! # fn main() -> Result<(), bedside_client::ConnError> {
+//! use std::time::Duration;
+//! let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe_events()?;
+//! loop {
+//!     // the newest sample (waiting up to 2 s for one)...
+//!     if let Ok(s) = live.latest_or_wait(Some(Duration::from_secs(2))) {
+//!         println!("cpu {:?} %", s.cpu());
+//!     }
+//!     // ...then every event since the last tick, in order
+//!     for e in live.events()? {
+//!         println!("{} at {}", e.kind.name(), e.t_ms);
+//!     }
+//!     // lines a daemon never sends: log them
+//!     for m in live.malformed_events()? {
+//!         eprintln!("{m}");
+//!     }
+//! }
+//! # }
+//! ```
+//!
+//! An event of a name this version does not know (from a newer daemon) is
+//! an [`EventKind::Unknown`] with its name; a line that does not read at
+//! all is not an event, and [`Subscription::malformed_events`] hands it
+//! out for logging. Fields a daemon leaves out (not known, or withheld by
+//! its `[api]` settings) are None.
 //!
 //! # Syncing after a reconnect
 //!
@@ -240,7 +282,7 @@ pub use addr::Addr;
 pub use bedside_proto as proto;
 pub use bedside_proto::alerts::{Alert, Alerts};
 pub use bedside_proto::changes::{Changes, Cursor};
-pub use bedside_proto::events::{AgentDetails, AgentSession, Event, EventKind, Job};
+pub use bedside_proto::events::{AgentDetails, AgentSession, AgentState, Event, EventKind, Job, Malformed};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
@@ -300,14 +342,23 @@ fn event_lines(p: &[u8]) -> usize {
 /// The events a dropped `H` payload stood for: one each, and what each
 /// resync in it counted.
 fn lost_in(p: &[u8]) -> u64 {
-    proto::events::parse(p)
-        .iter()
-        .map(|e| match e.kind {
-            EventKind::Resync { dropped } => dropped,
-            _ => 1,
-        })
-        .sum()
+    match proto::events::parse(p) {
+        Ok(f) => f
+            .events
+            .iter()
+            .map(|e| match e.kind {
+                EventKind::Resync { dropped } => dropped,
+                _ => 1,
+            })
+            .sum(),
+        Err(_) => event_lines(p) as u64,
+    }
 }
+
+/// Most malformed event lines a [`Subscription`] keeps until
+/// [`Subscription::malformed_events`] takes them; past it the oldest are
+/// dropped.
+pub const MAX_MALFORMED: usize = 64;
 
 /// What a connection holds between requests: live frames that arrived
 /// while a request waited for its answer, and how many answers are still
@@ -800,7 +851,7 @@ impl Client {
     ///     let e = live.next_event(None)?;
     ///     match e.kind {
     ///         EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
-    ///         EventKind::JobEnded(j) => println!("job {} ({}) ended", j.lease, j.label),
+    ///         EventKind::JobEnded(j) => println!("job {} ({}) ended", j.lease.as_deref().unwrap_or("-"), j.label),
     ///         EventKind::Resync { .. } => { /* ask for the state again */ }
     ///         _ => {}
     ///     }
@@ -841,6 +892,7 @@ impl Client {
             pend: self.pend,
             interval: self.interval,
             events: VecDeque::new(),
+            malformed: VecDeque::new(),
         };
         s.set_directory().map_err(SubscribeError::lost)?;
         Ok(s)
@@ -989,6 +1041,9 @@ pub struct Subscription {
     interval: Option<Duration>,
     /// events not yet taken, oldest first (at most [`MAX_EVENTS`])
     events: VecDeque<Event>,
+    /// event lines that did not read, oldest first (at most
+    /// [`MAX_MALFORMED`])
+    malformed: VecDeque<Malformed>,
 }
 
 impl Subscription {
@@ -1033,8 +1088,19 @@ impl Subscription {
     /// Keep the events of a `H` payload; past [`MAX_EVENTS`] those waiting
     /// are dropped for one [`EventKind::Resync`].
     fn keep_events(&mut self, payload: &[u8]) {
-        let mut new = proto::events::parse(payload);
-        let t_ms = new.first().map_or(0, |e| e.t_ms);
+        let (t_ms, mut new, bad) = match proto::events::parse(payload) {
+            Ok(f) => (f.t_ms, f.events, f.malformed),
+            Err(_) => {
+                let first = String::from_utf8_lossy(payload.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
+                (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")])
+            }
+        };
+        for m in bad {
+            if self.malformed.len() == MAX_MALFORMED {
+                self.malformed.pop_front();
+            }
+            self.malformed.push_back(m);
+        }
         let mut lost = std::mem::take(&mut self.pend.events_lost);
         if self.events.len() + new.len() + usize::from(lost > 0) > MAX_EVENTS {
             for e in self.events.drain(..).chain(new.drain(..)) {
@@ -1090,6 +1156,20 @@ impl Subscription {
             return Err(self.conn.eof_error());
         }
         Ok(self.events.drain(..).collect())
+    }
+
+    /// The event lines that did not read since the last call, oldest
+    /// first (at most [`MAX_MALFORMED`]): what a daemon never sends, kept
+    /// for the client to log. They are not events: [`Subscription::events`]
+    /// and [`Subscription::next_event`] skip them, and an event of a name
+    /// this version does not know is not one of them but an
+    /// [`EventKind::Unknown`]. Takes what has arrived, without waiting.
+    pub fn malformed_events(&mut self) -> Result<Vec<Malformed>, ConnError> {
+        let open = self.pull_events()?;
+        if !open && self.malformed.is_empty() && self.events.is_empty() {
+            return Err(self.conn.eof_error());
+        }
+        Ok(self.malformed.drain(..).collect())
     }
 
     /// The next event ([`Client::subscribe_events`]), waiting up to
@@ -1336,6 +1416,10 @@ impl Subscription {
     /// program that looks on its own schedule: it never falls behind, as
     /// older samples are dropped. A connection that ended after a sample
     /// gives that sample, and [`ConnError::Closed`] on the next call.
+    ///
+    /// Events that arrived with the samples are not dropped: they wait for
+    /// [`Subscription::events`], which a program with events calls each
+    /// tick too (crate docs, "Events").
     pub fn latest(&mut self) -> Result<Option<Sample<'_>>, ConnError> {
         let got = self.take_latest()?;
         Ok(got.then(|| self.sample()))
@@ -1346,7 +1430,8 @@ impl Subscription {
     /// the next one (None: no limit), and [`ConnError::Timeout`] if it does
     /// not come. For a program on its own schedule that must show
     /// something each tick. (`timeout` is a deadline for the whole wait,
-    /// not the subscription's timeout.)
+    /// not the subscription's timeout.) It returns a sample only: events
+    /// that arrive meanwhile wait for [`Subscription::events`].
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -1603,7 +1688,7 @@ mod tests {
 
     fn job(lease: &str) -> EventKind {
         let mut j = Job::default();
-        j.lease = lease.into();
+        j.lease = Some(lease.into());
         EventKind::JobStarted(j)
     }
 
@@ -1636,7 +1721,7 @@ mod tests {
         let leases: Vec<(i64, &str)> = got
             .iter()
             .map(|e| match &e.kind {
-                EventKind::JobStarted(j) => (e.t_ms, j.lease.as_str()),
+                EventKind::JobStarted(j) => (e.t_ms, j.lease.as_deref().unwrap_or("")),
                 _ => (0, ""),
             })
             .collect();
@@ -1648,7 +1733,7 @@ mod tests {
         live(&mut out, 103, &[40]);
         d.write_all(&out).unwrap();
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
-        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease == "L4"));
+        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L4")));
         assert_eq!(s.next().unwrap().time(), 102);
         assert_eq!(s.next().unwrap().time(), 103);
         assert!(matches!(s.next_event(Some(Duration::from_millis(20))), Err(ConnError::Timeout)));
@@ -1670,7 +1755,7 @@ mod tests {
         d.write_all(&out).unwrap();
         drop(d);
         let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
-        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease == "L6"));
+        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L6")));
         // the end may take a moment to show
         assert!(s.next_event(Some(Duration::from_secs(5))).unwrap_err().is_closed());
         assert!(s.events().unwrap_err().is_closed());

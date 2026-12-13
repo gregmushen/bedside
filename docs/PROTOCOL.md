@@ -577,15 +577,20 @@ line `t=<unix milliseconds>` (when the daemon looked), then one line per
 event, tab-separated `key=value` fields in any order, the first `ev`.
 Unknown `ev` names and keys must be ignored, and values hold no tabs or
 newlines (control characters become spaces; a text value is at most
-1024 bytes, cut on a character boundary).
+1024 bytes, cut on a character boundary). A field that is not known, or
+withheld, is left out rather than sent empty or as 0; the fields the
+table says are always sent are. A line without `ev` first, with a field
+without `=`, without a field it must have, or with a number that does not
+read is not one a daemon sends: a client skips it (and may log it), and
+reads the rest of the frame.
 
 | `ev` | when | fields |
 |------|------|--------|
-| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state`, `pid`, `model`, `start`, `last`; with details `details=1`, `session`, `cwd`, `repo`, `worktree`, `branch`, `title` |
+| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state` (always); `pid`, `model`, `start`, `last` when known; with details `details=1`, and `session`, `cwd`, `repo`, `worktree` (not the main one), `branch`, `title` when known |
 | `agent.working` | a running session starts working (`idle` → `working`, as `g` tells them apart) | as `agent.started` |
 | `agent.waiting` | a running session waits for input (`working` → `idle`) | as `agent.started` |
 | `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
-| `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, and the label and unit as `j` gives them |
+| `job.started` | an agent-coord job starts | `label` (always); `lease`, `unit` and `start` when known; `agent` (agent-coord's) and `repo` when known and `agent_details` allows, and the label and unit as `j` gives them |
 | `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end; the same `end` as its `j` summary and its `jobs.done` alert, which follow about 10 s later) |
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
@@ -603,8 +608,9 @@ is the daemon's number for a session (below 2^53), the same in all its
 events and in `g`'s `live` rows while the daemon runs, in every view: it
 is how a client matches events to the sessions it holds where the
 session id is withheld (it is a keyed hash, which says nothing of the
-session id). `start` and `last` are Unix seconds, `pid` 0 is
-no process found.
+session id). `start` and `last` are Unix seconds; `pid` is left out when
+no process was found. `state` is `working`, `idle`, `recent` or `gone`; a
+client keeps one it does not know as it is.
 
 ```
 t=1800000001250
@@ -618,8 +624,8 @@ ev=alert.fired	state=active	rule=disk_full	subject=fs.root.free%	since=180000000
 same `[api]` settings and its session (local, a token's encrypted
 session, or TCP with `auth = "off"`): a session's `details` and its
 fields, and a job's `agent`, `repo`, `label` and a service's `unit` name,
-where `agent_details` allows, as for `g` and `j` (else empty, "job N"
-with the number `j` and `w` give it, and empty); a listening process's
+where `agent_details` allows, as for `g` and `j` (else left out, "job N"
+with the number `j` and `w` give it, and left out); a listening process's
 `args` where `proc_args` allows, as for `t` (environment variables are
 never sent with events); a waiting session's alert with
 `subject=agents.<kind>` and no place or title in `msg` where
