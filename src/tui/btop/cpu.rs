@@ -46,7 +46,8 @@ pub(super) struct GpuRow<'a> {
     /// The label column's width, shared by the rows so their meters line up.
     lw: usize,
     generic: crate::tui::SBuf<8>,
-    /// The model (None at privacy 2), and whether another GPU has the same.
+    /// The model (None at privacy 2), and whether another GPU has the same
+    /// (as shortened: "NVIDIA GeForce RTX 3090" and "RTX 3090" are the same).
     name: Option<&'a str>,
     dup: bool,
     prefix: &'a str,
@@ -71,7 +72,13 @@ impl GpuRow<'_> {
         match self.name {
             Some(n) if tier < 2 => {
                 let n = if tier == 0 { n } else { short_gpu_name(n) };
-                if self.dup { sf!(48, "{n} #{}", self.gi) } else { sf!(48, "{n}") }
+                if self.dup {
+                    // a long model gives way to the number, which tells the rows apart
+                    let num = sf!(8, " #{}", self.gi);
+                    sf!(48, "{}{num}", sys::str_prefix(n, 48 - num.len()))
+                } else {
+                    sf!(48, "{n}")
+                }
             }
             _ => sf!(48, "{}", &*self.generic),
         }
@@ -101,7 +108,7 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
                 lw: (ulen(&generic) + 1).max(4),
                 generic,
                 name,
-                dup: name.is_some() && names.iter().filter(|n| **n == name).count() > 1,
+                dup: name.is_some_and(|a| names.iter().flatten().filter(|b| short_gpu_name(b) == short_gpu_name(a)).count() > 1),
                 prefix: pre,
                 util: k("u"),
                 used: k(used),

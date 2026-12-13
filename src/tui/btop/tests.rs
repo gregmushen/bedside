@@ -1487,6 +1487,15 @@ fn two_gpus_keep_gpu_totals_on_the_graph_and_name_their_rows_in_line() {
     st.info.set(st.info.as_str().replace("gpu.v0=V3D", "gpu.g1=RTX 3090").as_bytes());
     let rows = gpu_rows(&st);
     assert_eq!((&*rows[0].name_at(0), &*rows[1].name_at(1)), ("RTX 3090 #0", "RTX 3090 #1"));
+    // the same once shortened: numbered too
+    st.info.set(st.info.as_str().replace("gpu.g0=RTX 3090", "gpu.g0=NVIDIA GeForce RTX 3090").as_bytes());
+    let rows = gpu_rows(&st);
+    assert_eq!((&*rows[0].name_at(1), &*rows[1].name_at(1)), ("RTX 3090 #0", "RTX 3090 #1"));
+    // a model too long for the label keeps its number
+    let long = "NVIDIA RTX PRO 6000 Blackwell Workstation Edition";
+    st.info.set(st.info.as_str().replace("NVIDIA GeForce RTX 3090", long).replace("gpu.g1=RTX 3090", &format!("gpu.g1={long}")).as_bytes());
+    let rows = gpu_rows(&st);
+    assert!(rows[0].name_at(0).ends_with(" #0") && rows[1].name_at(0).ends_with(" #1"), "{}", &*rows[0].name_at(0));
 }
 
 #[test]
