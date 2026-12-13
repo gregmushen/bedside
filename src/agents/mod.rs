@@ -361,6 +361,14 @@ pub struct Tracker {
     dirty: bool,
     loaded: bool,
     discover_synced: bool,
+    /// the kinds whose log roots exist, seen at the start without reading
+    /// them: counted as present until the logs were first looked through
+    /// (and the OpenCode databases first read), so the daemon's info does
+    /// not say `agents=none` meanwhile (a first start, a conversion)
+    early_kinds: Vec<Kind>,
+    /// every OpenCode database found at the first look answered a read
+    /// (through failed tries: one that cannot be read keeps the hint)
+    oc_answered: bool,
     /// usage counted into the series this pass, and the rates it gives
     acc: [Usage; NKINDS],
     rates: [[f64; 6]; NKINDS],
@@ -547,6 +555,8 @@ impl Tracker {
             dirty: false,
             loaded: false,
             discover_synced: false,
+            early_kinds: Vec::new(),
+            oc_answered: false,
             acc: Default::default(),
             rates: [[0.0; 6]; NKINDS],
             ses: [0; NKINDS],
@@ -579,10 +589,25 @@ impl Tracker {
             passes: 0,
         };
         t.load();
+        t.early_kinds = t.root_kinds();
         t
     }
 
-    /// Kinds that have logs on this host (the info key `agents`).
+    /// The kinds whose log roots exist (a directory of logs, an OpenCode
+    /// database): a stat each, no listing below them.
+    fn root_kinds(&self) -> Vec<Kind> {
+        let mut k: Vec<Kind> = roots(&self.o).into_iter().filter(|(_, base, _)| base.is_dir()).map(|(k, ..)| k).collect();
+        let mut oc_dir = std::fs::read_dir(self.opencode_dir()).into_iter().flatten().flatten();
+        if self.o.opencode_db.as_ref().is_some_and(|p| p.is_file())
+            || oc_dir.any(|e| crate::series::glob_match(b"opencode*.db", e.file_name().as_encoded_bytes()))
+        {
+            k.push(Kind::OpenCode);
+        }
+        k.sort();
+        k.dedup();
+        k
+    }
+
     /// The info's `agents=` value: the kinds whose logs exist here, or
     /// "none".
     pub fn info_value(&self) -> String {
@@ -590,8 +615,17 @@ impl Tracker {
         if k.is_empty() { "none".to_string() } else { k.join(",") }
     }
 
+    /// Kinds that have logs on this host (the info key `agents`): those of
+    /// the logs found, and until they were first looked through (and the
+    /// OpenCode databases first answered), those whose log roots exist.
     pub fn kinds_present(&self) -> Vec<Kind> {
         let mut k: Vec<Kind> = self.files.iter().filter_map(|f| f.kind).collect();
+        if !self.discover_synced {
+            k.extend_from_slice(&self.early_kinds);
+        } else if !self.oc_answered && self.early_kinds.contains(&Kind::OpenCode) {
+            // a session enters `files` when its database's query answers
+            k.push(Kind::OpenCode);
+        }
         k.sort();
         k.dedup();
         k
@@ -1077,6 +1111,9 @@ impl Tracker {
         self.buf = buf;
         self.reconcile(t);
         self.pass_opencode(t);
+        // once: a later read (or a database that comes later) does not
+        // bring the hint back
+        self.oc_answered |= self.discover_synced && self.oc.iter().all(|d| d.answered);
         self.fs_ops += self.oc.iter_mut().map(|d| std::mem::take(&mut d.fs_ops)).sum::<u64>();
         // rates over the time since the last pass (each tick until the next
         // pass carries them, so the stored minutes add up to the tokens)
