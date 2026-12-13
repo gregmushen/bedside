@@ -822,7 +822,7 @@ impl Linux {
         {
             found.temps.push(("cpu".into(), path));
         }
-        if self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == ORIN_GPU)) {
+        if self.orin_gpu_temp.is_none() && self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == ORIN_GPU)) {
             self.orin_gpu_temp = sensors::thermal_zone("/sys/class/thermal", "gpu-thermal").and_then(open);
         }
         if self.uv.is_none()
