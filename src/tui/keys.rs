@@ -99,7 +99,18 @@ impl<'c> State<'c> {
             self.show_help = false;
             return true;
         }
-        if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
+        // a job's drill-down: back to the list
+        if self.show_jobs && !self.show_fleet && self.jobs.close() {
+            return true;
+        }
+        // the ports view: the filter first, then back to the host view
+        if self.show_ports && !self.show_fleet {
+            if !self.ports.on_esc() {
+                self.show_ports = false;
+            }
+            return true;
+        }
+        if self.pv.want_procs && !self.sub_view() && !self.show_fleet {
             return self.pv.on_esc();
         }
         false
@@ -245,7 +256,7 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'?' | b'L') {
+            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
             }
             // typing a custom period: digits, backspace, Enter, Esc
@@ -288,6 +299,17 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            // the ports view: sort keys, and the filter takes every key
+            // while it is typed
+            if self.show_ports && !self.show_fleet && self.ports.on_key(k) {
+                changed = true;
+                continue;
+            }
+            // Enter on a job: its drill-down (one host's jobs of the day)
+            if self.show_jobs && !self.show_fleet && matches!(k, b'\r' | b'\n') {
+                changed |= self.jobs.open(self.look.opts().job_days);
+                continue;
+            }
             // d: the jobs view's period (24 h of jobs, totals by label)
             if self.show_jobs && !self.show_help && !self.show_storage {
                 if !self.show_fleet && self.jobs.on_key(k, self.look.opts().job_days) {
@@ -316,7 +338,7 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
+            if self.pv.want_procs && !self.sub_view() && !self.show_fleet {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
@@ -386,12 +408,28 @@ impl<'c> State<'c> {
                 b'j' | b'J' => {
                     self.show_jobs = !self.show_jobs;
                     self.show_agents = false;
+                    self.show_ports = false;
                     self.jobs.last_req_ns = 0;
+                    self.jobs.detail = None;
                 }
                 b'a' | b'A' => {
                     self.show_agents = !self.show_agents;
                     self.show_jobs = false;
+                    self.show_ports = false;
                     self.agents.last_req_ns = 0;
+                }
+                // the listening sockets of the host (from the fleet: of the
+                // host the fleet was opened from)
+                b'b' | b'B' => {
+                    if self.show_fleet {
+                        self.toggle_fleet();
+                        self.show_ports = true;
+                    } else {
+                        self.show_ports = !self.show_ports;
+                    }
+                    self.show_jobs = false;
+                    self.show_agents = false;
+                    self.ports.last_req_ns = 0;
                 }
                 b'r' => {
                     self.backoff_ms = 0;
@@ -529,13 +567,16 @@ impl<'c> State<'c> {
             };
             return self.menu_scroll != old;
         }
+        if self.show_ports && !self.show_fleet {
+            return self.ports.nav(n);
+        }
         if self.show_jobs || self.show_agents {
             let fleet = if self.show_fleet { self.fleet.as_deref_mut() } else { None };
             return match fleet {
                 Some(f) if self.show_agents => f.agents.scroll.nav(n),
                 Some(f) => f.jobs.scroll.nav(n),
                 None if self.show_agents => self.agents.scroll.nav(n),
-                None => self.jobs.scroll.nav(n),
+                None => self.jobs.nav(n, self.look.opts().job_days),
             };
         }
         if self.show_fleet {
@@ -770,6 +811,7 @@ impl<'c> State<'c> {
         f.copies = copies;
         f.open();
         self.show_fleet = true;
+        self.show_ports = false;
     }
 
     /// The fleet view's hosts found, or given a token, since the last call:

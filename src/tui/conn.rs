@@ -96,6 +96,7 @@ impl<'c> State<'c> {
         self.save_host();
         self.jobs.reset();
         self.agents.reset();
+        self.ports.reset();
         self.pv.reset();
         self.alerts.reset();
         let since = self.restore_host(self.host_i);
@@ -419,8 +420,19 @@ impl<'c> State<'c> {
                 }
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::AGENTS => self.agents.on_agents(&p, self.look.opts().agent_days),
+                // one job's series (`k`): its tier says so
+                resp::COMPACT if history_tier(&p) == Some(b"job") => {
+                    if let Ok(f) = proto::decode_history(&p) {
+                        self.jobs.on_series(&f);
+                    }
+                }
                 resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
                 resp::COMPACT => self.on_result(&p),
+                resp::LISTENING => self.ports.on_ports(&p),
+                // `k` to a daemon without job tracking
+                resp::ERR if p == b"NoJobs" => self.jobs.on_series_error(),
+                // `t` that the daemon could not answer (no socket table)
+                resp::ERR if self.ports.pending && (p == b"Sys" || p == b"UnknownRequest") => self.ports.on_error(&p),
                 // the history query failed: go on without it
                 resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
@@ -576,3 +588,10 @@ pub(super) struct Prefill {
 /// incomplete one ("connecting", "loading") is shown: a host that answers
 /// sooner goes straight from the previous screen to its full one.
 const SETTLE_NS: u64 = 100_000_000;
+
+/// The tier of a history answer (`C`), from its head: i64 start, u32
+/// step, u32 buckets, str16 tier.
+pub(super) fn history_tier(p: &[u8]) -> Option<&[u8]> {
+    let n = u16::from_le_bytes(p.get(16..18)?.try_into().ok()?) as usize;
+    p.get(18..18 + n)
+}

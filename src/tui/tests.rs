@@ -1202,7 +1202,7 @@ fn privacy_shows_no_work_names_in_any_view() {
         st.privacy = lvl;
         // view name, setup
         type Setup = fn(&mut State);
-        let views: [(&str, &str, Setup); 10] = [
+        let views: [(&str, &str, Setup); 12] = [
             ("btop", "zqproj", |_| {}),
             ("detail card", "zqarg", |st| {
                 st.pv.selected_pid = Some(2001);
@@ -1223,6 +1223,16 @@ fn privacy_shows_no_work_names_in_any_view() {
                 st.jobs.on_jobs(
                     format!(r#"{{"live":[],"from":{from},"groups":[{{"label":"zqgroup-train","jobs":3,"wall_s":7200,"wh":500}}],"agent_coord":true}}"#)
                         .as_bytes(),
+                );
+            }),
+            ("job detail", "zqrepo", |st| {
+                st.show_jobs = true;
+                st.jobs.open(st.look.opts().job_days);
+            }),
+            ("ports", "zqtool", |st| {
+                st.show_ports = true;
+                st.ports.on_ports(
+                    b"t=1\n\ntcp\t0.0.0.0\t8080\t2001\t1\t1000\t/home/u/zqproj/target/release/zqtool\t/home/u/zqproj/target/release/zqtool --zqarg=1\n",
                 );
             }),
             ("agents", "zqtitle", |st| st.show_agents = true),
@@ -1328,6 +1338,62 @@ fn privacy_labels_keep_their_numbers_across_refreshes_and_views() {
     st.privacy = 1;
     st.draw(&mut s);
     assert!(line_of(&frame_text(&s), " L1").is_some_and(|l| l.starts_with("job 1")));
+}
+
+/// `b` opens the ports view (Esc clears its filter, then goes back), the
+/// process detail card lists the selected process's ports, and in the
+/// jobs view Enter opens the selected job's drill-down, Esc closes it; a
+/// job's series answer is told from a zoom answer by its tier.
+#[test]
+fn ports_view_detail_card_ports_and_job_drill_down_keys() {
+    use super::fixtures;
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_panels(&mut st);
+    let mut s = Screen::default();
+    s.resize(120, 40);
+    st.ports.on_ports(fixtures::GPU_PORTS.as_bytes());
+    st.on_keys(b"b");
+    assert!(st.show_ports && st.want_ports());
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · ports · 80 listening"), "{}", frame_text(&s));
+    assert!(hit_of(&st, Act::Key(b'b')).is_some(), "the footer's b back");
+    // the filter takes every key, also the view's own and the global ones
+    st.on_keys(b"/rex");
+    assert!(st.show_ports && st.ports.filter == "rex");
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · ports · 24 of 80"), "{}", frame_text(&s));
+    assert!(st.on_esc());
+    assert!(st.show_ports && st.ports.filter.is_empty());
+    assert!(st.on_esc());
+    assert!(!st.show_ports);
+    // the detail card's ports line
+    st.ports.on_ports(b"t=1\n\ntcp\t0.0.0.0\t22\t1000\t1\t0\tsshd-session\t-\nudp\t127.0.0.1\t5353\t1000\t1\t0\tsshd-session\t-\n");
+    s.resize(200, 55);
+    st.pv.selected_pid = Some(1000);
+    st.pv.detail = true;
+    assert!(st.want_ports());
+    st.draw(&mut s);
+    assert!(frame_text(&s).contains("listens tcp :22 · udp 127.0.0.1:5353"), "{}", frame_text(&s));
+    st.pv.detail = false;
+    assert!(!st.want_ports());
+    // jobs: Enter on the second job, Esc back to the list
+    st.jobs.on_jobs_at(fixtures::GPU_JOBS.as_bytes(), fixtures::NOW);
+    st.on_keys(b"j");
+    st.draw(&mut s);
+    st.on_keys(b"\x1b[B");
+    st.on_keys(b"\r");
+    assert!(st.jobs.detail.is_some());
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
+    assert!(st.on_esc());
+    assert!(st.jobs.detail.is_none() && st.show_jobs);
+    // leaving the jobs view closes it too
+    st.on_keys(b"\r");
+    st.on_keys(b"j");
+    assert!(st.jobs.detail.is_none() && !st.show_jobs);
+    assert_eq!(history_tier(&fixtures::history(fixtures::GPU_K_L51544)), Some(&b"job"[..]));
+    assert_eq!(history_tier(b"short"), None);
 }
 
 #[test]

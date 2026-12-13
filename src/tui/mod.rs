@@ -25,6 +25,8 @@ mod anon;
 mod app;
 mod conn;
 mod draw;
+#[cfg(test)]
+mod fixtures;
 mod fmt;
 mod keys;
 mod model;
@@ -42,6 +44,7 @@ pub mod graph;
 pub mod input;
 pub mod jobsview;
 pub mod panels;
+pub mod portsview;
 pub mod storageview;
 pub mod term;
 
@@ -64,6 +67,8 @@ pub struct Dump {
     pub jobs: bool,
     /// --agents: the agents view
     pub agents: bool,
+    /// --ports: the ports view
+    pub ports: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
     pub ansi: bool,
     /// --keys: key presses (and mouse reports) applied before the frame.
@@ -144,6 +149,12 @@ pub(crate) struct State<'c> {
     jobs: jobsview::View,
     show_agents: bool,
     agents: agentsview::View,
+    /// `b`: the listening sockets; their answers also feed the process
+    /// detail card's ports line
+    show_ports: bool,
+    ports: portsview::View,
+    /// reads the sockets here while no daemon runs
+    ports_local: Option<crate::listening::Collector>,
     interval_s: u32,
     quit: bool,
     /// btop memory box: one graph per kind instead of the stacked one.
@@ -328,6 +339,9 @@ impl<'c> State<'c> {
             jobs: jobsview::View::default(),
             show_agents: false,
             agents: agentsview::View::default(),
+            show_ports: false,
+            ports: portsview::View::default(),
+            ports_local: None,
             interval_s: 1,
             quit: false,
             mem_split: cfg.mem_graphs == "split",
@@ -451,7 +465,7 @@ impl<'c> State<'c> {
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
-        if idx >= btop::BOX_COUNT || self.show_jobs || self.show_agents || self.show_fleet {
+        if idx >= btop::BOX_COUNT || self.sub_view() || self.show_fleet {
             return false;
         }
         let kind = btop::kind_of(self.scr_w, self.scr_h);
@@ -476,6 +490,29 @@ impl<'c> State<'c> {
         }
         self.save_panels();
         true
+    }
+
+    /// A list view (jobs, agents, ports) is shown instead of the host's boxes.
+    fn sub_view(&self) -> bool {
+        self.show_jobs || self.show_agents || self.show_ports
+    }
+
+    /// Whether the listening sockets are wanted now: the ports view, or the
+    /// process detail card (its ports line).
+    fn want_ports(&self) -> bool {
+        !self.show_fleet && (self.show_ports || !self.show_jobs && !self.show_agents && self.pv.detail && self.pv.selected_pid.is_some())
+    }
+
+    /// Ask for (or, with no daemon, read) the listening sockets when due.
+    pub(super) fn ports_tick(&mut self) {
+        if !self.want_ports() {
+            return;
+        }
+        if self.local.is_some() {
+            self.ports.maybe_collect(&mut self.ports_local);
+        } else if let Some(cn) = self.conn.as_mut() {
+            self.ports.maybe_request(cn);
+        }
     }
 
     fn is_local_host(&self) -> bool {

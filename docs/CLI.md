@@ -6,7 +6,7 @@ starts the TUI (docs/TUI.md).
 ```
 bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (local daemon by default)
        [--fleet] [--discover] [--privacy 1|2] [--no-mouse] [--interval SECONDS]
-       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
+       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents | --ports]
        [--keys STR] [--scroll ROWS]                 one frame as text (with colours), then exit
 bedside --version | --help
 bedside daemon [--interval SECONDS] [--log FILE]  collector + read-only API; --log: messages to

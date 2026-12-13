@@ -88,9 +88,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
-              [--zoom N] [--jobs | --agents]           with the zoom level (0 live .. 6 1y), the
-              [--keys STR] [--scroll ROWS]             jobs or agents view, keys pressed first and
-                                                       the page scrolled
+              [--zoom N] [--jobs | --agents | --ports] with the zoom level (0 live .. 6 1y), the
+              [--keys STR] [--scroll ROWS]             jobs, agents or ports view, keys pressed
+                                                       first and the page scrolled
               [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
        bedside --version | --help
        bedside daemon [--interval SECONDS]                collector + read-only API
@@ -233,6 +233,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--zoom", Val::Num("N", 0, ZOOM_MAX)),
     ("--jobs", Val::Flag),
     ("--agents", Val::Flag),
+    ("--ports", Val::Flag),
     ("--keys", Val::Text("STR")),
     ("--scroll", Val::Num("ROWS", 0, U32)),
     ("--tz", Val::Text("ZONE")),
@@ -285,8 +286,8 @@ const COMMANDS: &[Cmd] = &[
         "tui",
         true,
         &[
-            "--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll",
-            "--tz",
+            "--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--ports", "--keys",
+            "--scroll", "--tz",
         ],
         0,
     ),
@@ -553,6 +554,7 @@ fn main() {
                 zoom,
                 jobs: args.flag("--jobs"),
                 agents: args.flag("--agents"),
+                ports: args.flag("--ports"),
                 ansi: ansi.is_some(),
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,

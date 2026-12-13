@@ -154,8 +154,16 @@ impl App<'_> {
             {
                 self.st.alerts.maybe_request(cn, &self.st.info);
             }
-            if !self.st.show_jobs
-                && !self.st.show_agents
+            // the ports view, or the process detail card's ports line
+            if self.st.want_ports() {
+                let had = self.st.ports.data.is_some();
+                self.st.ports_tick();
+                // read here (no daemon): drawn at once
+                if self.st.local.is_some() && self.st.ports.data.is_some() && !had {
+                    dirty = true;
+                }
+            }
+            if !self.st.sub_view()
                 && !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
             {
@@ -325,6 +333,64 @@ impl App<'_> {
         true
     }
 
+    /// Headless: the process and sensors boxes on screen ask for their
+    /// rows (two answers, for rates), at most 4 s.
+    fn gather_panels(st: &mut State) {
+        if st.show_fleet || st.sub_view() || !(st.pv.want_procs || st.pv.want_sensors) {
+            return;
+        }
+        if st.local.is_some() {
+            st.local_panels();
+            if st.pv.want_procs {
+                std::thread::sleep(std::time::Duration::from_secs(1)); // a second scan: rates
+                st.local_panels();
+            }
+        } else if let Some(cn) = st.conn.as_mut() {
+            st.pv.maybe_request(cn, &st.info, st.interval_s);
+            let t_end = sys::mono_ns() + 4_000_000_000;
+            loop {
+                let pv = &st.pv;
+                let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
+                    || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
+                if !waiting || sys::mono_ns() >= t_end {
+                    break;
+                }
+                let Some(cn) = st.conn.as_mut() else { break };
+                match cn.fill(proto::ms(200)) {
+                    Ok(Fill::Eof) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                st.drain_frames();
+                let Some(cn) = st.conn.as_mut() else { break };
+                st.pv.maybe_request(cn, &st.info, st.interval_s); // rates: a second answer
+            }
+        }
+    }
+
+    /// Headless: what the shown ports view or detail card, and an open
+    /// job drill-down, ask for, at most 3 s.
+    fn gather_asked(st: &mut State) {
+        let t_end = sys::mono_ns() + 3_000_000_000;
+        loop {
+            st.ports_tick();
+            if st.show_jobs
+                && let Some(cn) = st.conn.as_mut()
+            {
+                st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
+            }
+            let ports = st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none();
+            let series = st.show_jobs && st.jobs.waiting_series();
+            if !(ports || series) || sys::mono_ns() >= t_end {
+                break;
+            }
+            let Some(cn) = st.conn.as_mut() else { break };
+            if matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_)) {
+                break;
+            }
+            st.drain_frames();
+        }
+    }
+
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
@@ -401,10 +467,20 @@ impl App<'_> {
             st.draw(&mut self.scr);
         }
         // --keys: keys pressed before the screenshot (o, sort keys, arrows,
-        // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+        // mouse reports such as "\e[<65;10;5M" for a wheel step down), on
+        // the process rows (Enter opens one's detail card)
         if let Some(ks) = keys {
+            // the process rows' order comes with a frame drawn
+            Self::gather_panels(st);
+            st.draw(&mut self.scr);
             let mut i = 0;
             while i < ks.len() {
+                // a ports list shown (at first or after a key): its rows
+                // before keys that scroll it
+                if !st.show_fleet && st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
+                    Self::gather_asked(st);
+                    st.draw(&mut self.scr);
+                }
                 let n = input::parse_key(&ks[i..]).1.max(1).min(ks.len() - i);
                 st.on_keys(&ks[i..i + n]);
                 if std::mem::take(&mut st.want_connect) {
@@ -418,36 +494,14 @@ impl App<'_> {
                 st.draw(&mut self.scr);
             }
         }
-        // the process and sensors boxes ask once they are on screen
-        if !st.show_fleet && !st.show_jobs && !st.show_agents && (st.pv.want_procs || st.pv.want_sensors) {
-            if st.local.is_some() {
-                st.local_panels();
-                if st.pv.want_procs {
-                    std::thread::sleep(std::time::Duration::from_secs(1)); // a second scan: rates
-                    st.local_panels();
-                }
-            } else if let Some(cn) = st.conn.as_mut() {
-                st.pv.maybe_request(cn, &st.info, st.interval_s);
-                let t_end = sys::mono_ns() + 4_000_000_000;
-                loop {
-                    let pv = &st.pv;
-                    let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
-                        || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
-                    if !waiting || sys::mono_ns() >= t_end {
-                        break;
-                    }
-                    let Some(cn) = st.conn.as_mut() else { break };
-                    match cn.fill(proto::ms(200)) {
-                        Ok(Fill::Eof) | Err(_) => break,
-                        Ok(_) => {}
-                    }
-                    st.drain_frames();
-                    let Some(cn) = st.conn.as_mut() else { break };
-                    st.pv.maybe_request(cn, &st.info, st.interval_s); // rates: a second answer
-                }
-            }
+        // the ports view, a process detail card's ports, a job's drill-down
+        if !st.show_fleet && (st.want_ports() || st.show_jobs && st.jobs.detail.is_some()) {
+            Self::gather_asked(st);
             st.draw(&mut self.scr);
         }
+        // the process and sensors boxes ask once they are on screen
+        Self::gather_panels(st);
+        st.draw(&mut self.scr);
         let mut out = io::BufWriter::new(io::stdout().lock());
         let mut line: Vec<u8> = Vec::with_capacity(w * 64);
         for y in 0..h {
@@ -565,6 +619,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         }
         app.st.show_jobs = d.jobs;
         app.st.show_agents = d.agents && !d.jobs;
+        app.st.show_ports = d.ports && !d.jobs && !d.agents;
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();
