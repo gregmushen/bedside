@@ -694,7 +694,8 @@ impl View {
         let page = self.scroll.page();
         // the job shown, where the list now has it (the selection when it
         // left the list)
-        let old = self.detail.as_ref().and_then(|d| self.index_of(&d.row)).unwrap_or(self.sel).min(items - 1);
+        let shown_at = self.detail.as_ref().and_then(|d| self.index_of(&d.row));
+        let old = shown_at.unwrap_or(self.sel).min(items - 1);
         let new = match n {
             Nav::Up => old.saturating_sub(1),
             Nav::Down => (old + 1).min(items - 1),
@@ -706,8 +707,9 @@ impl View {
         self.sel = new;
         let moved = self.scroll.follow(new);
         if self.detail.is_some() {
-            // the same job (at an end): nothing to ask for again
-            return new != old && self.open_at(new);
+            // the same job (at an end): nothing to ask for again; a job
+            // that left the list gives way to any row
+            return Some(new) != shown_at && self.open_at(new);
         }
         moved || new != old
     }
@@ -2273,6 +2275,16 @@ mod tests {
         d.req_ns = 5;
         v.host_reconnected(0);
         assert_eq!(v.detail.as_ref().unwrap().req_ns, 0);
+        // the running job shown left the list (it never came back as
+        // ended): Home opens the first row still in it, not "already there"
+        let mut one = View::default();
+        one.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
+        assert!(one.open(0));
+        one.on_jobs_at(br#"{"live":[],"done":[],"agent_coord":true}"#, NOW);
+        assert_eq!(one.detail.as_ref().unwrap().row.lease, "L51563");
+        assert!(one.nav(Nav::Home, 0));
+        assert_eq!(one.detail.as_ref().unwrap().row.lease, "L51544");
+        assert!(!one.nav(Nav::Home, 0), "now on it");
         // totals by label scrolled down stay so when answers come
         let now = sys::now();
         let groups: Vec<String> = (0..40).map(|i| format!(r#"{{"label":"g{i}","jobs":1,"wh":{}}}"#, 100 - i)).collect();
