@@ -997,7 +997,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
         let mut x = 0;
         if !on[0] {
-            proc_name(s, table_in, 0, y, name_w, vr, ri, selected);
+            proc_name(s, table_in, 0, y, name_w, vr, selected);
             x = name_w;
         }
         for (i, c) in want.iter().enumerate() {
@@ -1009,7 +1009,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
                 Col::Pid => {
                     table_in.text_r(s, x + cw - 1, y, &sf!(24, "{}", row.pid), if selected { cx.hi_st() } else { cx.gtext() });
                     x += cw;
-                    proc_name(s, table_in, x, y, name_w, vr, ri, selected);
+                    proc_name(s, table_in, x, y, name_w, vr, selected);
                     x += name_w;
                     continue;
                 }
@@ -1212,7 +1212,8 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let thr = if row.threads > 0 { sf!(16, " thr {}", row.threads) } else { sf!(16, "") };
     let ppid = if row.ppid > 0 { sf!(16, " ppid {}", row.ppid) } else { sf!(16, "") };
     let user = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
-    let name = if cx.privacy >= 2 { "process" } else { row.name.as_str() };
+    let shown = cx.program(&row.name);
+    let name: &str = &shown;
     let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
     g.text(s, 0, 0, cut(&l0, w), cx.title_st());
     if let Some((kpid, act)) = d.confirm {
@@ -1260,8 +1261,10 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     }
     // Line 2: full command line (when privacy == 0)
     if g.r.h >= 3 {
+        let hidden;
         let cmd = if cx.privacy > 0 {
-            "(hidden by privacy mode)"
+            hidden = format!("{name} (arguments hidden by privacy mode)");
+            &hidden
         } else if !row.args.is_empty() {
             &row.args
         } else {
@@ -1340,9 +1343,11 @@ pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
 }
 
 /// Program name, then (privacy off, room left) its command line dimmed.
-/// Privacy 1 hides command lines and users, 2 also program names.
+/// Privacy 1 hides command lines and users and keeps the last part of a
+/// program's path ("process 3" for one in a home directory), 2 numbers
+/// every program ("process 3", the same number while the TUI runs).
 #[allow(clippy::too_many_arguments)]
-fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow<'_>, i: usize, selected: bool) {
+fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow<'_>, selected: bool) {
     let cx = in_.cx;
     if w < 2 {
         return;
@@ -1369,14 +1374,8 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
         nx += 1;
         avail -= 1;
     }
-    let masked = sf!(32, "process {}", i + 1);
-    let name: &str = if cx.privacy >= 2 {
-        &masked
-    } else if !row.name.is_empty() {
-        &row.name
-    } else {
-        "?"
-    };
+    let shown = cx.program(&row.name);
+    let name: &str = if row.name.is_empty() { "?" } else { &shown };
     let nw = ulen(name).min(avail.saturating_sub(1));
     in_.text(s, nx, y, cut(name, nw), if selected { cx.hi_st() } else { PLAIN });
     if vr.collapsed_n > 0 {

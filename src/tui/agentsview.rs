@@ -3,17 +3,19 @@
 //! session tokens, cost), the last hour's tokens per minute, today's totals
 //! per kind and plan limits. Data comes from the daemon's `g` request every
 //! 2 s. Columns are dropped as the window narrows; at privacy 1 and above
-//! repositories and titles are not shown (and not asked for).
+//! repositories, worktrees and titles show as "repo 2 (agent 1) ·
+//! session 3".
 //!
 //! In the fleet view (`f`, then `a`) the same view shows every host's
 //! sessions at once: the fleet asks each host that tracks agents, and the
 //! answers are merged here with a host column, today's totals summed per
 //! kind, plan limits at their highest use and the tokens/min line summed.
+use super::anon::Kind;
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
 use crate::json::{self, Value};
-use crate::proto::{self, Conn};
+use crate::proto::Conn;
 use crate::sys;
 use crate::textfmt::{age, count, money, repo_label, short_model};
 use std::fmt::Write as _;
@@ -94,7 +96,13 @@ struct Row {
     now: i64,
     kind: String,
     state: String,
+    /// "repo (worktree)" as shown at privacy 0
     repo: String,
+    /// the repository's path, the worktree and the session's id (privacy:
+    /// each gets its own number, "repo 2 (agent 1)" · "session 3")
+    repo_path: String,
+    worktree: String,
+    session: String,
     title: String,
     model: String,
     start: i64,
@@ -162,17 +170,18 @@ pub struct View {
 }
 
 impl View {
-    /// Ask for the live list at most every 2 s (without details at
-    /// privacy 1 and above), the periods in the zone shown (`--tz`).
-    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8) {
+    /// Ask for the live list at most every 2 s, the periods in the zone
+    /// shown (`--tz`). Privacy asks for the details too: repositories and
+    /// sessions are shown as numbered labels, which need the real values
+    /// to stay the same from one answer to the next.
+    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts) {
         let now = sys::mono_ns();
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        let flags = o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 };
-        crate::agentzone::encode_periods(&mut b, flags, o.agent_days, &crate::agentzone::view(), sys::now());
+        crate::agentzone::encode_periods(&mut b, o.rate_skip, o.agent_days, &crate::agentzone::view(), sys::now());
         let _ = cn.send(&b);
     }
 
@@ -312,6 +321,9 @@ impl View {
             kind: o.str_of("kind").into(),
             state: o.str_of("state").into(),
             repo: repo_label(o.str_of("repo"), o.str_of("worktree")),
+            repo_path: o.str_of("repo").into(),
+            worktree: o.str_of("worktree").into(),
+            session: o.str_of("session").into(),
             title: o.str_of("title").into(),
             model: short_model(o.str_of("model")).into(),
             start: o.num_of("start").unwrap_or(0.0) as i64,
@@ -516,20 +528,21 @@ impl View {
                 s.text(0, y, &r.host, Style::fg(Color::Cyan), (host_w - 1).min(w));
             }
             s.text(host_w, y, &r.kind, Style::BOLD, kind_w.saturating_sub(1).min(w.saturating_sub(host_w)));
-            let mut name = if hide { "-".to_string() } else { r.repo.clone() };
+            let (repo, title) = if hide { shown_labels(cx, r) } else { (r.repo.clone(), r.title.clone()) };
+            let mut name = repo.clone();
             // subagents: "+5" in all, "+2/5" while 2 of them work
             if r.subs_active > 0.0 {
                 let _ = write!(name, " +{}/{}", r.subs_active, r.subs);
             } else if r.subs > 0.0 {
                 let _ = write!(name, " +{}", r.subs);
             }
-            if !hide && !r.title.is_empty() && repo_w > ulen(&name) + 12 {
-                let _ = write!(name, " · {}", r.title);
+            if !title.is_empty() && repo_w > ulen(&name) + 12 {
+                let _ = write!(name, " · {title}");
             }
             let nw = s.text(host_w + kind_w, y, &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")), Style::PLAIN, repo_w.saturating_sub(1));
-            if !hide && !r.title.is_empty() && nw > ulen(&r.repo) {
+            if !title.is_empty() && nw > ulen(&repo) {
                 // the title part, dimmed
-                let tx0 = host_w + kind_w + ulen(&r.repo);
+                let tx0 = host_w + kind_w + ulen(&repo);
                 for i in tx0..host_w + kind_w + nw {
                     if let Some(c) = s.back.get_mut(y * s.w + i) {
                         c.st = Style::DIM;
@@ -720,6 +733,26 @@ impl View {
     }
 }
 
+/// A session's repository and title at privacy 1 and above: "repo 2
+/// (agent 1)" (its worktree numbered as an agent-coord agent, which is
+/// named after its worktree) and "session 3" (by the session's id, as the
+/// jobs view numbers it).
+fn shown_labels(cx: &Ctx, r: &Row) -> (String, String) {
+    let repo = if r.repo_path.is_empty() {
+        "-".to_string()
+    } else if r.worktree.is_empty() {
+        cx.work(Kind::Repo, &r.repo_path).into_owned()
+    } else {
+        format!("{} ({})", cx.work(Kind::Repo, &r.repo_path), cx.work(Kind::Agent, &r.worktree))
+    };
+    let title = match (r.title.is_empty(), r.session.is_empty()) {
+        (true, _) => String::new(),
+        (false, false) => cx.work(Kind::Session, &r.session).into_owned(),
+        (false, true) => cx.work(Kind::Session, &r.title).into_owned(),
+    };
+    (repo, title)
+}
+
 /// Add each `{kind, tok, in, ...}` row to the entry of its kind.
 fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
     for o in rows {
@@ -803,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn draws_sessions_totals_and_limits_and_hides_repos_at_privacy_1() {
+    fn draws_sessions_totals_and_limits_and_numbers_repos_at_privacy_1() {
         let mut v = View::default();
         v.on_agents(ANSWER, 0);
         assert_eq!(v.rows.len(), 2);
@@ -822,9 +855,11 @@ mod tests {
         assert!(row(&s, 3).contains('█'), "missing per-session sparkline: {}", row(&s, 3));
         assert!(row(&s, 11).starts_with("a back"), "{all}");
         s.clear();
-        v.draw(&Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "box", true, Some(true), &Zoom::default());
+        let anon = crate::tui::anon::Anon::new();
+        v.draw(&Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT }, &mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
-        assert!(!all.contains("proj") && !all.contains("Made-up"), "{all}");
+        assert!(!all.contains("proj") && !all.contains("Made-up") && !all.contains("wt-a"), "{all}");
+        assert!(all.contains("repo 1 (agent 1) +2 · session 1"), "{all}");
         // zoomed mode: draws zoomed tok.* series for header and per-kind rows
         let mut tr = Tracks::default();
         let names = vec!["tok.in".into(), "tok.claude.in".into(), "tok.codex.in".into()];

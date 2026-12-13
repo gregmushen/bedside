@@ -80,8 +80,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--fleet]                                every host at once (f toggles it)
               [--discover]                             the fleet view also shows daemons found on
                                                        the local network ([discovery] browse)
-              [--privacy 1|2]                          for screenshots: 1 hides host names and
-                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
+              [--privacy 1|2]                          for screenshots: 1 hides host names, IPs,
+                                                       jobs, repos and sessions (job 3), 2 also
+                                                       CPU/GPU, disk, NIC and program names (p)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs

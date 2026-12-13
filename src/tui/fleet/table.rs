@@ -1522,25 +1522,25 @@ mod tests {
         };
         let o = crate::tui::btheme::Opts::DEFAULT;
         f.period_on = true;
-        f.set_sub(Sub::Period, &o, 0);
+        f.set_sub(Sub::Period, &o);
         assert_eq!(read(&mut srv), [proto::req::AGENTS, proto::req::JOBS, proto::req::QUERY]);
         assert_eq!(f.hosts[0].pending, PEND_AGENTS | PEND_JOBS | PEND_ENERGY);
-        f.set_sub(Sub::Period, &o, 0);
+        f.set_sub(Sub::Period, &o);
         assert!(read(&mut srv).is_empty(), "not again within the minute");
         f.on_key(b'd', 0);
-        f.set_sub(Sub::Period, &o, 0);
+        f.set_sub(Sub::Period, &o);
         assert_eq!(read(&mut srv).len(), 3, "another period: at once");
         // the table asks only for the running jobs, every 15 s
         f.period_on = false;
         f.table_on = true;
-        f.set_sub(Sub::Cards, &o, 0);
+        f.set_sub(Sub::Cards, &o);
         assert_eq!(read(&mut srv), [proto::req::JOBS]);
-        f.set_sub(Sub::Cards, &o, 0);
+        f.set_sub(Sub::Cards, &o);
         assert!(read(&mut srv).is_empty());
         // the cards ask for nothing
         f.table_on = false;
         f.hosts[0].live_jobs_req_ns = 0;
-        f.set_sub(Sub::Cards, &o, 0);
+        f.set_sub(Sub::Cards, &o);
         assert!(read(&mut srv).is_empty());
     }
 }

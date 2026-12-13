@@ -1122,3 +1122,209 @@ fn a_daemon_of_another_protocol_says_to_upgrade_it() {
     assert!(st.loading_msg().is_some_and(|m| m.contains("upgrade bedside there")));
     let _ = std::fs::remove_file(&path);
 }
+
+/// Fixture data for the privacy tests: every name that identifies work
+/// holds "zq" (or "/home/u"), so a frame that shows any of it is caught.
+const PRIVACY_SECRETS: [&str; 2] = ["zq", "/home/u"];
+
+/// A host with jobs, agent sessions, programs started from a home
+/// directory, a filesystem mounted in one, alerts, a dev build's branch
+/// and a status line naming a config file in a home directory.
+fn privacy_state(cfg: &Config) -> State<'_> {
+    use crate::proto::{Conn, Stream};
+    let mut st = fake_state(cfg, false);
+    fake_panels(&mut st);
+    st.build = crate::sys::Build { version: "0.3.0", dev: true, label: "zqbranch-feature", bar: "zqbranch-feature - 5abd27b - 2026-12-12 18:56 UTC" };
+    let cur = st.info.as_str().to_string();
+    st.info.set(format!("{cur}agents=claude,codex\nalerts=1\nfs.zqmount=/home/u/zqmount\n").as_bytes());
+    // a filesystem mounted in a home directory (its label is its last part)
+    let mut names = st.dir.names.clone();
+    names.extend(["fs.zqmount.size", "fs.zqmount.used"].map(String::from));
+    let old = st.dir.vals.clone();
+    st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+    st.dir.vals[..old.len()].copy_from_slice(&old);
+    let n = st.dir.vals.len();
+    st.dir.vals[n - 2] = 500_000;
+    st.dir.vals[n - 1] = 120_000;
+    st.tracks.sync(&st.dir.names);
+    // programs: one in a home directory, one running a script from one
+    let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=3\nwindow=2.00\n\n");
+    pb.push_str("2001\tzquser\t190.5\t1048576\t0\t0\t-\t-\t1.25\t/home/u/zqproj/target/release/zqtool\t/home/u/zqproj/target/release/zqtool --zqarg=1\n");
+    pb.push_str("2002\tzquser\t180.5\t1048576\t0\t0\t-\t-\t1.25\tpython3\tpython3 /home/u/zqscript.py --zqarg\n");
+    pb.push_str("2003\troot\t170.5\t1048576\t0\t0\t-\t-\t1.25\t/usr/bin/zsh\t/usr/bin/zsh -c cd /home/u/zqrepo\n");
+    st.pv.on_procs(pb.as_bytes());
+    let now = sys::now();
+    st.jobs.on_jobs(
+        format!(
+            r#"{{"live":[{{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","repo":"zqrepo","agent_kind":"claude","agent_session":"zqsess-0123456789","wall":75,"res_cores":4,"res_mem":4294967296,"now":{{"cpu":3.5,"mem":1024,"w":42.5}},"e_wh":1.25}}],
+               "done":[{{"lease":"D1","label":"zqjob-test","as":"zqagent-wt","end":{},"wall":400,"cores_avg":1,"res_cores":2,"cores_p95":3}}],"agent_coord":true}}"#,
+            now - 100
+        )
+        .as_bytes(),
+    );
+    st.agents.on_agents(
+        br#"{"t":1796724000,"details":true,"kinds":["claude","codex"],
+          "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"zqsess-0123456789","cwd":"/home/u/zqrepo/sub","repo":"/home/u/zqrepo","worktree":"zqagent-wt","branch":"zqbranch","title":"zqtitle: fix the thing","start":1796720000,"last":1796723990,"subagents":2,"procs":3,"cpu":12.5,"rss":314572800,"tok_min":4500,"tok":3070,"cost":1.25,"jobs":["L1"],"jobs_cpu_h":0.5,"jobs_mem_peak":1048576},
+                  {"kind":"codex","pid":43,"state":"recent","model":"gpt-x","session":"zqsess-other","repo":"/home/u/zqrepo-two","worktree":"","title":"zqtitle two","start":1796700000,"last":1796723000,"tok":99}],
+          "today":[{"kind":"claude","tok":10,"cost":0.5,"sessions":1}],"limits":[{"kind":"codex","name":"5h","used_pct":91.0}],"spark":[0,5,10]}"#,
+        0,
+    );
+    st.alerts.on_alerts(b"t=1000\nstate=active\trule=zqrule\tsince=700\tmsg=job zqjob-build on /home/u/zqmount\n");
+    st.set_status(format_args!("saved [btop] and [theme] to /home/u/zqcfg/config.toml"));
+    let (a, _) = LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(Stream::Local(a)));
+    st
+}
+
+fn frame_text(s: &Screen) -> String {
+    (0..s.h).map(|y| screen_row(s, y) + "\n").collect()
+}
+
+/// At privacy 1 and 2 no view, card, popup, footer or bar shows a job,
+/// agent, repository, session, program path, command line, home-directory
+/// mount or path: the btop view (with the process detail card and a zoom
+/// level), the jobs view (24 h and totals by label), the agents view, the
+/// alerts and storage pages and the `?` help, at several sizes.
+#[cfg(all(feature = "agents", feature = "jobs", feature = "alerts", feature = "storage"))]
+#[test]
+fn privacy_shows_no_work_names_in_any_view() {
+    let (_dir, cfg) = storage_cfg("tui-privacy");
+    let mut s = Screen::default();
+    // the fixture names are there to hide in the first place
+    let mut st = privacy_state(&cfg);
+    s.resize(200, 55);
+    st.show_jobs = true;
+    st.draw(&mut s);
+    assert!(frame_text(&s).contains("zqjob-build"), "{}", frame_text(&s));
+    for lvl in [1, 2] {
+        let mut st = privacy_state(&cfg);
+        st.privacy = lvl;
+        // view name, setup
+        type Setup = fn(&mut State);
+        let views: [(&str, &str, Setup); 10] = [
+            ("btop", "zqproj", |_| {}),
+            ("detail card", "zqarg", |st| {
+                st.pv.selected_pid = Some(2001);
+                st.pv.detail = true;
+            }),
+            ("detail card, script", "zqscript", |st| {
+                st.pv.selected_pid = Some(2002);
+                st.pv.detail = true;
+            }),
+            ("zoom", "zqproj", |st| st.mode = Mode::D1),
+            ("jobs", "zqjob-build", |st| st.show_jobs = true),
+            ("jobs by label", "zqgroup-train", |st| {
+                st.show_jobs = true;
+                st.jobs.on_key(b'd', st.look.opts().job_days);
+                let days = st.jobs.days(st.look.opts().job_days) as i64;
+                let from = sys::now() - days * 86400;
+                st.jobs.groups_supported = true;
+                st.jobs.on_jobs(
+                    format!(r#"{{"live":[],"from":{from},"groups":[{{"label":"zqgroup-train","jobs":3,"wall_s":7200,"wh":500}}],"agent_coord":true}}"#)
+                        .as_bytes(),
+                );
+            }),
+            ("agents", "zqtitle", |st| st.show_agents = true),
+            ("alerts", "zqrule", |st| st.show_alerts = true),
+            ("storage", "zqfs", |st| {
+                st.open_storage();
+                if let Some(i) = st.storage.input.as_mut() {
+                    i.fs = Some(crate::storageplan::Fs { mount: "/home/u/zqfs".into(), size: 2 << 40, free: 1 << 40 });
+                }
+                st.storage.msg = "save failed: /home/u/zqcfg/config.toml: denied".into();
+            }),
+            ("help", "zqbranch", |st| st.show_help = true),
+        ];
+        for (name, shown, setup) in views {
+            // without privacy the view shows the name it is to hide
+            let mut st = privacy_state(&cfg);
+            setup(&mut st);
+            s.resize(200, 55);
+            st.draw(&mut s);
+            assert!(frame_text(&s).contains(shown), "{name}: {shown}\n{}", frame_text(&s));
+            st.privacy = lvl;
+            for (w, h) in [(200, 55), (120, 40), (80, 24), (50, 30)] {
+                s.resize(w, h);
+                s.clear();
+                st.draw(&mut s);
+                let all = frame_text(&s);
+                for bad in PRIVACY_SECRETS {
+                    assert!(!all.to_lowercase().contains(bad), "{name} at privacy {lvl}, {w}x{h}: {bad}\n{all}");
+                }
+            }
+        }
+        // the labels show in their place
+        s.resize(200, 55);
+        st.show_jobs = true;
+        st.draw(&mut s);
+        let all = frame_text(&s);
+        assert!(all.contains("job 1") && all.contains("job 2") && all.contains("agent 1") && all.contains("session 1"), "{all}");
+        st.show_jobs = false;
+        st.show_agents = true;
+        st.draw(&mut s);
+        let all = frame_text(&s);
+        assert!(all.contains("repo 1 (agent 1)") && all.contains("session 1") && all.contains("repo 2") && all.contains("session 2"), "{all}");
+        st.show_agents = false;
+        st.draw(&mut s);
+        let all = frame_text(&s);
+        let want = if lvl == 1 { ["process 1", "python3"] } else { ["process 1", "process 2"] };
+        assert!(want.iter().all(|w| all.contains(w)), "{all}");
+        assert!(all.contains(if lvl == 1 { "fs 1" } else { "disk" }), "{all}");
+    }
+}
+
+/// The labels keep their numbers across refreshes and views: a job seen
+/// first is "job 1" in the jobs view and stays so after new answers that
+/// list it after others; a repository is the same "repo N" in every view.
+#[cfg(all(feature = "agents", feature = "jobs"))]
+#[test]
+fn privacy_labels_keep_their_numbers_across_refreshes_and_views() {
+    let cfg = Config::default();
+    let mut st = privacy_state(&cfg);
+    st.privacy = 1;
+    let mut s = Screen::default();
+    s.resize(200, 55);
+    st.show_jobs = true;
+    st.draw(&mut s);
+    let first = frame_text(&s);
+    let line_of = |all: &str, needle: &str| all.lines().find(|l| l.contains(needle)).map(str::to_string);
+    // L1 is zqjob-build: job 1, its agent agent 1, its session session 1
+    let l1 = line_of(&first, " L1").expect("L1's line");
+    assert!(l1.starts_with("job 1") && l1.contains("agent 1 L1") && l1.contains("claude session 1"), "{first}");
+    // the agents view: the same agent (its worktree) and session
+    st.show_jobs = false;
+    st.show_agents = true;
+    st.draw(&mut s);
+    let ag = frame_text(&s);
+    assert!(line_of(&ag, "repo 1 (agent 1)").is_some_and(|l| l.contains("session 1")), "{ag}");
+    // a new answer: two more jobs, running before L1 (busier), and L1
+    let now = sys::now();
+    st.jobs.on_jobs(
+        format!(
+            r#"{{"live":[{{"lease":"L7","label":"zqjob-new","as":"zqagent-other","now":{{"w":900}}}},{{"lease":"L8","label":"zqjob-newer","now":{{"w":800}}}},
+                        {{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","agent_kind":"claude","agent_session":"zqsess-0123456789","now":{{"w":1}}}}],
+               "done":[{{"lease":"D1","label":"zqjob-test","end":{},"wall":400}}],"agent_coord":true}}"#,
+            now - 100
+        )
+        .as_bytes(),
+    );
+    st.show_agents = false;
+    st.show_jobs = true;
+    for _ in 0..3 {
+        st.draw(&mut s);
+        let all = frame_text(&s);
+        let l1 = line_of(&all, " L1").expect("L1's line");
+        assert!(l1.starts_with("job 1") && l1.contains("agent 1 L1") && l1.contains("session 1"), "{all}");
+        assert!(line_of(&all, " L7").is_some_and(|l| l.starts_with("job 3") && l.contains("agent 2 L7")), "{all}");
+        assert!(line_of(&all, " L8").is_some_and(|l| l.starts_with("job 4")), "{all}");
+        // the ended job keeps its number too
+        assert!(all.lines().any(|l| l.starts_with("job 2 ")), "{all}");
+    }
+    // privacy off and on again: the same numbers
+    st.privacy = 0;
+    st.draw(&mut s);
+    assert!(frame_text(&s).contains("zqjob-build"));
+    st.privacy = 1;
+    st.draw(&mut s);
+    assert!(line_of(&frame_text(&s), " L1").is_some_and(|l| l.starts_with("job 1")));
+}

@@ -275,6 +275,19 @@ pub fn summary(input: &Input, ch: &Choice) -> Vec<String> {
     out
 }
 
+/// The recommendation's line, its filesystem "fs 1" at privacy 1 and above
+/// when it is mounted in a home directory.
+fn rec_shown(cx: &Ctx, input: &Input, rec: &sp::Rec) -> String {
+    let l = sp::rec_line(input, rec);
+    match &input.fs {
+        Some(fs) => match cx.anon.mount(cx.privacy, &fs.mount) {
+            std::borrow::Cow::Owned(m) => l.replacen(&format!("on {} (", fs.mount), &format!("on {m} ("), 1),
+            _ => cx.scrub(&l).into_owned(),
+        },
+        None => l,
+    }
+}
+
 /// The page over `s` (a framed panel like the `?` overlay). `figs` is the
 /// use as the daemon reports it (`store.*` in its info), for a page
 /// without its own figures (over TCP).
@@ -346,7 +359,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         (None, None) => {
             in_.text(s, 0, 0, super::cut("this host's daemon does not report storage use", w), cx.gtext());
             if !v.msg.is_empty() {
-                in_.text(s, 0, 1, super::cut(&v.msg, w), cx.gtext());
+                in_.text(s, 0, 1, super::cut(&cx.scrub(&v.msg), w), cx.gtext());
             }
             close(s, hits, h - 1);
             return;
@@ -514,7 +527,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         }
     }
     if reason {
-        in_.text(s, 0, y, super::cut(&format!("★ {}", sp::rec_line(input, &rec)), w), dim);
+        in_.text(s, 0, y, super::cut(&format!("★ {}", rec_shown(cx, input, &rec)), w), dim);
         y += 1;
     }
     let foot = h - 2;
@@ -603,7 +616,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
             hits.add(in_.r.x + x0, in_.r.y + foot, x - x0, 1, a);
         }
         let note = if !v.msg.is_empty() {
-            v.msg.clone()
+            cx.scrub(&v.msg).into_owned()
         } else if v.dirty() {
             "unsaved: Enter shows what changes before anything is written".to_string()
         } else if v.row == 0 {
@@ -619,7 +632,8 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         };
         in_.text(s, 0, foot + 1, super::cut(&note, w), cx.gtext());
     } else {
-        let why = if v.msg.is_empty() { "read-only over TCP" } else { v.msg.as_str() };
+        let msg = cx.scrub(&v.msg);
+        let why = if v.msg.is_empty() { "read-only over TCP" } else { &msg };
         let line = format!("{why} · on that host: bedside storage --target auto");
         in_.text(s, 0, foot, super::cut(&line, w), cx.gtext());
         close(s, hits, foot + 1);

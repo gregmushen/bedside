@@ -468,6 +468,8 @@ pub struct Fleet {
     /// the sub-view shown (agents, jobs) and its merged lists
     sub: Sub,
     sub_dirty: bool,
+    /// the privacy level the sub-view's lists were merged at (host labels)
+    sub_privacy: u8,
     pub agents: super::agentsview::View,
     pub jobs: super::jobsview::View,
     /// cards, table or either by size (`v`)
@@ -510,6 +512,7 @@ impl Fleet {
             grid: Grid::default(),
             sub: Sub::Cards,
             sub_dirty: false,
+            sub_privacy: 0,
             agents: Default::default(),
             jobs: Default::default(),
             layout: table::Layout::Auto,
@@ -938,7 +941,7 @@ impl Fleet {
     /// running jobs, the period view every minute; it drops answers that
     /// stopped coming. `o`: the options the requests follow (periods,
     /// token kinds).
-    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts, privacy: u8) {
+    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts) {
         if sub != self.sub {
             for h in &mut self.hosts {
                 h.agents.req_ns = 0;
@@ -953,7 +956,6 @@ impl Fleet {
             return;
         }
         let now = sys::mono_ns();
-        let no_details = privacy >= 1;
         let days = self.jobs.days(o.job_days);
         let table_on = self.table_on;
         let pdays = self.period_days(o.agent_days);
@@ -1018,8 +1020,8 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                let flags = o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 };
-                crate::agentzone::encode_periods(&mut b, flags, o.agent_days, &crate::agentzone::view(), sys::now());
+                // with the details at any privacy: the view numbers them
+                crate::agentzone::encode_periods(&mut b, o.rate_skip, o.agent_days, &crate::agentzone::view(), sys::now());
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
             }
@@ -1054,9 +1056,11 @@ impl Fleet {
 
     /// Merge the hosts' answers into the sub-view's list when one changed.
     fn rebuild_sub(&mut self, o: &super::btheme::Opts, privacy: u8) {
-        if !std::mem::take(&mut self.sub_dirty) {
+        // a new privacy level names the hosts anew at once
+        if !std::mem::take(&mut self.sub_dirty) && self.sub_privacy == privacy {
             return;
         }
+        self.sub_privacy = privacy;
         if self.sub == Sub::Agents {
             let answers: Vec<(String, &[u8])> =
                 self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label(privacy).into_owned(), h.agents.raw.as_slice())).collect();
@@ -1073,10 +1077,10 @@ impl Fleet {
 
     /// Headless: after gather(), ask for the sub-view and wait (at most
     /// `ms`) until every host that tracks it has answered.
-    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts, privacy: u8) {
+    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
-        self.set_sub(sub, o, privacy);
+        self.set_sub(sub, o);
         while sys::mono_ns() < until {
             let waiting = self.hosts.iter().any(|h| {
                 if h.dup || h.conn.is_none() {
@@ -1100,7 +1104,7 @@ impl Fleet {
             }
             super::poll_fds(&mut pfds, 100);
             self.handle(&pfds);
-            self.set_sub(sub, o, privacy);
+            self.set_sub(sub, o);
         }
     }
 
@@ -1852,7 +1856,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if cx.privacy >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
+        parts.push(if cx.privacy >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", cx.program(&h.top_name), cpu) });
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {
@@ -2126,7 +2130,7 @@ mod tests {
         // the `since` of the jobs request the fleet sends now
         fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
             f.hosts[0].jobs.req_ns = 0;
-            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT, 0);
+            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT);
             let mut fr = [0u8; 14];
             srv.read_exact(&mut fr).unwrap();
             assert_eq!((fr[4], fr[13]), (proto::req::JOBS, 0));
@@ -2420,5 +2424,68 @@ mod tests {
         assert_eq!(f.hosts.len(), 1 + crate::discovery::MAX_FOUND);
         assert_eq!(f.hosts[4].addr, "192.0.2.203:7788");
         assert_eq!(f.take_added().last().map(|(i, h, _)| (*i, h.addr.clone())), Some((4, "192.0.2.203:7788".into())));
+    }
+
+    /// The fleet's cards and table and its agents and jobs views: at
+    /// privacy 1 and 2 no job, agent, repository, session or program path
+    /// shows, and the same job or repository has one number on every host.
+    #[cfg(all(feature = "agents", feature = "jobs"))]
+    #[test]
+    fn privacy_hides_work_in_the_fleet_views() {
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("nas", "127.0.0.1:2")]));
+        let now = sys::now();
+        let agents = br#"{"t":1796724000,"details":true,"live":[{"kind":"claude","state":"working","model":"claude-opus-5-5","session":"zqsess-1","cwd":"/home/u/zqrepo","repo":"/home/u/zqrepo","worktree":"zqagent-wt","title":"zqtitle one","start":1796720000,"last":1796723990,"cpu":12.5,"rss":3145728,"tok_min":4500,"tok":3070,"cost":1.25}],"today":[]}"#;
+        let jobs = format!(
+            r#"{{"live":[{{"lease":"L1","label":"zqjob-build","as":"zqagent-wt","agent_kind":"claude","agent_session":"zqsess-1","now":{{"w":40}}}}],"done":[{{"lease":"D1","label":"zqjob-test","end":{},"wall":60}}],"agent_coord":true}}"#,
+            now - 60
+        );
+        for (i, kind) in [(0, b'g'), (1, b'n')] {
+            fake_host(&mut f, i, kind);
+            let h = &mut f.hosts[i];
+            let info = format!("{}agents=claude\njobs=1\n", h.info.as_str());
+            h.info.set(info.as_bytes());
+            h.top_name = "/home/u/zqproj/target/zqtool".into();
+            h.top_cpu = Some(99.0);
+            h.agents.raw = agents.to_vec();
+            h.agents.at_ns = sys::mono_ns();
+            h.jobs_feed.merge(jobs.as_bytes(), now);
+            h.jobs.at_ns = sys::mono_ns();
+        }
+        let mut s = Screen::default();
+        for lvl in 0..3 {
+            let anon = crate::tui::anon::Anon::new();
+            let cx = Ctx { privacy: lvl, anon: &anon, ..Ctx::DEFAULT };
+            let mut frames = Vec::new();
+            for (w, h) in [(260, 40), (60, 40)] {
+                s.resize(w, h);
+                s.clear();
+                f.sub = Sub::Cards;
+                f.layout = if w > 100 { table::Layout::Cards } else { table::Layout::Table };
+                draw(&mut f, &cx, &mut s, "", None);
+                frames.push(("cards", (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
+                for sub in [Sub::Agents, Sub::Jobs] {
+                    s.clear();
+                    f.sub = sub;
+                    f.sub_dirty = true;
+                    draw_sub(&mut f, &cx, &mut s);
+                    frames.push((if sub == Sub::Agents { "agents" } else { "jobs" }, (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()));
+                }
+            }
+            // the cards name each host's busiest program
+            assert!(frames[0].1.contains("top "), "{}", frames[0].1);
+            for (what, all) in &frames {
+                assert_eq!(all.contains("zq"), lvl == 0 && (*what != "cards" || all.contains("top ")), "{what} at privacy {lvl}:\n{all}");
+                assert!(lvl == 0 || !all.contains("/home/u"), "{what} at privacy {lvl}:\n{all}");
+            }
+            if lvl > 0 {
+                // one number per job, agent, repository and session, whichever host
+                let jobs = &frames[2].1;
+                assert_eq!(jobs.matches("job 1 ").count(), 2, "{jobs}");
+                assert_eq!(jobs.matches("agent 1 L1").count(), 2, "{jobs}");
+                let ag = &frames[1].1;
+                assert_eq!(ag.matches("repo 1 (agent 1) · session 1").count(), 2, "{ag}");
+                assert!(frames[0].1.contains("host 1") && !frames[0].1.contains("gpu-box"), "{}", frames[0].1);
+            }
+        }
     }
 }

@@ -95,9 +95,10 @@ gone, as one bucket at the start of that day marked approximate (`≈` in
 `bedside agents`, `"approx": true` in JSON). Days with logs come out the
 same as before in the host's zone, or more where the older version had
 missed logs. Delete `agents.pre-utc/` once you will not go back to the
-older version (going back: stop the daemon, put it back as `agents/`). With privacy on (`p`, `--privacy`),
+older version (going back: stop the daemon, put it back as `agents/`). With `bedside agents --privacy 1`,
 repository paths, worktrees, branches and session titles are not sent by
-the daemon at all, and over TCP, by default, only to a client that
+the daemon at all (the TUI's privacy levels show them as `repo 1`,
+`session 2`, docs/TUI.md), and over TCP, by default, only to a client that
 authenticated with a token (the daemon's
 `[api] agent_details`, docs/CONFIG.md).
 
