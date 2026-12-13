@@ -322,6 +322,7 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
+| `y`  | changes     | 40-byte cursor (all zero: none; see [Changes](#changes-y--y)) | `Y` |
 
 The info says which of `j`, `p`, `n`, `g` and `w` a daemon serves
 (`jobs=1`; `procs=…`; `sensors=1`, absent where the platform has no
@@ -385,6 +386,101 @@ stay), then reloads as for `l` and
 answers `O`. A payload with an unknown key, a bad value or over 4096 bytes
 is `E` `Corrupt`; a file it cannot read or write, or one that would not
 load afterwards, `E` `SaveFailed`, and nothing changed.
+
+### Changes (`y` → `Y`)
+
+A client that keeps its own copy of a host's data (Sheprd keeps one per
+machine) and reconnects after hours asks what changed since its last
+sync, then fetches only that: the history buckets, agent usage buckets
+and finished jobs that are new or changed, not everything the daemon
+keeps.
+
+The request is a **cursor**: 40 bytes the last `Y` answer handed out, or
+40 zero bytes the first time (or after losing it). It is opaque: a client
+keeps it per daemon as it came and sends it back unchanged
+(bedside-client's `Cursor`, with `to_hex`/`from_hex` to store it). Any
+other payload length is `E` `Corrupt`.
+
+`Y` is text, `key=value` lines; unknown keys are ignored (later versions
+may add some). Times are Unix seconds; an empty value is none:
+
+| key | example | meaning |
+|-----|---------|---------|
+| `t` | `1800000000` | the daemon's time |
+| `cursor` | 80 hex digits | the cursor to send next time |
+| `full` | `0` | `1`: the cursor was none, another daemon's, or of a change journal that was lost: every `from` is the oldest time kept |
+| `history.from` | `1799971200` | history at or after this time may have changed since the cursor; empty: none kept |
+| `history.oldest.raw`, `.1m`, `.15m` | `1797379200` | the first time each tier keeps (its oldest chunk, or the open hour) |
+| `agents.from`, `agents.oldest` | `1799997300`, `1792224000` | the same for coding-agent usage (by the time of the usage); absent from a daemon that does not track agents |
+| `jobs.from`, `jobs.oldest` | `1799990000`, `1787000000` | the same for finished jobs (by their `end`); absent from a daemon that does not track jobs |
+
+```
+t=1800000000
+cursor=ffb8bd83830478a30700000000000000e1f61d6b00000000e1f61d6b00000000e1f61d6b00000000
+full=0
+history.from=1799971204
+history.oldest.raw=1797379200
+history.oldest.1m=1737000000
+history.oldest.15m=1737000000
+agents.from=1799970912
+agents.oldest=1792224000
+```
+
+**The sync.** After the `Y` (one round trip), every fetch can go out at
+once, pipelined (a second round trip):
+
+1. **History**, per tier the client keeps: a `c` of the names it keeps
+   (from `D`) over `[start, t + step)` with the tier's step (60 for `1m`,
+   900 for `15m`; the sampling interval for `raw`), where `start` is
+   `history.from`, or the tier's `oldest` when that is later
+   (bedside-client: `Changes::history_start`), rounded down to the step.
+   A name with nothing new costs its name and a few bytes in the answer;
+   a query the size limit refuses (`TooLarge`: 16 bytes a bucket and
+   series, such as 8 hours of `raw` for every series) goes as several
+   shorter ones.
+2. **Agent usage**: a `g` with one range per 15-minute bucket from
+   `agents.from` (rounded down to 15 minutes) to now, `by` = 1 (kind,
+   model and repository): [Usage ranges](#usage-ranges). 4096 ranges at
+   most per request (42 days); a full sync of a longer `oldest` takes
+   several.
+3. **Finished jobs**: `j` with `since` = `jobs.from`.
+
+The client then **replaces** what it holds from those starts on with the
+answers, keeps what is older, and stores the new cursor only once all of
+them arrived (a sync cut short is done again from the old cursor). With
+`full=1` the same holds: the starts are the oldest times kept, so it
+replaces all it holds that the daemon still has.
+
+**Deleted data.** The daemon does not report what its retention and
+budgets delete: that data was true when it was fetched, so a client keeps
+it (under its own retention), and `oldest` says what the daemon can no
+longer give again. A change to data that is still kept (an hour stored
+late, a log read late, a clock set back) is always behind `from`.
+
+**How the daemon knows.** Each store writes at a data time (a sample's
+time, a usage event's, a job's end) that almost always moves forward; the
+cursor holds each store's newest one (its frontier, never past the
+clock), and a write at or after it is new to the client by itself. Writes
+behind a frontier (an hour a full disk kept in memory, then stored; the
+hour reopened after the clock was set back; a log read late; usage a
+restarted daemon reads from its downtime) are lines of a small change
+journal, `<data>/changes` ([FORMAT.md](FORMAT.md#change-journal-changes)),
+and the cursor also holds the journal's id and line count. `from` is the
+cursor's frontier or the earliest journal line since, whichever is
+earlier. So:
+
+- **Restarts** keep cursors good (the journal is a file); each start adds
+  a line per store at its own time, so a clock set back across the
+  restart, or a restarted daemon's reading of its downtime, lowers `from`
+  as needed. A daemon built without storage keeps the journal in memory:
+  after its restart every cursor gets `full=1` (its history is gone too).
+- **Clock changes** move no line numbers: a write behind a frontier is a
+  line whatever the clock says. A cursor whose frontier is ahead of a
+  clock set back still gets the writes since.
+- **Several clients** each keep their own cursor; the daemon keeps
+  nothing per client, and a cursor may be used any number of times.
+- A journal that is lost or does not read starts anew with another id:
+  old cursors get `full=1`, never a wrong `from`.
 
 ### Alerts (`w` → `W`)
 
@@ -681,6 +777,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
 | `V`  | storage facts | text (see "Storage settings") |
+| `Y`  | changes | text (see [Changes](#changes-y--y)) |
 | `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |

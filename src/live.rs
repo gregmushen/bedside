@@ -41,6 +41,8 @@ pub struct Db {
     last_t: i64,
     /// per registry id: the ring of values, allocated on its first value
     cols: Vec<Option<Box<[i32]>>>,
+    /// the daemon's change journal (`y`): each sample's time
+    pub changes: Option<crate::changes::Shared>,
 }
 
 impl Db {
@@ -59,6 +61,7 @@ impl Db {
             times: vec![0; slots].into_boxed_slice(),
             last_t: 0,
             cols: Vec::new(),
+            changes: None,
         })
     }
 
@@ -82,6 +85,7 @@ impl Db {
     /// Keep the sample at `t`, overwriting the oldest.
     pub fn append(&mut self, reg: &mut Registry, t: i64, vals: &[i64]) -> io::Result<()> {
         let _ = reg;
+        crate::changes::note(&self.changes, crate::changes::Store::History, t, t);
         let slot = (t.div_euclid(self.interval as i64) as u64 % self.slots as u64) as usize;
         self.times[slot] = t;
         self.last_t = t;
@@ -101,6 +105,14 @@ impl Db {
             c[slot] = v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32;
         }
         Ok(())
+    }
+
+    /// The first time queries reach (the same for every tier: they are
+    /// all answered from memory); None before the first sample.
+    pub fn oldest_held(&mut self) -> [Option<i64>; 3] {
+        let span = self.slots as i64 * self.interval as i64;
+        let first = self.times.iter().copied().filter(|&t| t != 0 && t > self.last_t - span).min();
+        [first; 3]
     }
 
     /// The samples in [start, end) bucketed by `step`, from memory.

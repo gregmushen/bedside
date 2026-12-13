@@ -37,6 +37,7 @@ pub const TARGETS: &[(&str, Target)] = &[
     ("alerts", alerts),
     ("handshake", handshake),
     ("records", records),
+    ("changes", changes),
 ];
 
 /// An hour (2026-12-08 10:00 UTC) for the stores' seeds and clocks.
@@ -103,6 +104,14 @@ pub fn frames(data: &[u8]) {
                     }
                 }
             }
+            resp::CHANGES => {
+                // reading what it wrote gives what it read
+                let c = proto::changes::parse(p);
+                let mut s = String::new();
+                proto::changes::write(&mut s, &c);
+                assert_eq!(proto::changes::parse(s.as_bytes()), c);
+                let _ = (c.history_start(0), c.agents.and_then(|a| a.start()));
+            }
             resp::INFO => {
                 let i = proto::info::Info::parse(p);
                 let _ = (i.host(), i.proto(), i.interval(), i.serves_procs(), i.serves_agents(), i.tracks_jobs(), i.machine_id(), i.iter().count());
@@ -121,7 +130,7 @@ pub fn frames(data: &[u8]) {
     let _ = a.shutdown(std::net::Shutdown::Write);
     let cn = bedside_client::Conn::new(bedside_client::transport::Stream::Local(b));
     let t = Some(std::time::Duration::from_millis(50));
-    match mode % 4 {
+    match mode % 5 {
         0 => {
             let mut c = bedside_client::Client::from_conn(cn);
             c.set_timeout(t);
@@ -151,6 +160,11 @@ pub fn frames(data: &[u8]) {
                     }
                 }
             }
+        }
+        4 => {
+            let mut c = bedside_client::Client::from_conn(cn);
+            c.set_timeout(t);
+            let _ = c.changes(&proto::changes::Cursor::NONE);
         }
         _ => {
             // the whole handshake, with a token (the Noise message made up
@@ -602,6 +616,25 @@ pub fn config_text(data: &[u8]) {
     assert_eq!(back.budgets.total, Some(20 << 30), "{text}");
 }
 
+/// The change journal behind `y` ([`crate::changes::fuzz_input`]): `data`
+/// as the journal file a daemon reads at start; then as a `y` payload and
+/// as a `Y` answer.
+pub fn changes(data: &[u8]) {
+    let dir = Scratch::new("changes");
+    let path = dir.0.join(crate::changes::FILE);
+    std::fs::write(&path, data).expect("scratch file");
+    crate::changes::fuzz_input(&path, BASE);
+    if let Ok(c) = proto::changes::decode_request(data) {
+        let mut b = Vec::new();
+        proto::changes::encode_request(&mut b, &c);
+        assert_eq!(&b[5..], data);
+    }
+    let c = proto::changes::parse(data);
+    let mut s = String::new();
+    proto::changes::write(&mut s, &c);
+    assert_eq!(proto::changes::parse(s.as_bytes()), c);
+}
+
 /// Alert rules and the alerts history file
 /// ([`crate::alerts::fuzz_input`]): rule lines, a NUL, the file.
 #[cfg(feature = "alerts")]
@@ -637,6 +670,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         "alerts" => seeds::alerts(),
         "handshake" => seeds::handshake(),
         "records" => seeds::records(),
+        "changes" => seeds::changes(),
         t => panic!("no target {t}"),
     }
 }
@@ -723,6 +757,42 @@ mod seeds {
             cat(3, &[&challenge, &frame(resp::ERR, b"AuthFailed")]),
             // a daemon that samples every 250 ms
             cat(2, &[&dir, &live_ms(BASE, 0, &[1500, 42, 7]), &live_ms(BASE, 250, &[1600, 43]), &live_ms(BASE, 999, &[1, 2, 3]), &live(BASE + 1, &[1])]),
+            cat(4, &[&changes_answer()]),
+            cat(4, &[&frame(resp::CHANGES, b"t=x\ncursor=12\nfull=1\nagents.from=\nhistory.oldest.raw=-5\n")]),
+        ]
+    }
+
+    fn changes_answer() -> Vec<u8> {
+        let mut c = proto::changes::Changes::default();
+        c.t = BASE;
+        c.cursor.0[0] = 1;
+        c.history_from = Some(BASE - 3600);
+        c.history_oldest = [Some(BASE - 86400), Some(BASE - 30 * 86400), None];
+        c.agents = Some(proto::changes::Span::new(Some(BASE - 7200), Some(BASE - 90 * 86400)));
+        let mut s = String::new();
+        proto::changes::write(&mut s, &c);
+        frame(resp::CHANGES, s.as_bytes())
+    }
+
+    /// Journal files (the daemon's, a folded one, a torn one, another
+    /// format), a `y` payload and a `Y` answer.
+    pub fn changes() -> Vec<Vec<u8>> {
+        let dir = Scratch::new("changes-seed");
+        let path = dir.0.join(crate::changes::FILE);
+        let mut j = crate::changes::Journal::open(Some(path.clone()), BASE);
+        j.cursor();
+        j.note(crate::changes::Store::Agents, BASE - 7200, BASE - 7200, BASE);
+        drop(j);
+        let file = std::fs::read(&path).expect("journal");
+        let mut y = Vec::new();
+        proto::changes::encode_request(&mut y, &proto::changes::Cursor([7; proto::changes::CURSOR_LEN]));
+        vec![
+            file.clone(),
+            b"bedside changes 1\nid 00000000000000ff\nbase 9000\nfloor h 1796000000\nfloor j 1\nh 1796724000\na 1796720000\n".to_vec(),
+            [&file[..], b"j 17967"].concat(),
+            b"bedside changes 2\nid 1\n".to_vec(),
+            y[5..].to_vec(),
+            changes_answer()[5..].to_vec(),
         ]
     }
 
@@ -794,6 +864,8 @@ mod seeds {
             req(0, &[(b's', vec![]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
             // processes: plain, by pid, a list cut short
             req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
+            // changes: the first sync, a cursor of another daemon, one cut short
+            req(0, &[(b'y', vec![0; proto::changes::CURSOR_LEN]), (b'y', vec![9; proto::changes::CURSOR_LEN]), (b'y', vec![0; 39])]),
         ]
     }
 

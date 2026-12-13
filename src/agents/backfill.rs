@@ -337,6 +337,14 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     let (sdir, dry_copy) = logical_state(cfg, &adir, apply)?;
     // count the rewrite in the generation that a daemon's chunk cache checks
     let _bump = apply.then(|| store::BumpOnDrop(root));
+    // and in the change journal, before anything is written: clients that
+    // sync (`y`) fetch the rewritten history again, and all agent usage
+    // kept (day costs are filled in, and older buckets imported, before
+    // `--since`)
+    if apply {
+        use crate::changes::Store;
+        crate::changes::note_offline(root, &[(Store::History, start), (Store::Agents, now - cfg.agents_retention)]);
+    }
     super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker
