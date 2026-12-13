@@ -381,9 +381,9 @@ pub struct Tracker {
     files: Files,
     /// summaries of the jobs that ended in the last 25 h
     recent: Recent,
-    /// the last per-label totals answered: (since, computed at, JSON);
-    /// reused for a minute by requests for about the same window
-    groups_cache: Option<(i64, i64, String)>,
+    /// the last per-label totals answered: (since, computed at, details,
+    /// JSON); reused for a minute by requests for about the same window
+    groups_cache: Option<(i64, i64, bool, String)>,
     #[cfg(target_os = "linux")]
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
@@ -1109,9 +1109,32 @@ impl Tracker {
 
     /// Same as `write_json`, tagging live jobs matched to an agent session.
     /// Without `details` (`[api] agent_details`) every job's agent-coord
-    /// agent (`as`) and repository (`repo`) are empty.
+    /// agent (`as`) and repository (`repo`) are empty, its label is "job
+    /// N" and a service's unit name is empty (`common_json`).
     pub fn write_json_with_agents(&self, out: &mut String, since: i64, agents: &[AgentLink], details: bool) {
         let now = sys::now();
+        // the finished jobs first: in the safe view they are numbered
+        // ("job N") before the live ones, oldest first
+        let mut done = String::new();
+        if since > 0 {
+            if details {
+                // from memory; only a request reaching back past 25 h reads the files
+                if !self.recent.write(since, &mut done) {
+                    append_summaries(&self.files.dir, since, &mut done);
+                }
+            } else {
+                let mut first = true;
+                let mut put = |line: &str| {
+                    if !std::mem::take(&mut first) {
+                        done.push(',');
+                    }
+                    safe_summary(line, &mut done);
+                };
+                if !self.recent.each(since, &mut put) {
+                    for_each_summary(&self.files.dir, since, |_, line| put(line));
+                }
+            }
+        }
         out.push_str("{\"live\":[");
         for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
             if i > 0 {
@@ -1121,18 +1144,7 @@ impl Tracker {
             live_json_with_agent(out, j, now, al, details);
         }
         out.push_str("],\"done\":[");
-        // from memory; only a request reaching back past 25 h reads the files
-        if since > 0 {
-            let mut done = String::new();
-            if !self.recent.write(since, &mut done) {
-                append_summaries(&self.files.dir, since, &mut done);
-            }
-            if details {
-                out.push_str(&done);
-            } else {
-                withhold_agent(&done, out);
-            }
-        }
+        out.push_str(&done);
         // agent-coord is optional: say whether its state file exists
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
         out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
@@ -1153,13 +1165,13 @@ impl Tracker {
             live_json_with_agent(out, j, now, al, details);
         }
         let _ = write!(out, "],\"from\":{since}");
-        let fresh = matches!(&self.groups_cache, Some((s, at, _)) if (s - since).abs() < 300 && now - at < 60);
+        let fresh = matches!(&self.groups_cache, Some((s, at, d, _)) if (s - since).abs() < 300 && now - at < 60 && *d == details);
         if !fresh {
             let mut g = String::new();
-            groups_json(&self.files.dir, since, &mut g);
-            self.groups_cache = Some((since, now, g));
+            groups_json(&self.files.dir, since, details, &mut g);
+            self.groups_cache = Some((since, now, details, g));
         }
-        if let Some((_, _, g)) = &self.groups_cache {
+        if let Some((_, _, _, g)) = &self.groups_cache {
             out.push_str(g);
         }
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
@@ -1426,8 +1438,9 @@ pub const MAX_MEMBERS: usize = 4096;
 /// A lease's process tree: its members at the last tick and monotonic totals.
 ///
 /// CPU is exact for processes reaped inside the tree: a vanished member's
-/// last counted time becomes a credit of its parent that offsets the jump of
-/// the parent's child time when it reaps it. Disk bytes and energy are own
+/// last counted time becomes a credit of its nearest ancestor still here
+/// (its parent, or further up when the parent vanished in the same tick)
+/// that offsets the jump of that ancestor's child time when it reaps it. Disk bytes and energy are own
 /// counters only: a child's activity after its last sample (and all of a
 /// child that lived less than one 2 s tick) is not counted. Processes that
 /// leave the tree (reparented to launchd) stop counting.
@@ -1452,6 +1465,62 @@ fn by_pid(list: &[Member], pid: i32) -> Option<usize> {
 
 fn find_in(list: &[Member], pid: i32, start_us: u64) -> Option<usize> {
     by_pid(list, pid).filter(|&i| list[i].start_us == start_us)
+}
+
+/// A process at a sample, as (pid, ppid, start time); lists of them are
+/// sorted by pid. The start time tells a reused pid apart.
+trait Seen {
+    fn key(&self) -> (i32, i32, u64);
+}
+
+impl Seen for Member {
+    fn key(&self) -> (i32, i32, u64) {
+        (self.pid, self.ppid, self.start_us)
+    }
+}
+
+impl Seen for IoMember {
+    fn key(&self) -> (i32, i32, u64) {
+        (self.pid, self.ppid, self.start)
+    }
+}
+
+/// Index in `now` of the process that inherits what was counted of `gone`,
+/// a process of `last` that has vanished: its nearest ancestor (in the tree
+/// as it was at `last`) that is still here. The walk passes ancestors that
+/// vanished too, or whose pid now names another process: when a child and
+/// its own child exit in one tick, both end in the counters of the process
+/// that reaps the child, so what was counted of each must offset that jump
+/// once, not be lost with the vanished parent and counted again.
+///
+/// None when `gone`, or the ancestor it would pass through, still runs
+/// outside (`outside(pid, start)`, orphaned): nothing here will reap it. An
+/// ancestor that was not in `last` (the root's parent, when the tree now
+/// follows it) inherits if it is in `now` and started no later than its
+/// child, so it is not a reused pid.
+fn heir<T: Seen>(last: &[T], now: &[T], gone: &T, outside: impl Fn(i32, u64) -> bool) -> Option<usize> {
+    let (pid, mut ppid, mut start) = gone.key();
+    if outside(pid, start) {
+        return None;
+    }
+    // bounded: a pid cycle in a racy snapshot cannot loop forever
+    for _ in 0..=last.len() {
+        let j = last.partition_point(|m| m.key().0 < ppid);
+        let Some(a) = last.get(j).filter(|m| m.key().0 == ppid) else {
+            let i = now.partition_point(|m| m.key().0 < ppid);
+            return now.get(i).filter(|m| m.key().0 == ppid && m.key().2 <= start).map(|_| i);
+        };
+        let (pid, up, a_start) = a.key();
+        let i = now.partition_point(|m| m.key().0 < pid);
+        if now.get(i).is_some_and(|m| m.key().0 == pid && m.key().2 == a_start) {
+            return Some(i);
+        }
+        if outside(pid, a_start) {
+            return None;
+        }
+        (ppid, start) = (up, a_start);
+    }
+    None
 }
 
 impl Tree {
@@ -1503,12 +1572,17 @@ impl Tree {
                 m.usage.mem = 0;
             }
         }
-        // members that vanished: their counted CPU goes to the parent's credit
+        // members that vanished: their counted CPU (and what they held as
+        // credit) goes to the credit of the nearest ancestor still here, the
+        // one whose child time it ends up in
         for o in &self.members {
             if find_in(&next, o.pid, o.start_us).is_some() {
                 continue;
             }
-            if let Some(p) = by_pid(&next, o.ppid) {
+            // a process still running outside the tree (orphaned to
+            // launchd): no member will reap it
+            let outside = |pid, start| procs.iter().any(|p| p.pid == pid && p.start_us == start);
+            if let Some(p) = heir(&self.members, &next, o, outside) {
                 let p = &mut next[p];
                 p.cred_u = p.cred_u.saturating_add(o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u));
                 p.cred_s = p.cred_s.saturating_add(o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
@@ -1607,26 +1681,18 @@ impl ProcIo {
         next.dedup_by_key(|m| m.pid);
         // vanished members: what was counted of them goes to the credit of
         // the nearest ancestor still here (a child and its parent reaped in
-        // the same tick both end in the grandparent's counters). The
-        // ancestor must be the process seen last time, not a reused pid.
+        // the same tick both end in the grandparent's counters)
         for o in &self.members {
             if find_io(&next, o.pid, o.start).is_some() {
                 continue;
             }
-            let mut ppid = o.ppid;
-            for _ in 0..self.members.len() {
-                let j = self.members.partition_point(|m| m.pid < ppid);
-                let Some(&a) = self.members.get(j).filter(|m| m.pid == ppid) else { break };
-                let i = next.partition_point(|m| m.pid < a.pid);
-                if let Some(p) = next.get_mut(i).filter(|p| p.pid == a.pid) {
-                    if p.start == a.start {
-                        for k in 0..2 {
-                            p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
-                        }
-                    }
-                    break;
+            // a process moved to another cgroup cannot be told apart from
+            // one that exited
+            if let Some(p) = heir(&self.members, &next, o, |_, _| false) {
+                let p = &mut next[p];
+                for k in 0..2 {
+                    p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
                 }
-                ppid = a.ppid;
             }
         }
         for m in next.iter_mut() {
@@ -1801,15 +1867,21 @@ fn cores_p95(j: &Job) -> f64 {
     j.cores_max
 }
 
-/// `details`: the agent-coord agent (`as`) and repository (`repo`), else
-/// both empty.
+/// `details`: the agent-coord agent (`as`) and repository (`repo`), and
+/// the real label and unit; else the first two empty, the label "job N"
+/// and a unit that names a service empty (`links::job_label`,
+/// `links::job_unit_safe`).
 fn common_json(b: &mut String, j: &Job, now: i64, details: bool) {
     b.push_str("{\"v\":1,\"lease\":");
     json::write_str(b, &j.lease.id);
     b.push_str(",\"unit\":");
-    json::write_str(b, &j.unit);
+    json::write_str(b, if details { &j.unit } else { crate::links::job_unit_safe(&j.unit) });
     b.push_str(",\"label\":");
-    json::write_str(b, &j.lease.label);
+    if details {
+        json::write_str(b, &j.lease.label);
+    } else {
+        json::write_str(b, &crate::links::job_label(if j.lease.id.is_empty() { &j.unit } else { &j.lease.id }));
+    }
     b.push_str(",\"as\":");
     json::write_str(b, if details { &j.lease.agent } else { "" });
     b.push_str(",\"repo\":");
@@ -2058,42 +2130,55 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
     });
 }
 
-/// Finished jobs' summaries (`common_json` objects, comma-separated) with
-/// the values of `as` and `repo` emptied. A quote outside a JSON string is
-/// never escaped, so `,"as":"` matches only the key itself, and the first
-/// one is the summary's own (its nested objects come later).
-fn withhold_agent(summaries: &str, out: &mut String) {
-    let mut rest = summaries;
-    while !rest.is_empty() {
-        let mut cut = None;
-        for key in [",\"as\":\"", ",\"repo\":\""] {
-            if let Some(at) = rest.find(key).map(|i| i + key.len())
-                && cut.is_none_or(|c: usize| at < c)
-            {
-                cut = Some(at);
-            }
-        }
-        let Some(at) = cut else {
-            out.push_str(rest);
-            return;
-        };
-        out.push_str(&rest[..at]);
-        // skip the string's contents up to its closing quote
-        let s = &rest.as_bytes()[at..];
-        let mut i = 0;
-        while i < s.len() && s[i] != b'"' {
-            i += if s[i] == b'\\' { 2 } else { 1 };
-        }
-        rest = &rest[(at + i).min(rest.len())..];
+/// The span of the first string value of `key` in a summary line. A
+/// quote outside a JSON string is never escaped, so `,"key":"` matches
+/// only the key itself, and the first one is the summary's own (its nested
+/// objects come later).
+fn str_field(line: &str, key: &str) -> Option<(usize, usize)> {
+    let pat = format!(",\"{key}\":\"");
+    let at = line.find(&pat)? + pat.len();
+    let s = &line.as_bytes()[at..];
+    let mut i = 0;
+    while i < s.len() && s[i] != b'"' {
+        i += if s[i] == b'\\' { 2 } else { 1 };
     }
+    Some((at, (at + i).min(line.len())))
+}
+
+/// A finished job's summary (a `common_json` object) as the safe view
+/// sends it, as `common_json` without `details` writes it: `as` and
+/// `repo` empty, the label "job N" and a service's unit empty.
+fn safe_summary(line: &str, out: &mut String) {
+    let get = |k| str_field(line, k).map_or("", |(a, b)| &line[a..b]);
+    let (lease, unit) = (get("lease"), get("unit"));
+    let label = crate::links::job_label(if lease.is_empty() { unit } else { lease });
+    let mut cuts: Vec<((usize, usize), &str)> = Vec::with_capacity(4);
+    for (k, v) in [("unit", crate::links::job_unit_safe(unit)), ("label", label.as_str()), ("as", ""), ("repo", "")] {
+        if let Some(span) = str_field(line, k) {
+            cuts.push((span, v));
+        }
+    }
+    cuts.sort_by_key(|c| c.0.0);
+    let mut pos = 0;
+    for ((a, b), v) in cuts {
+        if a < pos {
+            continue;
+        }
+        out.push_str(&line[pos..a]);
+        // the values put in need no escapes
+        out.push_str(v);
+        pos = b;
+    }
+    out.push_str(&line[pos..]);
 }
 
 /// Most labels a `groups` answer lists (the most energy first).
 const MAX_GROUPS: usize = 200;
 
 /// `,"groups":[...]` (and `,"oldest":T`): the finished jobs that ended at
-/// or after `since`, summed by label.
-fn groups_json(dir: &Path, since: i64, out: &mut String) {
+/// or after `since`, summed by label; without `details`, all of them in one
+/// group, `links::ALL_JOBS` (which jobs shared a label is the label's to tell).
+fn groups_json(dir: &Path, since: i64, details: bool, out: &mut String) {
     #[derive(Default)]
     struct G {
         jobs: u64,
@@ -2113,7 +2198,14 @@ fn groups_json(dir: &Path, since: i64, out: &mut String) {
         let Ok(v) = crate::json::parse(line) else { return };
         let n = |k: &str| v.num_of(k).unwrap_or(0.0);
         let label = v.str_of("label");
-        let g = by.entry(if label.is_empty() { v.str_of("unit").to_string() } else { label.to_string() }).or_default();
+        let key = if !details {
+            crate::links::ALL_JOBS.to_string()
+        } else if label.is_empty() {
+            v.str_of("unit").to_string()
+        } else {
+            label.to_string()
+        };
+        let g = by.entry(key).or_default();
         let wall = n("wall");
         g.jobs += 1;
         g.wall += wall;
@@ -2261,16 +2353,24 @@ impl Recent {
     /// Append the summaries that ended at or after `since` (comma-separated);
     /// false, writing nothing, when `since` reaches back past what is held.
     fn write(&self, since: i64, out: &mut String) -> bool {
+        let mut first = true;
+        self.each(since, &mut |l| {
+            if !std::mem::take(&mut first) {
+                out.push(',');
+            }
+            out.push_str(l);
+        })
+    }
+
+    /// Call `f` with each summary that ended at or after `since`, oldest
+    /// first; false, calling nothing, when `since` reaches back past what
+    /// is held.
+    fn each(&self, since: i64, f: &mut dyn FnMut(&str)) -> bool {
         if since < self.floor {
             return false;
         }
-        let mut first = true;
         for (_, l) in self.lines.iter().filter(|(e, _)| *e >= since) {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str(l);
+            f(l);
         }
         true
     }
@@ -2455,23 +2555,42 @@ mod tests {
     }
 
     /// The safe view (`[api] agent_details`): a job's agent-coord agent
-    /// and repository are empty, live and finished; its label stays.
+    /// and repository are empty, live and finished; its label is "job N",
+    /// the same for the same lease in every answer; a service's unit name
+    /// is withheld; the numbers stay; the groups are one.
     #[test]
-    fn agent_and_repo_are_withheld_without_details() {
+    fn agent_repo_and_label_are_withheld_without_details() {
         let tmp = TmpDir::new("jobsdetails");
         let mut cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
         crate::config::finish(&mut cfg);
         let mut t = Tracker::new(&cfg).unwrap();
         let now = sys::now();
-        let lease = |id: &str| Lease { id: id.into(), label: "build \"as\":\"x".into(), agent: "wt-7".into(), repo: "me/secret".into(), ..Default::default() };
-        let done = Job::new(lease("L1"), "agent-coord-L1-1.scope", now - 100);
-        let mut line = String::new();
-        summary_json(&mut line, &done, now - 10);
-        t.recent.push(now - 10, line.clone());
-        t.recent.push(now - 5, line);
-        let mut live = Job::new(lease("L2"), "agent-coord-L2-1.scope", now - 50);
+        let lease = |id: &str| Lease {
+            id: id.into(),
+            label: "build \"as\":\"x secret-label".into(),
+            agent: "wt-7".into(),
+            repo: "me/secret".into(),
+            cores: 4.0,
+            ..Default::default()
+        };
+        let done = Job::new(lease("L9001"), "agent-coord-L9001-1.scope", now - 100);
+        let named = Job::new(lease("L9003"), "secret-build.service", now - 100);
+        // in memory (`j`) and in the month file (the groups)
+        let mut file = String::new();
+        for (j, end) in [(&done, now - 10), (&done, now - 5), (&named, now - 4)] {
+            let mut line = String::new();
+            summary_json(&mut line, j, end);
+            file.push_str(&line);
+            file.push('\n');
+            t.recent.push(end, line);
+        }
+        std::fs::create_dir_all(&t.files.dir).unwrap();
+        std::fs::write(t.files.dir.join(format!("{}.jsonl", month_name(now - 4))), file).unwrap();
+        let mut live = Job::new(lease("L9002"), "pid-4242", now - 50);
         live.alive = true;
         t.jobs.push(live);
+        let (n1, n2, n3) = (crate::links::job_label("L9001"), crate::links::job_label("L9002"), crate::links::job_label("L9003"));
+        assert!(n1 != n2 && n2 != n3 && n1 != n3);
         for groups in [false, true] {
             let (mut full, mut safe) = (String::new(), String::new());
             if groups {
@@ -2481,18 +2600,36 @@ mod tests {
                 t.write_json_with_agents(&mut full, now - 3600, &[], true);
                 t.write_json_with_agents(&mut safe, now - 3600, &[], false);
             }
-            assert!(full.contains("wt-7") && full.contains("me/secret"), "{full}");
-            assert!(!safe.contains("wt-7") && !safe.contains("me/secret"), "{safe}");
+            assert!(full.contains("wt-7") && full.contains("me/secret") && full.contains("secret-label"), "{full}");
+            for secret in ["wt-7", "me/secret", "secret", "build", "\\\""] {
+                assert!(!safe.contains(secret), "{secret}: {safe}");
+            }
             let v = crate::json::parse(&safe).unwrap();
             let jobs: Vec<&crate::json::Value> = ["live", "done"].iter().filter_map(|k| v.get(k)?.as_arr()).flatten().collect();
-            assert_eq!(jobs.len(), if groups { 1 } else { 3 }, "{safe}");
+            assert_eq!(jobs.len(), if groups { 1 } else { 4 }, "{safe}");
             for j in jobs {
-                assert_eq!((j.str_of("label"), j.str_of("as"), j.str_of("repo")), ("build \"as\":\"x", "", ""));
+                let want = match j.str_of("lease") {
+                    "L9001" => (n1.as_str(), "agent-coord-L9001-1.scope"),
+                    "L9002" => (n2.as_str(), "pid-4242"),
+                    _ => (n3.as_str(), ""),
+                };
+                assert_eq!((j.str_of("label"), j.str_of("unit"), j.str_of("as"), j.str_of("repo")), (want.0, want.1, "", ""), "{safe}");
+                assert_eq!(j.num_of("res_cores"), Some(4.0), "the numbers stay");
+            }
+            if groups {
+                let g = v.get("groups").and_then(|g| g.as_arr()).unwrap();
+                assert_eq!(g.len(), 1, "{safe}");
+                assert_eq!((g[0].str_of("label"), g[0].num_of("jobs")), (crate::links::ALL_JOBS, Some(3.0)));
             }
         }
         let mut out = String::new();
-        withhold_agent(r#"{"as":"a\\","repo":"r\"x","k":1},{"label":"l","as":"","repo":"r"}"#, &mut out);
-        assert_eq!(out, r#"{"as":"a\\","repo":"","k":1},{"label":"l","as":"","repo":""}"#, "a leading key is not a summary's");
+        safe_summary(r#"{"v":1,"lease":"L9009","unit":"x.service","label":"a\\","as":"a\\","repo":"r\"x","k":{"label":"inner"}}"#, &mut out);
+        let n9 = crate::links::job_label("L9009");
+        assert_eq!(
+            out,
+            format!(r#"{{"v":1,"lease":"L9009","unit":"","label":"{n9}","as":"","repo":"","k":{{"label":"inner"}}}}"#),
+            "only the summary's own keys"
+        );
     }
 
     /// Totals by label: summed per label (the most energy first), the
@@ -2515,7 +2652,7 @@ mod tests {
         .join("\n");
         std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body).unwrap();
         let mut out = String::new();
-        groups_json(&dir.0, now - 7 * 86400, &mut out);
+        groups_json(&dir.0, now - 7 * 86400, true, &mut out);
         let v = crate::json::parse(&format!("{{\"x\":0{out}}}")).unwrap();
         let g = v.get("groups").and_then(crate::json::Value::as_arr).unwrap();
         assert_eq!(g.len(), 2, "{out}");
@@ -2525,7 +2662,7 @@ mod tests {
         assert_eq!(v.num_of("oldest"), None, "the files reach back far enough");
         // a year asked, the files keep from the oldest job on
         let mut out = String::new();
-        groups_json(&dir.0, now - 365 * 86400, &mut out);
+        groups_json(&dir.0, now - 365 * 86400, true, &mut out);
         assert!(out.contains(&format!(r#""oldest":{}"#, now - 40 * 86400)), "{out}");
     }
 
@@ -2786,6 +2923,29 @@ mod tests {
         assert_eq!((tr.u, tr.s), (104_000, 31_000));
     }
 
+    /// The lease's pid moves to the wrapper because the command exited
+    /// (and the wrapper reaped it): the command's counted CPU offsets the
+    /// wrapper's child-time jump though the wrapper was not in the tree.
+    #[test]
+    fn a_lease_pid_change_after_the_command_exited_counts_it_once() {
+        let e = |pid, ppid, start_us| ProcEntry { pid, ppid, start_us };
+        let mut j = Job::new(Lease { pid: 11, ..Lease::default() }, "pid-11", 100);
+        j.tree = Some(Box::default());
+        j.tree_root = 11;
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&[e(10, 1, 5), e(11, 10, 6)], 11, 6, |p| (p == 11).then(|| cpu(60_000, 0))));
+        assert_eq!(tr.u, 60_000);
+        restart_tree(&mut j, &Lease { pid: 10, ..Lease::default() });
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&[e(10, 1, 5)], 10, 5, |p| (p == 10).then(|| cpu(1_000, 60_000))));
+        assert_eq!(tr.u, 61_000);
+        // a root's parent that started after it is a reused pid: no credit
+        let mut tr = Tree::default();
+        assert!(tr.sample(&[e(10, 1, 50), e(11, 10, 6)], 11, 6, |p| (p == 11).then(|| cpu(60_000, 0))));
+        assert!(tr.sample(&[e(10, 1, 50)], 10, 50, |p| (p == 10).then(|| cpu(1_000, 5_000))));
+        assert_eq!(tr.u, 66_000);
+    }
+
     #[test]
     fn tree_job_json_has_null_pressure_and_gpu() {
         let mut j = Job::new(Lease::default(), "pid-1", 100);
@@ -2878,5 +3038,309 @@ mod tests {
         assert_eq!(p.sample([(10, 1, 100, Some([100, 0])), (11, 10, 110, Some([50, 0]))]), [150, 0]);
         assert_eq!(p.sample([(10, 1, 999, Some([20, 0]))]), [170, 0]);
         assert_eq!(p.sample([(10, 1, 999, Some([30, 0]))]), [180, 0]);
+    }
+
+    fn tree_procs(mut p: Vec<ProcEntry>) -> Vec<ProcEntry> {
+        p.sort_by_key(|e| (e.ppid, e.pid));
+        p
+    }
+
+    fn pe(pid: i32, ppid: i32, start_us: u64) -> ProcEntry {
+        ProcEntry { pid, ppid, start_us }
+    }
+
+    fn cpu(u: u64, cu: u64) -> Usage {
+        Usage { u, cu, ..Default::default() }
+    }
+
+    /// A child and its own child exit in one tick: the grandchild's counted
+    /// CPU reaches the root's credit through the vanished child, so the
+    /// root's child-time jump (both of them) is not counted again.
+    #[test]
+    fn tree_child_and_grandchild_exiting_together_count_once() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(100_000, 0));
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        // 12 exits and 11 reaps it, 11 exits and 10 reaps it, in one tick
+        u.insert(10, cpu(1_000, 2_000 + 100_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        // and the root's own and further child time still count
+        u.insert(10, cpu(1_500, 102_000 + 700));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 104_200);
+    }
+
+    /// Three generations below the root vanish in one tick, having run on
+    /// after their last sample: what they ran after it counts, once.
+    #[test]
+    fn tree_chain_of_three_vanishing_together_reaches_the_root() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, Usage { u: 10, s: 1, ..Default::default() });
+        u.insert(11, Usage { u: 100, s: 10, ..Default::default() });
+        u.insert(12, Usage { u: 1_000, s: 100, ..Default::default() });
+        u.insert(13, Usage { u: 10_000, s: 1_000, ..Default::default() });
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7), pe(13, 12, 8), pe(99, 1, 2)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!((tr.u, tr.s), (11_110, 1_111));
+        // each runs on (13 by 5, 12 by 4, 11 by 3) before exiting; 12 reaps
+        // 13, 11 reaps 12, 10 reaps 11
+        let c13 = (10_005, 1_000);
+        let c12 = (1_004 + c13.0, 100 + c13.1);
+        let c11 = (103 + c12.0, 10 + c12.1);
+        u.insert(10, Usage { u: 10, s: 1, cu: c11.0, cs: c11.1, ..Default::default() });
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(99, 1, 2)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!((tr.u, tr.s), (11_122, 1_111));
+    }
+
+    /// A pid reused in the same tick: a new child of the root takes the pid
+    /// of the vanished child. The grandchild's credit goes to the root,
+    /// which reaped both, not to the new process, which reaped nothing.
+    #[test]
+    fn tree_vanished_parent_whose_pid_is_reused_passes_its_credit_up() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(100_000, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7)]), 10, 5, |p| u.get(&p).copied()));
+        u.insert(10, cpu(1_000, 102_000));
+        u.insert(11, cpu(500, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 60)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_500);
+        // the new 11 reaps a child of its own: counted in full
+        u.insert(11, cpu(500, 4_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 60)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 107_500);
+    }
+
+    /// A child exits without reaping its own child, which is orphaned to
+    /// launchd and runs on outside the tree: only the child's time comes
+    /// back to the root, and the root's credit holds only that.
+    #[test]
+    fn tree_orphaned_grandchild_leaves_no_credit_behind() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(100_000, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7)]), 10, 5, |p| u.get(&p).copied()));
+        // 11 exits (reaped by 10); 12 now belongs to launchd and runs on
+        u.insert(10, cpu(1_000, 2_000));
+        u.insert(12, cpu(150_000, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        // the root reaps another child it ran 3000 in: all of it counts
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+    }
+
+    /// 13 exits and 12 reaps it, then 11 exits and 12 is orphaned to
+    /// launchd: 13's CPU is in 12's child time, which the root never
+    /// reaps, so it leaves the root no credit.
+    #[test]
+    fn tree_orphaned_reaper_keeps_its_childrens_credit() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(3_000, 0));
+        u.insert(13, cpu(100_000, 0));
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7), pe(13, 12, 8)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        u.insert(10, cpu(1_000, 2_000));
+        u.insert(12, cpu(3_000, 100_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // the root reaps another child it ran 3000 in: all of it counts
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 109_000);
+    }
+
+    /// A process of [`TreeSim`]: its counters as the kernel keeps them.
+    #[derive(Clone, Copy)]
+    struct SimProc {
+        pid: i32,
+        ppid: i32,
+        start: u64,
+        u: u64,
+        s: u64,
+        cu: u64,
+        cs: u64,
+    }
+
+    /// Random process trees under a root (pid 10) on a host of `NCORES`
+    /// cores: forks, children that live less than a tick, subtrees that
+    /// exit bottom up within one tick (each parent reaping its children),
+    /// orphans, and pids reused from a small pool. `real` is the CPU every
+    /// process of the tree really used while in it.
+    struct TreeSim {
+        rng: u64,
+        procs: Vec<SimProc>,
+        next_start: u64,
+        orphans: bool,
+        budget: u64,
+        real: u64,
+    }
+
+    const NCORES: u64 = 10;
+    const TICK_NS: u64 = 2_000_000_000;
+
+    impl TreeSim {
+        fn rand(&mut self, n: u64) -> u64 {
+            self.rng = self.rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.rng >> 33) % n.max(1)
+        }
+        /// Up to one tick of CPU for one process, out of the host's budget.
+        fn run(&mut self) -> (u64, u64) {
+            let r = self.rand(TICK_NS + 1).min(self.budget);
+            self.budget -= r;
+            self.real += r;
+            let s = self.rand(r + 1) / 4;
+            (r - s, s)
+        }
+        fn in_tree(&self, i: usize) -> bool {
+            let mut pid = self.procs[i].pid;
+            for _ in 0..self.procs.len() {
+                if pid == 10 {
+                    return true;
+                }
+                match self.procs.iter().find(|p| p.pid == pid) {
+                    Some(p) => pid = p.ppid,
+                    None => return false,
+                }
+            }
+            false
+        }
+        fn free_pid(&mut self) -> Option<i32> {
+            let pid = 11 + self.rand(24) as i32;
+            (!self.procs.iter().any(|p| p.pid == pid)).then_some(pid)
+        }
+        fn spawn(&mut self, ppid: i32) -> Option<usize> {
+            let pid = self.free_pid()?;
+            self.next_start += 1;
+            self.procs.push(SimProc { pid, ppid, start: self.next_start, u: 0, s: 0, cu: 0, cs: 0 });
+            Some(self.procs.len() - 1)
+        }
+        /// `pid` exits after its children (each reaped by it, or orphaned),
+        /// and its parent reaps it.
+        fn exit(&mut self, pid: i32) {
+            let kids: Vec<i32> = self.procs.iter().filter(|p| p.ppid == pid).map(|p| p.pid).collect();
+            for k in kids {
+                if self.orphans && self.rand(3) == 0 {
+                    self.procs.iter_mut().find(|p| p.pid == k).unwrap().ppid = 1;
+                } else {
+                    self.exit(k);
+                }
+            }
+            let i = self.procs.iter().position(|p| p.pid == pid).unwrap();
+            let me = self.procs.remove(i);
+            if let Some(p) = self.procs.iter_mut().find(|p| p.pid == me.ppid) {
+                p.cu += me.u + me.cu;
+                p.cs += me.s + me.cs;
+            }
+        }
+        /// One 2 s tick of activity.
+        fn tick(&mut self) {
+            self.budget = NCORES * TICK_NS;
+            for i in 0..self.procs.len() {
+                if self.in_tree(i) {
+                    let (u, s) = self.run();
+                    self.procs[i].u += u;
+                    self.procs[i].s += s;
+                } else {
+                    // orphans run too, outside the tree and its budget
+                    self.procs[i].u += 1_000;
+                }
+            }
+            for _ in 0..self.rand(8) {
+                let tree: Vec<usize> = (0..self.procs.len()).filter(|&i| self.in_tree(i)).collect();
+                let i = tree[self.rand(tree.len() as u64) as usize];
+                let pid = self.procs[i].pid;
+                match self.rand(3) {
+                    0 => {
+                        self.spawn(pid);
+                    }
+                    // a child (with a child of its own) that lives and is
+                    // reaped between two samples
+                    1 => {
+                        if let Some(c) = self.spawn(pid) {
+                            let (u, s) = self.run();
+                            self.procs[c].u += u;
+                            self.procs[c].s += s;
+                            let cpid = self.procs[c].pid;
+                            if let Some(g) = self.spawn(cpid) {
+                                let (u, s) = self.run();
+                                self.procs[g].u += u;
+                                self.procs[g].s += s;
+                            }
+                            self.exit(cpid);
+                        }
+                    }
+                    _ => {
+                        if pid != 10 {
+                            self.exit(pid);
+                        }
+                    }
+                }
+            }
+        }
+        fn table(&self) -> Vec<ProcEntry> {
+            let mut v: Vec<ProcEntry> = self.procs.iter().map(|p| pe(p.pid, p.ppid, p.start)).collect();
+            v.push(pe(99, 1, 0));
+            tree_procs(v)
+        }
+        fn usage(&self, pid: i32) -> Option<Usage> {
+            let p = self.procs.iter().find(|p| p.pid == pid)?;
+            Some(Usage { u: p.u, s: p.s, cu: p.cu, cs: p.cs, ..Default::default() })
+        }
+    }
+
+    /// Property: whatever the trees do, a tick never counts more CPU than
+    /// the tree really used in it (so never more cores than the host has),
+    /// the total never exceeds what the processes really used, and when
+    /// everything is reaped inside the tree the total is exact.
+    #[test]
+    fn tree_cpu_never_exceeds_what_the_processes_used() {
+        for seed in 0..300u64 {
+            for orphans in [false, true] {
+                let mut sim = TreeSim { rng: seed * 2 + orphans as u64, procs: Vec::new(), next_start: 100, orphans, budget: 0, real: 0 };
+                sim.procs.push(SimProc { pid: 10, ppid: 1, start: 5, u: 0, s: 0, cu: 0, cs: 0 });
+                let mut tr = Tree::default();
+                assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
+                for t in 0..40 {
+                    let (before, real0) = (tr.u + tr.s, sim.real);
+                    sim.tick();
+                    assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
+                    let (counted, used) = (tr.u + tr.s - before, sim.real - real0);
+                    assert!(counted <= used, "seed {seed} orphans {orphans} tick {t}: counted {counted} > used {used}");
+                    assert!(counted <= NCORES * TICK_NS, "seed {seed} tick {t}: {} cores", counted as f64 / TICK_NS as f64);
+                    assert!(tr.u + tr.s <= sim.real, "seed {seed} tick {t}: total {} > real {}", tr.u + tr.s, sim.real);
+                }
+                // the root reaps all that is left of its tree
+                let kids: Vec<i32> = sim.procs.iter().filter(|p| p.ppid == 10).map(|p| p.pid).collect();
+                for k in kids {
+                    sim.exit(k);
+                }
+                assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
+                if !orphans {
+                    assert_eq!(tr.u + tr.s, sim.real, "seed {seed}");
+                }
+            }
+        }
     }
 }
