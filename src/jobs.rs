@@ -164,6 +164,8 @@ struct Job {
     tree_start: u64,
     /// tree CPU (ns) from before the grant
     life_base: [u64; 2],
+    /// Linux, cgroup without io.stat: disk bytes from /proc/<pid>/io
+    proc_io: Option<Box<ProcIo>>,
     /// energy counter (nJ) at the previous tick (macOS, measured)
     prev_e: Option<u64>,
 }
@@ -218,6 +220,7 @@ impl Job {
             tree_root: 0,
             tree_start: 0,
             life_base: [0; 2],
+            proc_io: None,
             prev_e: None,
         };
         j.clear_block(now - now.rem_euclid(IV));
@@ -249,6 +252,8 @@ impl Job {
 struct Files {
     dir: PathBuf,
     scratch: Scratch,
+    /// cgroup.procs of a job without io.stat
+    procs_buf: Vec<u8>,
 }
 
 impl Files {
@@ -317,6 +322,12 @@ fn encode_block(p: &mut Vec<u8>, scratch: &mut Scratch, lease: &str, unit: &str,
 /// smaller than `buf.len()`, halving syscalls per tick.
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
     sys::pread_one(f.as_ref()?, buf).and_then(|b| std::str::from_utf8(b).ok())
+}
+
+/// `text` up to its last newline: a read that filled its buffer may end in
+/// a cut line (a pid cut short names another process).
+fn whole_lines(text: &str) -> &str {
+    text.rfind('\n').map_or("", |i| &text[..=i])
 }
 
 type DirStamp = (i64, i64, i64, i64, u64);
@@ -432,7 +443,7 @@ impl Tracker {
             last_persist: 0,
             persisted: None,
             last_retention: 0,
-            files: Files { dir, scratch: Scratch::new() },
+            files: Files { dir, scratch: Scratch::new(), procs_buf: Vec::new() },
             recent,
             groups_cache: None,
             #[cfg(target_os = "linux")]
@@ -1248,6 +1259,16 @@ fn sample_job(files: &mut Files, j: &mut Job, now_ns: u64) {
     }
     if let Some(m) = read_text(&j.files[3], &mut buf) {
         record_io(files, j, now, dt, parse::parse_io_stat(m));
+    } else if j.files[7].is_some() {
+        // io controller not enabled for the cgroup: sum its processes
+        let mut pb = std::mem::take(&mut files.procs_buf);
+        pb.resize(64 << 10, 0);
+        if let Some(pids) = read_text(&j.files[7], &mut pb).map(whole_lines) {
+            let pio = j.proc_io.get_or_insert_with(Box::default);
+            let io = sample_proc_io(pio, pids);
+            record_io(files, j, now, dt, io);
+        }
+        files.procs_buf = pb;
     }
     for k in 0..3 {
         let Some(text) = read_text(&j.files[4 + k], &mut buf) else { continue };
@@ -1524,6 +1545,137 @@ impl Tree {
         self.next = std::mem::replace(&mut self.members, next);
         true
     }
+}
+
+// ---------------------------------------------------------------- Linux: per-process disk I/O
+
+/// One process of a job's cgroup at the last per-process I/O sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct IoMember {
+    pid: i32,
+    ppid: i32,
+    /// starttime (clock ticks after boot): tells a reused pid apart
+    start: u64,
+    /// read_bytes, write_bytes of /proc/<pid>/io
+    io: [u64; 2],
+    /// bytes already counted for vanished children that the parent's
+    /// counters have not absorbed yet (by their reaping)
+    cred: [u64; 2],
+}
+
+/// Disk bytes of a cgroup whose io controller is not enabled (no io.stat:
+/// systemd delegates only cpu, memory and pids to the user manager by
+/// default, so agent-coord's scopes have none): the sum of /proc/<pid>/io
+/// read_bytes and write_bytes over the processes in cgroup.procs.
+///
+/// A process's counters include those of the children it reaped, so a
+/// vanished member's counted bytes become a credit of its nearest ancestor
+/// still in the cgroup, which offsets the jump of its counters when the
+/// child is reaped (as for CPU in [`Tree`]). Not counted: processes that
+/// lived less than one 2 s tick and were reaped outside the cgroup, and
+/// bytes of processes that exited before bedside started. Undercounted:
+/// an ancestor's own I/O up to the bytes of a vanished descendant that was
+/// orphaned and reaped elsewhere (its credit is never used up).
+#[derive(Default)]
+struct ProcIo {
+    members: Vec<IoMember>,
+    next: Vec<IoMember>,
+    /// bytes read and written since the job was found
+    total: [u64; 2],
+}
+
+impl ProcIo {
+    /// Add what the cgroup's processes read and wrote since the last call.
+    /// `now` gives each process now as (pid, ppid, start, counters), the
+    /// counters None when /proc/<pid>/io could not be read.
+    fn sample(&mut self, now: impl IntoIterator<Item = (i32, i32, u64, Option<[u64; 2]>)>) -> [u64; 2] {
+        let mut next = std::mem::take(&mut self.next);
+        next.clear();
+        for (pid, ppid, start, io) in now {
+            let io = match io {
+                Some(io) => io,
+                // unreadable now: keep the last counters
+                None => match self.find(pid, start) {
+                    Some(o) => o.io,
+                    None => continue,
+                },
+            };
+            next.push(IoMember { pid, ppid, start, io, cred: [0; 2] });
+        }
+        next.sort_unstable_by_key(|m| m.pid);
+        next.dedup_by_key(|m| m.pid);
+        // vanished members: what was counted of them goes to the credit of
+        // the nearest ancestor still here (a child and its parent reaped in
+        // the same tick both end in the grandparent's counters). The
+        // ancestor must be the process seen last time, not a reused pid.
+        for o in &self.members {
+            if find_io(&next, o.pid, o.start).is_some() {
+                continue;
+            }
+            let mut ppid = o.ppid;
+            for _ in 0..self.members.len() {
+                let j = self.members.partition_point(|m| m.pid < ppid);
+                let Some(&a) = self.members.get(j).filter(|m| m.pid == ppid) else { break };
+                let i = next.partition_point(|m| m.pid < a.pid);
+                if let Some(p) = next.get_mut(i).filter(|p| p.pid == a.pid) {
+                    if p.start == a.start {
+                        for k in 0..2 {
+                            p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
+                        }
+                    }
+                    break;
+                }
+                ppid = a.ppid;
+            }
+        }
+        for m in next.iter_mut() {
+            let o = find_io(&self.members, m.pid, m.start).unwrap_or_default();
+            for k in 0..2 {
+                let mut d = m.io[k].saturating_sub(o.io[k]);
+                let cred = o.cred[k].saturating_add(m.cred[k]);
+                let take = d.min(cred);
+                d -= take;
+                m.cred[k] = cred - take;
+                self.total[k] = self.total[k].saturating_add(d);
+            }
+        }
+        self.next = std::mem::replace(&mut self.members, next);
+        self.total
+    }
+
+    fn find(&self, pid: i32, start: u64) -> Option<IoMember> {
+        find_io(&self.members, pid, start)
+    }
+}
+
+fn find_io(list: &[IoMember], pid: i32, start: u64) -> Option<IoMember> {
+    let i = list.partition_point(|m| m.pid < pid);
+    list.get(i).filter(|m| m.pid == pid && m.start == start).copied()
+}
+
+/// ppid, starttime and disk counters of a process from its /proc/<pid>/stat
+/// and /proc/<pid>/io texts (counters None when io is unreadable).
+fn proc_io_entry(pid: i32, stat: &[u8], io: Option<&[u8]>) -> Option<(i32, i32, u64, Option<[u64; 2]>)> {
+    let st = crate::procs::parse_stat(stat)?;
+    Some((pid, st.ppid, st.start, io.and_then(crate::procs::parse_io)))
+}
+
+/// Per-process disk bytes of the cgroup's processes (`pids_text` is its
+/// cgroup.procs).
+#[cfg(target_os = "linux")]
+fn sample_proc_io(pio: &mut ProcIo, pids_text: &str) -> [u64; 2] {
+    let mut sb = [0u8; 1024];
+    let mut ib = [0u8; 512];
+    pio.sample(pids_text.lines().filter_map(|l| l.trim().parse::<i32>().ok()).filter_map(|pid| {
+        let k = crate::procs::read_proc(pid, b"/stat", &mut sb)?;
+        let io = crate::procs::read_proc(pid, b"/io", &mut ib).map(|n| &ib[..n]);
+        proc_io_entry(pid, &sb[..k], io)
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_proc_io(pio: &mut ProcIo, _pids_text: &str) -> [u64; 2] {
+    pio.total
 }
 
 #[cfg(target_os = "linux")]
@@ -2635,5 +2787,64 @@ mod tests {
         j.gpu_had = true;
         backfill_gpu(&mut j, 80.0, 30 * s);
         assert_eq!(j.sm_n, 4);
+    }
+
+    /// /proc/<pid>/stat and /proc/<pid>/io of a process in an agent-coord
+    /// scope on a Linux host whose user manager has no io controller
+    /// (cgroup.controllers "cpu memory pids", no io.stat), as read there.
+    const STAT_BEDSIDE: &[u8] = b"1817489 (bedside) S 1 1806686 1806686 0 -1 4194304 7288 74 7 0 397 1762 0 0 39 19 2 0 12478713 215977984 8948 18446744073709551615 94607992346016 94607995597728 140737072558928 0 0 0 0 4100 17475 0 0 0 17 8 0 0 0 0 0 94607995688656 94607995691344 94608847343616 140737072565036 140737072565241 140737072565241 140737072566209 0\n";
+    const IO_BEDSIDE: &[u8] =
+        b"rchar: 322300587\nwchar: 11847398\nsyscr: 620129\nsyscw: 5438\nread_bytes: 5570560\nwrite_bytes: 253521920\ncancelled_write_bytes: 0\n";
+
+    #[test]
+    fn proc_io_entry_from_real_proc_files() {
+        assert_eq!(proc_io_entry(1817489, STAT_BEDSIDE, Some(IO_BEDSIDE)), Some((1817489, 1, 12478713, Some([5570560, 253521920]))));
+        // io unreadable (another user's process): counters unknown
+        assert_eq!(proc_io_entry(1817489, STAT_BEDSIDE, None), Some((1817489, 1, 12478713, None)));
+        assert_eq!(proc_io_entry(1817489, b"garbage", Some(IO_BEDSIDE)), None);
+    }
+
+    #[test]
+    fn whole_lines_drops_a_cut_pid() {
+        assert_eq!(whole_lines("12\n345\n67"), "12\n345\n");
+        assert_eq!(whole_lines("12\n345\n"), "12\n345\n");
+        assert_eq!(whole_lines("1234"), "");
+    }
+
+    #[test]
+    fn proc_io_sums_processes_and_counts_reaped_children_once() {
+        let mut p = ProcIo::default();
+        // first sample: what the live processes did so far
+        assert_eq!(p.sample([(10, 1, 100, Some([1000, 2000])), (11, 10, 110, Some([50, 0]))]), [1050, 2000]);
+        // the child reads more, a grandchild appears
+        assert_eq!(p.sample([(10, 1, 100, Some([1000, 2000])), (11, 10, 110, Some([80, 0])), (12, 11, 120, Some([0, 7]))]), [1080, 2007]);
+        // the grandchild exits and 11 reaps it: its 7 written bytes (and 3
+        // more after its last sample) appear in 11's counters
+        assert_eq!(p.sample([(10, 1, 100, Some([1000, 2000])), (11, 10, 110, Some([80, 10]))]), [1080, 2010]);
+        // 11 exits and 10 reaps it: 11's 80/10 move into 10's counters,
+        // counted once; 10's own 5 read bytes count
+        assert_eq!(p.sample([(10, 1, 100, Some([1085, 2010]))]), [1085, 2010]);
+        // a reused pid is a new process; an unreadable one keeps its counters
+        assert_eq!(p.sample([(10, 1, 100, None), (11, 10, 999, Some([4, 4]))]), [1089, 2014]);
+        // the parent reads 15 bytes itself before reaping the vanished
+        // child: the credit holds back 4 until the reap jump, then the total
+        // is exact (1089 + 15, the child's writes once)
+        assert_eq!(p.sample([(10, 1, 100, Some([1100, 2010]))]), [1100, 2014]);
+        assert_eq!(p.sample([(10, 1, 100, Some([1104, 2014]))]), [1104, 2014]);
+        // processes reaped outside the cgroup: what was seen stays counted
+        assert_eq!(p.sample([]), [1104, 2014]);
+
+        // a child and a grandchild both reaped within one tick: their counted
+        // bytes reach the root's credit through the vanished child
+        let mut p = ProcIo::default();
+        assert_eq!(p.sample([(1, 0, 10, Some([0, 0])), (2, 1, 20, Some([100, 0])), (3, 2, 30, Some([1000, 0]))]), [1100, 0]);
+        assert_eq!(p.sample([(1, 0, 10, Some([1100, 0]))]), [1100, 0]);
+        assert_eq!(p.sample([(1, 0, 10, Some([1105, 0]))]), [1105, 0]);
+
+        // the parent's pid now names another process: it reaped nothing
+        let mut p = ProcIo::default();
+        assert_eq!(p.sample([(10, 1, 100, Some([100, 0])), (11, 10, 110, Some([50, 0]))]), [150, 0]);
+        assert_eq!(p.sample([(10, 1, 999, Some([20, 0]))]), [170, 0]);
+        assert_eq!(p.sample([(10, 1, 999, Some([30, 0]))]), [180, 0]);
     }
 }
