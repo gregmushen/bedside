@@ -18,9 +18,18 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("a  j", "back · jobs view"),
             ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's agents (fleet)" }),
         ]
+    } else if st.show_ports && !st.show_fleet {
+        vec![
+            ("o  n", "sort: port · program (again: reverse)"),
+            ("/  Esc", "filter as you type · clear the filter"),
+            ("↑↓ PgUp/Dn", "scroll the sockets · Home/End"),
+            ("b  Esc", "back to the host view"),
+            ("j  a", "jobs · agents view"),
+        ]
     } else if st.show_jobs {
         vec![
-            ("↑↓ PgUp/Dn", "scroll the jobs · Home/End"),
+            ("↑↓ PgUp/Dn", if st.show_fleet { "scroll the jobs · Home/End" } else { "select a job · Home/End" }),
+            ("Enter  Esc", "the job's graphs and totals · back to the list"),
             ("j  a", "back · agents view"),
             ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
         ]
@@ -62,7 +71,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
             ("Tab  f", "next host · fleet overview"),
-            ("j  a", "jobs · agents view"),
+            ("j  a  b", "jobs · agents · listening ports view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
             ("/  t  x", "proc filter · tree · collapse children"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
@@ -204,7 +213,7 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
     // title, every option, divider, panels row (host view), actions row
-    let host_view = !st.show_agents && !st.show_jobs && !st.show_fleet;
+    let host_view = !st.sub_view() && !st.show_fleet;
     let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
     // the banner only when it fits beside a full list of options; a compact
     // one (bed and plain name) on phone widths

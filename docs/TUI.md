@@ -11,9 +11,11 @@ It has these views:
   table, and a period view of energy, cost and tokens per host
   (docs/FLEET.md);
 - **the jobs view** (`j`): agent-coord jobs, what they reserved and what
-  they used (docs/JOBS.md);
+  they used, and one job's graphs and totals (`Enter`, docs/JOBS.md);
 - **the agents view** (`a`): coding-agent sessions and their tokens and
   cost (docs/CODING-AGENTS.md);
+- **the ports view** (`b`): what listens on the host, socket by socket,
+  with the process holding it (below);
 - **the alerts list** (`!`, docs/ALERTS.md) and **the storage page** (`S`
   in the `?` overlay, docs/STORAGE.md).
 
@@ -43,8 +45,9 @@ row back to the view.
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
-| `j` | jobs view (in it, `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
+| `j` | jobs view (in it, `↑` `↓` select a job and `Enter` opens its graphs and totals, `Esc` goes back; `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
 | `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
+| `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
 | `n` `s` `c` `m` `w` `g` `t` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, agent tokens/min, load or uptime; `<` / `>` step through every column (jobs too), a click on a table heading sorts by it; the same key again reverses the order |
@@ -53,7 +56,7 @@ row back to the view.
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
-| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
+| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes), the ports it listens on (`listens tcp :80 · udp 127.0.0.1:53`, in boxes 16 rows or taller) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
 | `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
 | `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
 | `/` `t` `x` | process box: filter by name / tree view / collapse the selected process's children in the tree |
@@ -147,6 +150,80 @@ they show:
   footer;
 - 5 rows or fewer, or under 16 columns: no boxes, unboxed lines for CPU,
   RAM, GPUs and network/power (under 8 columns or 2 rows: "too small").
+
+## The ports view
+
+`b` lists what listens on the host shown: one row per socket and the
+process holding it, from the daemon's `t` request every 5 s (read here
+while no daemon runs), as `bedside ports` prints it:
+
+```
+lin-big-omarchy · ports · 80 listening · 364 processes not readable
+PROTO ADDRESS                   ▼PORT     PID PROGRAM         COMMAND
+tcp   0.0.0.0                      22       - -
+tcp   ::                         7443 4113604 sheprd-remote-c serve --state-dir /home/mac/.local/state/…
+tcp   100.86.204.19              7777 1078135 bedside         daemon
+udp   0.0.0.0                    5353       - -
+```
+
+- The title says how many sockets there are, and how many processes the
+  daemon could not look into (another user's, without root): on Linux
+  their sockets show without a process (`-`), on macOS without the root
+  helper they are missing.
+- `o` sorts by port (the default), `n` by program; the same key again
+  reverses. `/` filters as you type on what the row shows (protocol,
+  address, port, pid, program, command line); `Enter` keeps the filter,
+  `Esc` clears it, and `Esc` again goes back.
+- Narrow windows narrow the address and program columns, then leave out
+  the command line (under about 70 columns) and the pid (under 56).
+- At privacy 1 programs show as the process box shows them, command lines
+  are left out, and addresses other than the wildcard and loopback ones
+  are `addr 1`, `addr 2` …; at 2 every program is `process N`.
+
+The process detail card (`Enter` on a process) lists the ports that
+process listens on, from the same answers.
+
+## A job's graphs and totals
+
+In the jobs view `↑` `↓` select a job of the last 24 hours (its name is
+highlighted) and `Enter` opens it; `Esc` goes back to the list. The
+screen has who and when (lease, unit, agent-coord agent, repository,
+coding-agent session and locks; the agent and repository only where the
+daemon's `[api] agent_details` sends them), graphs of its CPU cores,
+memory, GPU busy (when it used a GPU) and power over its lifetime from
+the daemon's `k` request, and its totals:
+
+```
+gpu-box · jobs · perf-stalls-13 fixture server                     running 20m31s
+L51560 · agent-coord-L51560-2156697.scope · agent perf-stalls-13 · repo primed
+started 19:10:02 · wall 20m31s · reserved 2.0 cores 3.0G
+── cpu cores ──────────────────────────────── max 2.31 · reserved 2.0 · top 5 ─
+ (braille graph)
+── memory ──────────────────────────────────────────── peak 1.3G · top 1.9G ─
+── power W ─────────────────────────────────── max 24.6W · 2.41Wh · top 50 ─
+cores avg 0.62 · p95 1.25 · max 2.31 · cpu user 601.3s · sys 162.0s
+mem avg 1.1G · peak 1.3G · io read 0B · written 0B
+energy cpu 2.41Wh · gpu 0.00Wh · total 2.41Wh · cost $0.0013
+pressure stalls cpu 48.5s · mem 0.2s · io 1.1s · now cpu 5% mem 0% io 5%
+Esc back · q quits · updates live
+```
+
+- The totals: cores used on average, at the 95th percentile and at most;
+  CPU time in user and system mode; memory on average and at its peak;
+  bytes read and written; energy of the CPU share and the GPU, and its
+  cost at the host's price; seconds stalled on CPU, memory and I/O
+  (Linux pressure; a running job adds the share stalled now; macOS has
+  none and says so); a GPU job's busy time, average and VRAM peak.
+- A running job updates live: the jobs answers every 2 s move its numbers
+  and add their latest values to the graphs, and its series is asked for
+  again every 10 s. When it ends the screen says so and asks for the
+  whole series once more.
+- The graphs share the rows the totals leave; a short window drops power,
+  then the GPU graph. The fleet's jobs and the totals by label have no
+  drill-down: open the host (`1`–`9`) for one.
+- At privacy 1 the label, agent, repository and session show as `job 1`,
+  `agent 1`, `repo 1`, `session 1`; the unit is left out and locks are
+  only counted.
 
 ## The storage page
 
@@ -306,7 +383,8 @@ footer shows it.
   | repositories | `repo 1` … | agents view, fleet agents view |
   | agent sessions: titles and ids | `session 1` … | agents view, the jobs view's agent tag |
   | programs started from a home directory (by their path or their command line's first word) | `process 1` … (other paths: the program's own name, `python3`) | process box, detail card, fleet cards' busiest program |
-  | command lines and arguments, users | not shown | process box, detail card (`python3 (arguments hidden by privacy mode)`) |
+  | command lines and arguments, users | not shown | process box, detail card (`python3 (arguments hidden by privacy mode)`), ports view |
+  | addresses a socket listens on, but the wildcard and loopback ones | `addr 1` … | ports view, detail card's ports |
   | filesystems mounted in a home directory | `fs 1` … | disks box, storage page |
   | other paths in a home directory (with spaces: up to their closing quote or the end of the clause) | `path 1` … | status line, storage page messages |
   | alerts | `alert 1` with its times and limit | alerts list |

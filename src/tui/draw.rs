@@ -23,6 +23,25 @@ impl ListScroll {
         self.first.min(max)
     }
 
+    /// Items the last frame had room for.
+    pub fn page(&self) -> usize {
+        self.page.get().max(1)
+    }
+
+    /// Scroll so that item `i` is in view; true when it moved.
+    pub fn follow(&mut self, i: usize) -> bool {
+        let old = self.first.min(self.max.get());
+        let page = self.page();
+        self.first = if i < old {
+            i
+        } else if i >= old + page {
+            i + 1 - page
+        } else {
+            old
+        };
+        self.first != old
+    }
+
     pub fn nav(&mut self, n: Nav) -> bool {
         let (max, page) = (self.max.get(), self.page.get());
         let old = self.first.min(max);
@@ -186,7 +205,7 @@ impl State<'_> {
         self.pv.want_sensors = false;
         // the host view's ticker lines still fit 8 columns (btop::kind_of
         // gives it under BOX_MIN_W columns or TICKER_MAX_ROWS rows)
-        let tiny = if self.show_jobs || self.show_agents {
+        let tiny = if self.sub_view() {
             s.w < 20 || s.h < 5
         } else if self.show_fleet {
             s.w < 16 || s.h < 2
@@ -218,6 +237,17 @@ impl State<'_> {
             if sub_dock(s) {
                 btop::draw_subview_dock(cx, s, "f", "HOST", b'f', &mut self.hits);
             }
+            return true;
+        }
+        if self.show_ports {
+            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
+                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
+                s.text(0, 2, &lm, Style::DIM, s.w);
+                return true;
+            }
+            let (host, conn) = (self.host_name(), self.conn.is_some() || self.local.is_some());
+            above_dock(s, |s| self.ports.draw(cx, s, &host, conn));
+            subview_back(cx, s, b'b', &mut self.hits);
             return true;
         }
         if self.show_agents || self.show_jobs {
@@ -351,6 +381,7 @@ impl State<'_> {
             Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
             Hint::act("j jobs", Act::Key(b'j')),
             Hint::act("a agents", Act::Key(b'a')),
+            Hint::act("b ports", Act::Key(b'b')),
             Hint::act(pv, Act::Key(b'p')),
             Hint::act("? help", Act::Key(b'?')),
             Hint::new(&ivl),

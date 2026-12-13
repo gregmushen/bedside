@@ -2,7 +2,8 @@
 //! labels become "job 3", agent-coord agents and worktrees "agent 1",
 //! repositories "repo 2", agent sessions (titles and ids) "session 4",
 //! programs named by a path in a home directory "process 5", filesystems
-//! mounted in one "fs 1" and other such paths in messages "path 1".
+//! mounted in one "fs 1", other such paths in messages "path 1" and
+//! addresses a socket listens on that can name the host "addr 1".
 //!
 //! A number is handed out the first time a value is seen and kept while the
 //! TUI runs, one map per kind: the same job is "job 3" across refreshes,
@@ -21,9 +22,10 @@ pub(crate) enum Kind {
     Process,
     Fs,
     Path,
+    Addr,
 }
 
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 impl Kind {
     fn prefix(self) -> &'static str {
@@ -35,6 +37,7 @@ impl Kind {
             Kind::Process => "process",
             Kind::Fs => "fs",
             Kind::Path => "path",
+            Kind::Addr => "addr",
         }
     }
 }

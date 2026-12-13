@@ -27,6 +27,13 @@ and cost. In the fleet view, `j` shows every host's jobs, tagged with
 their host, and the fleet's period view (`e`) has each host's jobs and
 their energy.
 
+`↑` `↓` select one of a host's jobs and `Enter` opens its graphs of CPU,
+memory, GPU and power over its lifetime with its totals: cores avg, p95
+and max, user and system CPU time, memory average and peak, bytes read
+and written, energy of the CPU and the GPU and its cost, and seconds
+stalled on CPU, memory and I/O (Linux); a running job's update live
+(docs/TUI.md, "A job's graphs and totals").
+
 ## `bedside jobs`
 
 ```sh

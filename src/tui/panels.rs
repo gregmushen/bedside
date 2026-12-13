@@ -852,8 +852,11 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
         && let Some(spid) = pv.selected_pid
         && let Some(sel) = pv.rows.iter().find(|r| r.pid == spid)
     {
-        // two more lines (totals, inspector) when the box is tall enough
-        let dh = if in_.r.h >= 14 { 6usize } else { 4 };
+        // the ports it listens on (the daemon's `t` answers)
+        let ports = st.ports.data.as_ref().map(|l| super::portsview::ports_of(cx, l, spid as u32)).unwrap_or_default();
+        // two more lines (totals, inspector) when the box is tall enough,
+        // and one for its ports
+        let dh = if in_.r.h >= 14 { 6usize + usize::from(!ports.is_empty() && in_.r.h >= 16) } else { 4 };
         let dg = in_.sub(0, 0, in_.r.w, dh);
         let extras = mac_extras(sel, pv.hdr.e12span);
         let insp = pv.insp.as_ref().filter(|(p, _, _)| *p == spid).map(|(_, _, d)| d);
@@ -867,6 +870,7 @@ pub(crate) fn proc_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rect) 
             local: st_local,
             cores,
             extras: &extras,
+            ports: &ports,
         };
         draw_detail(s, dg, sel, &dd);
         // Tapping the detail header closes it without needing Enter/Esc
@@ -1124,6 +1128,8 @@ struct Detail<'a> {
     cores: f64,
     /// macOS GPU %, 12-hour energy and sleep assertions ("" elsewhere)
     extras: &'a str,
+    /// the ports it listens on ("tcp :80 · udp :53"; "" for none)
+    ports: &'a str,
 }
 
 /// Bytes for the detail card: "1.2G", "-".
@@ -1295,6 +1301,10 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
             None => "open files, sockets and nice: local host only".to_string(),
         };
         g.text(s, 0, y, cut(&il, w), cx.gtext());
+        y += 1;
+    }
+    if g.r.h > y + 1 && !d.ports.is_empty() {
+        g.text(s, 0, y, cut(&format!("listens {}", d.ports), w), cx.title_st());
         y += 1;
     }
     if g.r.h > y + 1 && !d.extras.is_empty() {
