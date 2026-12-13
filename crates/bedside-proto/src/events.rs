@@ -406,7 +406,7 @@ impl<'a> Fields<'a> {
 /// ([`Malformed`]): no `ev` first, a field without `=`, a field the event
 /// must have missing (an agent's `id`, `kind` and `state`; a job's
 /// `label`; a listener's `proto`, `addr` and
-/// `port`; an alert's `state`; a resync's `dropped`), or a number that
+/// `port`; an alert's `state` and `since`; a resync's `dropped`), or a number that
 /// does not read. A well-formed line of an event this version does not
 /// know is [`EventKind::Unknown`]; unknown keys are ignored.
 pub fn parse_line(line: &str) -> Result<EventKind, Malformed> {
@@ -470,7 +470,18 @@ fn parse_fields(line: &str) -> Result<EventKind, &'static str> {
         l.args = f.get("args").map(str::to_string);
         Ok(l)
     };
-    let alert = || alerts::parse_line(line).ok_or("no alert state");
+    let alert = || -> Result<Alert, &'static str> {
+        // the alerts parser is lenient (a `W` line it cannot read in part
+        // keeps the rest); an event's numbers must read
+        f.need("since", "no since")?.parse::<i64>().map_err(|_| "bad since")?;
+        f.num::<i64>("until", "bad until")?;
+        for (k, why) in [("value", "bad value"), ("peak", "bad peak"), ("limit", "bad limit")] {
+            if f.num::<f64>(k, why)?.is_some_and(|v| !v.is_finite()) {
+                return Err(why);
+            }
+        }
+        alerts::parse_line(line).ok_or("no alert state")
+    };
     Ok(match name {
         "agent.started" => EventKind::AgentStarted(agent()?),
         "agent.working" => EventKind::AgentWorking(agent()?),
@@ -649,7 +660,12 @@ mod tests {
             ("ev=agent.started\tid=1\tkind=claude\tstate=idle\tlast=", "bad last"),
             ("ev=job.started\tlease=L1", "no label"),
             ("ev=job.ended\tlease=L1\tlabel=x\tend=later", "bad end"),
-            ("ev=alert.fired\trule=x", "no alert state"),
+            ("ev=alert.fired\trule=x\tsince=1", "no alert state"),
+            ("ev=alert.fired\tstate=active\trule=x", "no since"),
+            ("ev=alert.fired\tstate=active\tsince=oops", "bad since"),
+            ("ev=alert.cleared\tstate=cleared\tsince=1\tuntil=x", "bad until"),
+            ("ev=alert.fired\tstate=active\tsince=1\tvalue=NaN", "bad value"),
+            ("ev=alert.fired\tstate=active\tsince=1\tlimit=", "bad limit"),
             ("ev=resync\tdropped=-1", "bad dropped"),
         ] {
             assert_eq!(parse_line(bad).map_err(|m| m.why), Err(why), "{bad}");

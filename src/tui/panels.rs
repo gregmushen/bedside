@@ -172,8 +172,7 @@ impl PanelState {
 
     pub fn on_sensors(&mut self, payload: &[u8]) {
         // an answer that is not text: none readable
-        let mut got = crate::proto::sensors::parse(payload).unwrap_or_default();
-        got.readings.truncate(MAX_SENSORS);
+        let mut got = crate::proto::sensors::parse_at_most(payload, MAX_SENSORS).unwrap_or_default();
         got.sort_by_group();
         self.ents = got.readings;
         self.have_sensors = true;

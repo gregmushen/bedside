@@ -312,8 +312,14 @@ pub fn write_row(out: &mut String, group: &str, label: &str, unit: &str, value: 
     out.push('\t');
     fmt_val(out, unit, v);
     if let Some(m) = max.filter(|m| m.is_finite() && *m > 0.0) {
+        // only a bound that is still above 0 once rounded, so that what
+        // is written reads back to the same
+        let at = out.len();
         out.push('\t');
         fmt_val(out, unit, m);
+        if out[at + 1..].parse::<f64>().is_ok_and(|m| m <= 0.0) {
+            out.truncate(at);
+        }
     }
     out.push('\n');
 }
@@ -353,6 +359,13 @@ pub fn write(out: &mut String, s: &Sensors) {
 /// [`Sensors::skipped`]), a `max` that is not a number is None, and a
 /// value that is not a finite number is a [`Value::Text`].
 pub fn parse(payload: &[u8]) -> Result<Sensors, Corrupt> {
+    parse_at_most(payload, usize::MAX)
+}
+
+/// [`parse`], reading at most `max` readings: the rows after them are
+/// not read (a display that shows a bounded number of them need not hold
+/// a large answer's every row).
+pub fn parse_at_most(payload: &[u8], max: usize) -> Result<Sensors, Corrupt> {
     let text = std::str::from_utf8(payload).map_err(|_| Corrupt)?;
     let mut out = Sensors::default();
     let mut lines = text.split('\n');
@@ -365,6 +378,9 @@ pub fn parse(payload: &[u8]) -> Result<Sensors, Corrupt> {
         }
     }
     for line in lines {
+        if out.readings.len() >= max {
+            break;
+        }
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             continue;
@@ -410,6 +426,14 @@ mod tests {
         assert_eq!(r[3].value, Value::Text("-".into()));
         assert_eq!((&r[4].group, &r[4].unit, r[4].max), (&Group::Other("newgroup".into()), &Unit::Other("lux".into()), None));
         assert_eq!(parse(b"\xff"), Err(Corrupt));
+        assert_eq!(parse_at_most(b.as_bytes(), 2).unwrap().readings, s.readings[..2]);
+        // a bound that rounds to 0 is left out at once: written twice, the same
+        let tiny = parse(b"t=1\n\ncpu\tx\tC\t1\t0.001\n").unwrap();
+        let mut w1 = String::new();
+        write(&mut w1, &tiny);
+        let mut w2 = String::new();
+        write(&mut w2, &parse(w1.as_bytes()).unwrap());
+        assert_eq!((w1.as_str(), w2.as_str()), ("t=1\n\ncpu\tx\tC\t1.00\n", "t=1\n\ncpu\tx\tC\t1.00\n"));
         assert_eq!(parse(b"").unwrap(), Sensors::default());
         // written back, the same
         let mut again = String::new();

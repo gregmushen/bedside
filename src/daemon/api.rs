@@ -736,7 +736,10 @@ mod tests {
             }
         }
         for ty in [req::SUBSCRIBE, req::RELOAD, req::STORAGE, req::SET_STORAGE] {
-            cases.push((ty, vec![0xff, 0xfe]));
+            // (a build without storage knows no `v` or `u`)
+            if cfg!(feature = "storage") || !matches!(ty, req::STORAGE | req::SET_STORAGE) {
+                cases.push((ty, vec![0xff, 0xfe]));
+            }
         }
         cases.push((req::SUBSCRIBE, vec![2]));
         cases.push((req::QUERY, {
