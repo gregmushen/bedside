@@ -56,6 +56,24 @@ pub struct AgentWaiting {
     pub title: String,
 }
 
+/// The daemon's number for a coding-agent session (`id` in the agents
+/// answer and in events): the same for the session while the daemon runs,
+/// in every view, and of no use for finding its session id (a hash under
+/// a key drawn at start). A session without a log is known by its process.
+/// Under 2^53, so that JSON numbers hold it exactly.
+pub fn agent_session_id(kind: &str, session: &str, pid: i32) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let mut h = KEY.get_or_init(std::collections::hash_map::RandomState::new).build_hasher();
+    kind.hash(&mut h);
+    if session.is_empty() {
+        pid.hash(&mut h);
+    } else {
+        session.hash(&mut h);
+    }
+    (h.finish() >> 11).max(1)
+}
+
 /// A coding-agent session as the agents answer lists it, for the daemon's
 /// events (`AgentsTracker::sessions`).
 #[derive(Clone, Debug, Default, PartialEq)]

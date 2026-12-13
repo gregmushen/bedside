@@ -66,7 +66,7 @@ impl Drop for Scratch {
 /// What a client reads from a daemon: `data` is the byte stream. Its
 /// frames go through each decoder, and the stream through bedside-client
 /// itself (the first byte: info, a history query, a subscription (with
-/// events when bit 4 is set) or the token handshake). Events (`Y`) that
+/// events when bit 4 is set) or the token handshake). Events (`H`) that
 /// parse write back to the same events.
 pub fn frames(data: &[u8]) {
     let Some((&mode, stream)) = data.split_first() else { return };

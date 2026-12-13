@@ -1,7 +1,7 @@
 //! Events on the live stream (`s` with `SUBSCRIBE_EVENTS`; docs/PROTOCOL.md,
 //! "Events"): while a subscriber asks for them, the daemon keeps what it
 //! last saw of the agent sessions, jobs, listening sockets and alerts, and
-//! after each sample says what changed, one `Y` frame per privacy view,
+//! after each sample says what changed, one `H` frame per privacy view,
 //! through a bounded queue per subscriber.
 use crate::links::{AgentSnap, JobLink};
 use crate::proto::alerts::{Alert, State};
@@ -110,7 +110,7 @@ impl Queue {
     }
 }
 
-/// A `Y` frame of one `resync`.
+/// A `H` frame of one `resync`.
 fn resync_frame(out: &mut Vec<u8>, t_ms: i64, dropped: u64) {
     let mut s = String::new();
     events::write_header(&mut s, t_ms);
@@ -140,7 +140,6 @@ fn sock_key(l: &Listener) -> SockKey {
 #[derive(Default)]
 pub(super) struct Feed {
     agents: Option<HashMap<(&'static str, String), Tracked>>,
-    next_id: u64,
     pub(super) agents_ns: u64,
     jobs: Option<BTreeMap<String, JobLink>>,
     listeners: Option<BTreeMap<SockKey, Listener>>,
@@ -148,6 +147,8 @@ pub(super) struct Feed {
     /// the sockets could not be read (logged once while the feed runs)
     listening_failed: bool,
     alerts: Option<Vec<Alert>>,
+    /// the newest cleared alert seen
+    alerts_head: Option<HistKey>,
 }
 
 /// The events of a pass, with everything in them (details, command lines),
@@ -187,10 +188,7 @@ impl Feed {
             let running = s.state == "working" || s.state == "idle";
             let t = match prev.remove(&key) {
                 Some(t) => t,
-                None => {
-                    self.next_id += 1;
-                    Tracked { id: self.next_id, running: false, snap: AgentSnap::default() }
-                }
+                None => Tracked { id: crate::links::agent_session_id(s.kind, &s.session, s.pid), running: false, snap: AgentSnap::default() },
             };
             if !first {
                 let ev = |s: &AgentSnap| session_of(s, t.id, s.state, true);
@@ -262,31 +260,57 @@ impl Feed {
 
     /// The active alerts now, and the cleared ones kept (newest first):
     /// fired, cleared (as the history has it; at `t` if it is not there).
-    pub(super) fn alerts<'a>(&mut self, active: Vec<Alert>, mut cleared: impl Iterator<Item = &'a Alert>, t: i64, out: &mut Pass) {
+    /// An alert that went to the history without being active (a
+    /// `jobs.done` notification fires and clears at once) is fired and
+    /// cleared in the same pass.
+    pub(super) fn alerts<'a>(&mut self, active: Vec<Alert>, cleared: impl Iterator<Item = &'a Alert>, t: i64, out: &mut Pass) {
         let first = self.alerts.is_none();
         let prev = self.alerts.take().unwrap_or_default();
         let same = |a: &Alert, b: &Alert| a.rule == b.rule && a.subject == b.subject && a.since == b.since;
+        // the history entries since the last look: those above the newest
+        // one seen then
+        let head = self.alerts_head.take();
+        let mut fresh: Vec<&Alert> = Vec::new();
+        for c in cleared.take(256) {
+            if self.alerts_head.is_none() {
+                self.alerts_head = Some(hist_key(c));
+            }
+            if head.as_ref() == Some(&hist_key(c)) {
+                break;
+            }
+            fresh.push(c);
+        }
+        if self.alerts_head.is_none() {
+            self.alerts_head = head;
+        }
         if !first {
             for a in &active {
                 if !prev.iter().any(|p| same(p, a)) {
                     out.push(EventKind::AlertFired(a.clone()));
                 }
             }
-            let gone: Vec<&Alert> = prev.iter().filter(|p| !active.iter().any(|a| same(p, a))).collect();
-            if !gone.is_empty() {
-                // the history is newest first: only its head can hold them
-                let recent: Vec<&Alert> = cleared.by_ref().take(64).collect();
-                for p in gone {
-                    let a = match recent.iter().find(|c| same(c, p)) {
-                        Some(c) => (*c).clone(),
-                        None => Alert { state: State::Cleared, until: Some(t), ..p.clone() },
-                    };
-                    out.push(EventKind::AlertCleared(a));
-                }
+            for p in prev.iter().filter(|p| !active.iter().any(|a| same(p, a))) {
+                let a = match fresh.iter().find(|c| same(c, p)) {
+                    Some(c) => (*c).clone(),
+                    None => Alert { state: State::Cleared, until: Some(t), ..p.clone() },
+                };
+                out.push(EventKind::AlertCleared(a));
+            }
+            // oldest first
+            for c in fresh.iter().rev().filter(|c| !prev.iter().any(|p| same(p, c))) {
+                out.push(EventKind::AlertFired(Alert { state: State::Active, until: None, ..(*c).clone() }));
+                out.push(EventKind::AlertCleared((*c).clone()));
             }
         }
         self.alerts = Some(active);
     }
+}
+
+/// A history entry is told apart by these.
+type HistKey = (String, String, i64, Option<i64>);
+
+fn hist_key(a: &Alert) -> HistKey {
+    (a.rule.clone(), a.subject.clone(), a.since, a.until)
 }
 
 impl super::Daemon<'_> {
@@ -410,7 +434,7 @@ fn for_view(e: &EventKind, view: View) -> std::borrow::Cow<'_, EventKind> {
     }
 }
 
-/// The `Y` frame of `pass` for `view`, taken at `t_ms`.
+/// The `H` frame of `pass` for `view`, taken at `t_ms`.
 pub(super) fn frame(pass: &Pass, view: View, t_ms: i64, text: &mut String) -> Vec<u8> {
     text.clear();
     events::write_header(text, t_ms);
@@ -525,6 +549,18 @@ mod tests {
         assert_eq!((c.state, c.until, c.msg.as_str()), (State::Cleared, Some(12), "cleared after 1m"));
         let EventKind::AlertCleared(c) = &p[2] else { panic!() };
         assert_eq!((c.state, c.until, c.rule.as_str()), (State::Cleared, Some(13), "busy"));
+        // a job's alert goes straight to the history: fired and cleared
+        p.clear();
+        let job = |l: &str| Alert { state: State::Cleared, rule: "done".into(), subject: format!("jobs.{l}"), since: 5, until: Some(14), ..Alert::default() };
+        let hist = [job("L2"), job("L1"), hist[0].clone()];
+        f.alerts(vec![], hist.iter(), 14, &mut p);
+        assert_eq!(names(&p), ["alert.fired", "alert.cleared", "alert.fired", "alert.cleared"]);
+        let (EventKind::AlertFired(a), EventKind::AlertCleared(b)) = (&p[0], &p[1]) else { panic!() };
+        assert_eq!((a.subject.as_str(), a.state, a.until, b.state, b.until), ("jobs.L1", State::Active, None, State::Cleared, Some(14)));
+        // seen once
+        p.clear();
+        f.alerts(vec![], hist.iter(), 15, &mut p);
+        assert!(p.is_empty(), "{p:?}");
     }
 
     #[test]
@@ -540,7 +576,8 @@ mod tests {
             assert!(open.contains(secret), "{open}");
             assert!(!safe.contains(secret), "{safe}");
         }
-        assert!(safe.contains("ev=agent.started\tid=1\tkind=claude\tstate=working\tpid=10"), "{safe}");
+        let id = crate::links::agent_session_id("claude", "4f2c-secret-session", 10);
+        assert!(safe.contains(&format!("ev=agent.started\tid={id}\tkind=claude\tstate=working\tpid=10")), "{safe}");
     }
 
     #[test]

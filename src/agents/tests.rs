@@ -1382,6 +1382,13 @@ fn link_sessions_to_jobs_and_session_spark() {
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();
     assert_eq!(sp.len(), 60);
+    // the session's number, as events give it, in every view
+    let session = row.get("session").and_then(|s| s.as_str()).unwrap();
+    let id = crate::links::agent_session_id("claude", session, 500);
+    assert_eq!(row.get("id").and_then(|i| i.as_f64()), Some(id as f64));
+    let mut safe = String::new();
+    tr.write_json_with_jobs(&mut safe, now, 0, false, &jobs, 0, 0);
+    assert!(safe.contains(&format!("\"id\":{id},")) && !safe.contains(session), "{safe}");
     assert!(sp.iter().any(|x| x.as_f64() == Some(700.0)), "per-session spark missing 700: {out}");
     let linked: Vec<&str> = row.get("jobs").unwrap().as_arr().unwrap().iter().filter_map(|x| x.as_str()).collect();
     assert_eq!(linked, ["L10", "L11"]);

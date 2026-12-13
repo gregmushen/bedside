@@ -2596,7 +2596,9 @@ fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::links::
 
 impl Live {
     fn json(&self, o: &mut String, details: bool) {
-        let _ = write!(o, "{{\"kind\":{},\"pid\":{},\"state\":{},\"model\":{}", q(self.kind.map_or("", Kind::name)), self.pid, q(self.state), q(&self.model));
+        let kind = self.kind.map_or("", Kind::name);
+        let id = crate::links::agent_session_id(kind, &self.session, self.pid);
+        let _ = write!(o, "{{\"kind\":{},\"id\":{id},\"pid\":{},\"state\":{},\"model\":{}", q(kind), self.pid, q(self.state), q(&self.model));
         if details {
             let _ = write!(
                 o,

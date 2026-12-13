@@ -1,4 +1,4 @@
-//! Events (`Y`, text): what changed on the host, pushed on a subscription
+//! Events (`H`, text): what changed on the host, pushed on a subscription
 //! that asked for them ([`crate::Subscribe`] with
 //! [`crate::SUBSCRIBE_EVENTS`]; docs/PROTOCOL.md, "Events").
 //!
@@ -103,8 +103,9 @@ impl EventKind {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentSession {
     /// the daemon's number for the session, the same in all its events
-    /// while the daemon runs (sessions are told apart by it where the
-    /// session id is withheld)
+    /// and in the agents answer's `id` while the daemon runs, in every
+    /// view (sessions are told apart by it where the session id is
+    /// withheld)
     pub id: u64,
     /// the agent: `claude`, `codex`, `copilot`, `opencode`, ...
     pub kind: String,
@@ -307,7 +308,7 @@ pub fn parse_line(line: &str) -> Option<EventKind> {
     })
 }
 
-/// Parse a `Y` payload: its events in order, each with the frame's time.
+/// Parse a `H` payload: its events in order, each with the frame's time.
 /// Lines that are not events this crate knows are skipped; bytes that are
 /// not UTF-8 are replaced.
 pub fn parse(payload: &[u8]) -> Vec<Event> {

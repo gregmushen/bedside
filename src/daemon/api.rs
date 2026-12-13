@@ -1643,7 +1643,7 @@ mod tests {
         ]
     }
 
-    /// The `Y` payloads among `frames`.
+    /// The `H` payloads among `frames`.
     fn events_of(frames: &[(u8, Vec<u8>)]) -> Vec<String> {
         frames.iter().filter(|(t, _)| *t == resp::EVENTS).map(|(_, p)| String::from_utf8(p.clone()).unwrap()).collect()
     }
@@ -1748,7 +1748,7 @@ mod tests {
     }
 
     /// A subscriber without the flag gets exactly the bytes it got before
-    /// events existed: those of a subscriber with events, less the `Y`
+    /// events existed: those of a subscriber with events, less the `H`
     /// frames. The sockets come from the system (one this test opens
     /// and closes), the rest is injected.
     #[test]

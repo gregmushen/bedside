@@ -95,7 +95,7 @@ pub fn sane_time(t: i64) -> bool {
 pub mod req {
     /// no payload: the daemon's info (answer `I`)
     pub const INFO: u8 = b'i';
-    /// u8 flags: live samples (answer `D`, then `L` every sample, and `Y`
+    /// u8 flags: live samples (answer `D`, then `L` every sample, and `H`
     /// events with [`crate::SUBSCRIBE_EVENTS`]; see [`crate::Subscribe`])
     pub const SUBSCRIBE: u8 = b's';
     /// history (answer `C`; see [`crate::encode_query`])
@@ -183,7 +183,7 @@ pub mod resp {
     pub const STORAGE: u8 = b'V';
     /// text: events, on a subscription that asked for them
     /// ([`crate::SUBSCRIBE_EVENTS`], [`crate::events`]); not an answer
-    pub const EVENTS: u8 = b'Y';
+    pub const EVENTS: u8 = b'H';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -623,7 +623,7 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     Ok(Directory { generation, series })
 }
 
-/// [`Subscribe`] flag: interleave event frames (`Y`, [`crate::events`])
+/// [`Subscribe`] flag: interleave event frames (`H`, [`crate::events`])
 /// with the live samples.
 pub const SUBSCRIBE_EVENTS: u8 = 1;
 

@@ -260,20 +260,39 @@ pub(crate) fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
     proto::listening::parse(p).map_err(|_| ConnError::corrupt("listening sockets"))
 }
 
+/// The event lines of a `H` payload (as [`proto::events::parse`] may take
+/// them: an upper bound).
+fn event_lines(p: &[u8]) -> usize {
+    p.split(|&b| b == b'\n').filter(|l| l.starts_with(b"ev=")).count()
+}
+
+/// The events a dropped `H` payload stood for: one each, and what each
+/// resync in it counted.
+fn lost_in(p: &[u8]) -> u64 {
+    proto::events::parse(p)
+        .iter()
+        .map(|e| match e.kind {
+            EventKind::Resync { dropped } => dropped,
+            _ => 1,
+        })
+        .sum()
+}
+
 /// What a connection holds between requests: live frames that arrived
 /// while a request waited for its answer, and how many answers are still
 /// to come for requests that timed out (each request but `s` gets exactly
 /// one answer, in order, so a late one is recognised by its place).
 #[derive(Default)]
 struct Pending {
-    /// live frames (`L`, `D`, `Y`), oldest first; read before the connection's
+    /// live frames (`L`, `D`, `H`), oldest first; read before the connection's
     held: VecDeque<(u8, Vec<u8>)>,
     /// the `L` frames in `held`
     held_live: usize,
-    /// the `Y` frames in `held`
+    /// the `H` frames in `held`, and the events in them
     held_events: usize,
-    /// events in `Y` frames dropped from `held` (past [`MAX_HELD`]): owed
-    /// as one [`EventKind::Resync`]
+    held_event_count: usize,
+    /// events in `H` frames dropped from `held` (past [`MAX_HELD`] frames
+    /// or [`MAX_EVENTS`] events): owed as one [`EventKind::Resync`]
     events_lost: u64,
     /// answers still to come for requests that timed out: skipped
     stale: usize,
@@ -296,14 +315,17 @@ impl Pending {
             self.held_live += 1;
         }
         if ty == resp::EVENTS {
-            if self.held_events >= MAX_HELD
+            let n = event_lines(&p);
+            while (self.held_events >= MAX_HELD || self.held_event_count + n > MAX_EVENTS)
                 && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::EVENTS)
                 && let Some((_, f)) = self.held.remove(i)
             {
-                self.events_lost += proto::events::parse(&f).len() as u64;
+                self.events_lost += lost_in(&f);
                 self.held_events -= 1;
+                self.held_event_count -= event_lines(&f);
             }
             self.held_events += 1;
+            self.held_event_count += n;
         }
         self.held.push_back((ty, p));
     }
@@ -313,13 +335,16 @@ impl Pending {
         let f = self.held.pop_front()?;
         match f.0 {
             resp::LIVE => self.held_live -= 1,
-            resp::EVENTS => self.held_events -= 1,
+            resp::EVENTS => {
+                self.held_events -= 1;
+                self.held_event_count -= event_lines(&f.1);
+            }
             _ => {}
         }
         Some(f)
     }
 
-    /// Take the held `Y` frames, oldest first; the samples stay held.
+    /// Take the held `H` frames, oldest first; the samples stay held.
     fn take_events(&mut self) -> Vec<Vec<u8>> {
         if self.held_events == 0 {
             return Vec::new();
@@ -331,6 +356,7 @@ impl Pending {
         }
         self.held = rest;
         self.held_events = 0;
+        self.held_event_count = 0;
         out
     }
 
@@ -823,7 +849,7 @@ impl Subscription {
         Ok(got)
     }
 
-    /// Keep the events of a `Y` payload; past [`MAX_EVENTS`] those waiting
+    /// Keep the events of a `H` payload; past [`MAX_EVENTS`] those waiting
     /// are dropped for one [`EventKind::Resync`].
     fn keep_events(&mut self, payload: &[u8]) {
         let mut new = proto::events::parse(payload);
@@ -1382,7 +1408,7 @@ mod tests {
         (c.subscribe().unwrap(), d)
     }
 
-    /// A `Y` frame of `kinds` at `t_ms`.
+    /// A `H` frame of `kinds` at `t_ms`.
     fn events_frame(out: &mut Vec<u8>, t_ms: i64, kinds: &[EventKind]) {
         let mut text = String::new();
         proto::events::write_header(&mut text, t_ms);
@@ -1465,6 +1491,35 @@ mod tests {
         // the end may take a moment to show
         assert!(s.next_event(Some(Duration::from_secs(5))).unwrap_err().is_closed());
         assert!(s.events().unwrap_err().is_closed());
+    }
+
+    /// Events that arrive while a request waits are bounded too: past
+    /// MAX_EVENTS the oldest frames are dropped, and the resync counts
+    /// their events and what a resync among them counted.
+    #[test]
+    fn events_held_during_a_request_are_bounded() {
+        let (mut s, mut d) = subscribed();
+        let per = 1000;
+        let frames = MAX_EVENTS / per + 2;
+        let kinds: Vec<EventKind> = (0..per).map(|i| job(&format!("L{i}"))).collect();
+        let mut out = Vec::new();
+        events_frame(&mut out, 1, &[EventKind::Resync { dropped: 100 }]);
+        for f in 0..frames {
+            events_frame(&mut out, 2 + f as i64, &kinds);
+        }
+        text_answer(&mut out, resp::INFO, b"host=h\n");
+        let w = std::thread::spawn(move || {
+            d.write_all(&out).unwrap();
+            d
+        });
+        s.set_timeout(Some(Duration::from_secs(10)));
+        assert_eq!(s.info().unwrap().host(), Some("h"));
+        assert!(s.pend.held_event_count <= MAX_EVENTS);
+        let _d = w.join().unwrap();
+        let got = s.events().unwrap();
+        let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
+        assert!(got.len() <= MAX_EVENTS);
+        assert_eq!(dropped as usize + got.len() - 1, 100 + frames * per);
     }
 
     /// Events nobody takes are kept up to MAX_EVENTS; past that they are
