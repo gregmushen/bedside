@@ -1348,13 +1348,14 @@ fn tree_unit(l: &Lease) -> String {
 }
 
 /// The lease's pid changed (a restarted unit or pidfile): follow the new
-/// tree; the job's totals keep counting.
+/// tree; the job's totals keep counting. The members of the old tree stay:
+/// a process in both trees (the new root's parent or child, a resumed
+/// run) adds only what it used since its last sample, not its whole life
+/// again (that counted the job's CPU twice in one tick: 37.5 cores on a
+/// 10-core Mac).
 fn restart_tree(j: &mut Job, l: &Lease) {
     j.tree_root = l.pid as i32;
     j.tree_start = 0;
-    if let Some(t) = j.tree.as_mut() {
-        t.members.clear();
-    }
     j.unit = short(&tree_unit(l));
 }
 
@@ -2752,6 +2753,37 @@ mod tests {
         // a pid reused by another process: the root is gone
         assert!(!tr.sample(&[e(10, 1, 50)], 10, 5, |p| u.get(&p).copied()));
         assert!(!tr.sample(&[], 10, 5, |p| u.get(&p).copied()));
+    }
+
+    /// A lease whose pid moves to another process of the same tree (here
+    /// from the command to the wrapper above it): what was counted is not
+    /// counted again, so no tick shows the job's whole CPU at once.
+    #[test]
+    fn a_lease_pid_change_does_not_count_the_tree_twice() {
+        let e = |pid, ppid, start_us| ProcEntry { pid, ppid, start_us };
+        let usage = |w: u64, c: u64, g: u64| {
+            move |p: i32| match p {
+                10 => Some(Usage { u: w, ..Default::default() }),
+                11 => Some(Usage { u: c, s: c / 2, ..Default::default() }),
+                12 => Some(Usage { u: g, ..Default::default() }),
+                _ => None,
+            }
+        };
+        // wrapper 10 -> command 11 -> worker 12
+        let mut procs = vec![e(10, 1, 5), e(11, 10, 6), e(12, 11, 7)];
+        procs.sort_by_key(|p| (p.ppid, p.pid));
+        let mut j = Job::new(Lease { pid: 11, ..Lease::default() }, "pid-11", 100);
+        j.tree = Some(Box::default());
+        j.tree_root = 11;
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&procs, 11, 6, usage(1_000, 60_000, 40_000)));
+        assert_eq!((tr.u, tr.s), (100_000, 30_000));
+        restart_tree(&mut j, &Lease { pid: 10, ..Lease::default() });
+        assert_eq!((j.tree_root, j.unit.as_str()), (10, "pid-10"));
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&procs, 10, 5, usage(1_000, 62_000, 41_000)));
+        // the wrapper's own 1000 is new; 11 and 12 add 2000 and 1000
+        assert_eq!((tr.u, tr.s), (104_000, 31_000));
     }
 
     #[test]
