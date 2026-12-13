@@ -15,7 +15,7 @@ use super::btop::{self, Ctx, Rect, Reg, st_, tag, tag_r};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
-use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, ulen, watts_str};
+use super::{Dir, GpuKind, Hist, Info, gpus_of, power_of, sf, short_gpu_name, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, Fill, Stream, resp};
 use crate::sys;
@@ -1612,14 +1612,14 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     if !sl.is_empty() && end > x + ulen(&sl) + 3 {
         tag_r(cx, s, r, end, 0, col, &[(&sl, if warn { cx.warn_st() } else { cx.gtext() })], false);
     }
-    // bottom border: CPU model
-    if let Some(model) = h.info.get("cpu")
-        && r.h > 2
+    // bottom border: CPU and GPU models
+    if r.h > 2
         && cx.privacy < 2
+        && let Some(model) = models_label(&h.info, r.w.saturating_sub(8))
     {
-        let ml = model.len().min(r.w.saturating_sub(8));
+        let ml = ulen(&model).min(r.w.saturating_sub(8));
         if ml > 4 {
-            tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(model, ml), cx.gtext())], true);
+            tag(cx, s, r, 2, r.h - 1, col, &[(super::cut(&model, ml), cx.gtext())], true);
         }
     }
     let in_ = cx.reg(r).sub(1, 1, r.w - 2, r.h - 2);
@@ -1648,6 +1648,20 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         return;
     }
     body(s, in_, h);
+}
+
+/// "Ryzen 5 5600X 6-Core · RTX 3090", "Apple M1 Pro · M1 Pro GPU": the
+/// CPU model, then the GPUs' without vendor words, or the CPU's alone when
+/// that does not fit in `room` (cut to fit by the caller).
+fn models_label(info: &Info, room: usize) -> Option<String> {
+    let cpu = info.get("cpu").map(str::trim).filter(|c| !c.is_empty());
+    let gpus = gpus_of(info).map(|g| short_gpu_name(g.name)).filter(|n| !n.is_empty()).collect::<Vec<_>>().join(", ");
+    match cpu {
+        _ if gpus.is_empty() => cpu.map(str::to_string),
+        None => Some(gpus),
+        Some(c) if ulen(c) + 3 + ulen(&gpus) <= room => Some(format!("{c} · {gpus}")),
+        Some(c) => Some(c.to_string()),
+    }
 }
 
 /// A host that does not answer, from the collector's copy: when it was
@@ -1924,6 +1938,34 @@ mod tests {
             draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
             assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
         }
+    }
+
+    #[test]
+    fn fleet_cards_name_the_gpu_after_the_cpu_and_hide_both_at_privacy_2() {
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("nas", "127.0.0.1:2")]));
+        fake_host(&mut f, 0, b'g');
+        fake_host(&mut f, 1, b'n');
+        let mut s = Screen::default();
+        s.resize(120, 40);
+        draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
+        let all: String = (0..40).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("┘Ryzen 5 5600X 6-Core · RTX 3090└"), "{all}");
+        assert!(all.contains("┘Ryzen 3 PRO 5350GE└"), "no GPU: the CPU alone: {all}");
+        s.clear();
+        draw(&mut f, &Ctx { privacy: 2, ..Ctx::DEFAULT }, &mut s, "", None);
+        let all: String = (0..40).map(|y| screen_line(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(!all.contains("RTX") && !all.contains("Ryzen"), "{all}");
+        // the label: GPUs without vendor words, the CPU's alone when tight
+        let mut info = Info::default();
+        info.set(b"cpu=Apple M1 Pro\ngpu.m0=Apple M1 Pro GPU\n");
+        assert_eq!(models_label(&info, 80).as_deref(), Some("Apple M1 Pro · M1 Pro GPU"));
+        assert_eq!(models_label(&info, 20).as_deref(), Some("Apple M1 Pro"));
+        info.set(b"cpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\ngpu.g1=NVIDIA GeForce RTX 3060\n");
+        assert_eq!(models_label(&info, 80).as_deref(), Some("Ryzen 5 5600X 6-Core · RTX 3090, RTX 3060"));
+        info.set(b"gpu.v0=V3D\n");
+        assert_eq!(models_label(&info, 80).as_deref(), Some("V3D"));
+        info.set(b"host=x\n");
+        assert_eq!(models_label(&info, 80), None);
     }
 
     /// A host that does not answer shows the collector's copy: its CPU

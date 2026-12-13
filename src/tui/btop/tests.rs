@@ -1384,3 +1384,151 @@ fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
     let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
     assert!(!loaded.btop_entries.iter().any(|(k, _)| k == "panels"), "{:?}", loaded.btop_entries);
 }
+
+/// The screen's rows as text.
+fn screen_lines(s: &Screen) -> Vec<String> {
+    (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()).collect()
+}
+
+/// The row that has `needle`, and the column of the needle's first char.
+fn find(s: &Screen, needle: &str) -> Option<(String, usize)> {
+    screen_lines(s).into_iter().find_map(|l| l.find(needle).map(|b| (l.clone(), l[..b].chars().count())))
+}
+
+#[test]
+fn short_gpu_names_drop_vendor_words() {
+    for (name, want) in [
+        ("NVIDIA GeForce RTX 3090", "RTX 3090"),
+        ("RTX 3090", "RTX 3090"),
+        ("Apple M1 Pro GPU", "M1 Pro GPU"),
+        ("AMD Radeon RX 7900 XTX", "RX 7900 XTX"),
+        ("Intel(R) UHD Graphics 630", "UHD Graphics 630"),
+        ("Radeon (integrated)", "Radeon (integrated)"),
+        ("Radeon", "Radeon"),
+        ("NVIDIA ", "NVIDIA"),
+        ("V3D", "V3D"),
+    ] {
+        assert_eq!(super::super::short_gpu_name(name), want, "{name}");
+    }
+}
+
+#[test]
+fn an_apple_gpu_is_named_on_the_cpu_graph_and_its_row() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    let mut s = Screen::default();
+    s.resize(200, 50);
+    st.draw(&mut s);
+    assert!(screen_has(&s, "total ▲▼ Apple M1 Pro GPU"), "{:#?}", screen_lines(&s));
+    assert!(!screen_has(&s, "gpu-totals"));
+    let (row, _) = find(&s, "GPU ■").unwrap();
+    assert!(row.contains("│Apple M1 Pro GPU ■"), "{row}");
+    // narrow: the divider and the row still name it
+    s.resize(80, 24);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "▲▼ Apple M1 Pro GPU"), "{:#?}", screen_lines(&s));
+    assert!(screen_has(&s, "M1 Pro GPU ■"), "{:#?}", screen_lines(&s));
+    // too narrow for the model and a meter: "GPU"
+    s.resize(20, 24);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_lines(&s).iter().any(|l| l.starts_with("GPU ■")) && !screen_has(&s, "M1 Pro"), "{:#?}", screen_lines(&s));
+}
+
+#[test]
+fn an_nvidia_gpu_is_named_like_the_cpu_and_without_vendor_words() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    // an older daemon's full NVML name
+    st.info.set(st.info.as_str().replace("gpu.g0=RTX 3090", "gpu.g0=NVIDIA GeForce RTX 3090").as_bytes());
+    let mut s = Screen::default();
+    for (w, h) in [(200, 50), (120, 40)] {
+        s.resize(w, h);
+        s.clear();
+        st.draw(&mut s);
+        let lines = screen_lines(&s);
+        assert!(screen_has(&s, "Ryzen 5 5600X 6-Core"), "{w}x{h}");
+        assert!(screen_has(&s, "total ▲▼ NVIDIA GeForce RTX 3090") || screen_has(&s, "total ▲▼ RTX 3090"), "{w}x{h} {lines:#?}");
+        let (row, _) = find(&s, "RTX 3090 ■").unwrap_or_else(|| panic!("{w}x{h} {lines:#?}"));
+        // the memory, temperature and power stay
+        assert!(row.contains("M/") && row.contains("°C") && row.contains('W'), "{row}");
+    }
+    // the dedicated GPU box titles its section with it
+    st.panel_show[BOX_GPU] = Some(true);
+    s.resize(200, 50);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "⁸gpu") && screen_has(&s, "NVIDIA GeForce RTX 3090"), "{:#?}", screen_lines(&s));
+    // and the ticker labels its row
+    st.panel_show[BOX_GPU] = None;
+    s.resize(60, 5);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "RTX 3090 ■"), "{:#?}", screen_lines(&s));
+}
+
+#[test]
+fn two_gpus_keep_gpu_totals_on_the_graph_and_name_their_rows_in_line() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    fake_two_gpus(&mut st);
+    let mut s = Screen::default();
+    s.resize(200, 50);
+    st.draw(&mut s);
+    assert!(screen_has(&s, "total ▲▼ gpu-totals"));
+    let (a, ax) = find(&s, "RTX 3090 ").unwrap();
+    let (b, bx) = find(&s, "V3D ").unwrap();
+    assert_eq!(ax, bx, "{a}\n{b}");
+    // the meters line up too
+    let meter = |l: &str| l.chars().skip(ax).position(|c| c == '■').unwrap();
+    assert_eq!(meter(&a), meter(&b), "{a}\n{b}");
+    // two of the same model: numbered
+    st.info.set(st.info.as_str().replace("gpu.v0=V3D", "gpu.g1=RTX 3090").as_bytes());
+    let rows = gpu_rows(&st);
+    assert_eq!((&*rows[0].name_at(0), &*rows[1].name_at(1)), ("RTX 3090 #0", "RTX 3090 #1"));
+}
+
+#[test]
+fn no_gpu_no_gpu_label() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    st.info.set(st.info.as_str().replace("gpu.g0=RTX 3090\n", "").as_bytes());
+    let mut s = Screen::default();
+    for (w, h) in [(200, 50), (120, 40), (80, 24)] {
+        s.resize(w, h);
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "Ryzen") || w < 100, "{w}x{h}");
+        for bad in ["gpu-totals", "RTX", "GPU ■"] {
+            assert!(!screen_has(&s, bad), "{bad} at {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn privacy_2_hides_the_gpu_model_like_the_cpu_model() {
+    let cfg = Config::default();
+    for mac in [false, true] {
+        let mut st = fake_state(&cfg, mac);
+        st.privacy = 2;
+        let mut s = Screen::default();
+        for (w, h) in [(200, 50), (120, 40), (80, 24)] {
+            s.resize(w, h);
+            s.clear();
+            st.draw(&mut s);
+            for bad in ["RTX", "Apple", "M1 Pro", "Ryzen"] {
+                assert!(!screen_has(&s, bad), "{bad} at {w}x{h}");
+            }
+            assert!(screen_has(&s, "GPU ■"), "{w}x{h}");
+            if w >= 120 {
+                assert!(screen_has(&s, "total ▲▼ gpu-totals"), "{w}x{h}");
+            }
+        }
+        st.panel_show[BOX_GPU] = Some(true);
+        s.resize(200, 50);
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "RTX") && !screen_has(&s, "M1 Pro"));
+    }
+}

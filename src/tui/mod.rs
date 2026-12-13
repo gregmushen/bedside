@@ -487,6 +487,15 @@ impl<'c> State<'c> {
         Cow::Borrowed(self.info.get("cpu").unwrap_or("CPU"))
     }
 
+    /// GPU `gi`'s model as the daemon names it, or None at privacy 2 (which
+    /// hides it like the CPU's) and for an unnamed GPU.
+    fn gpu_name(&self, gi: usize) -> Option<&str> {
+        if self.privacy >= 2 {
+            return None;
+        }
+        self.gpus().nth(gi).map(|g| g.name.trim()).filter(|n| !n.is_empty())
+    }
+
     /// What panels show while the loaded host has no data yet, or None.
     fn loading_msg(&self) -> Option<SBuf<96>> {
         if self.have_data || self.local.is_some() {
