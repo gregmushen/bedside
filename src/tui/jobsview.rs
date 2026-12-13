@@ -544,7 +544,9 @@ impl View {
     pub fn host_reconnected(&mut self, hidx: usize) {
         self.series_asked.retain(|(h, _)| *h != hidx);
         if let Some(d) = self.detail.as_mut().filter(|d| d.row.hidx == hidx) {
+            // (its daemon may have changed: a `NoJobs` is asked again too)
             d.req_ns = 0;
+            d.no_series = false;
         }
     }
 
@@ -2275,6 +2277,11 @@ mod tests {
         d.req_ns = 5;
         v.host_reconnected(0);
         assert_eq!(v.detail.as_ref().unwrap().req_ns, 0);
+        // one that said `NoJobs` is asked again on a new connection
+        v.on_series_error_from(0);
+        assert!(v.detail.as_ref().unwrap().no_series);
+        v.host_reconnected(0);
+        assert!(!v.detail.as_ref().unwrap().no_series);
         // the running job shown left the list (it never came back as
         // ended): Home opens the first row still in it, not "already there"
         let mut one = View::default();
