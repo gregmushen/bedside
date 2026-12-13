@@ -1954,7 +1954,7 @@ mod tests {
             from = to;
         }
         std::fs::write(dir.join("info"), "host=nas\ninterval=1\nprice_per_kwh=0.5\n").unwrap();
-        std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - 120)).unwrap();
+        std::fs::write(dir.join("state"), format!("next.1m={}\nok={}\n", start + 6 * 3600, now - 600)).unwrap();
         let mut f = Fleet::new(&hosts(&[("nas", "127.0.0.1:1"), ("away", "127.0.0.1:2")]));
         f.copies = Some(td.0.clone());
         // nas was live, then went down: its stale values give way to the copy
@@ -1967,7 +1967,9 @@ mod tests {
         draw(&mut f, &Ctx::DEFAULT, &mut s, "", None);
         let text: Vec<String> = (0..20).map(|y| screen_line(&s, y)).collect();
         let all = text.join("\n");
-        assert!(all.contains("collector copy · pulled 2m ago"), "{all}");
+        // 10m stays "10m" for the next 59 seconds (2m would turn into "121s"
+        // after one second of a slow runner, #196)
+        assert!(all.contains("collector copy · pulled 10m ago"), "{all}");
         assert!(f.hosts[0].copy_shown());
         assert!(all.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)), "the copy's CPU graph: {all}");
         assert!(!f.hosts[1].copy_shown());
