@@ -557,3 +557,78 @@ fn waiting_alerts_without_details_hide_a_title_that_mimics_the_message() {
     assert_eq!((r.subject.as_str(), r.msg.as_str()), ("agents.claude", "claude session waiting for input for 2m; agents.claude no longer waiting after 80s"));
     assert!(without_details(&Alert { subject: "agents.cost.today".into(), msg: "agents.cost.today $30 > $25".into(), ..Alert::default() }).is_none());
 }
+
+/// A history file from before protocol 4, with the agent in the
+/// parentheses of a `jobs.done` message: rewritten once at the start, so
+/// that the view without agent details has no agent; other lines stay.
+#[test]
+fn old_job_messages_are_migrated_once() {
+    let dir = crate::store::TmpDir::new("alerts-migrate");
+    let old = "# bedside alerts: active, then cleared (newest first)\n\
+               state=cleared\trule=done\tsubject=jobs.L1\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L1, agentx); it used the GPU\n\
+               state=cleared\trule=done\tsubject=jobs.L2\tsince=1796710000\tuntil=1796713500\tvalue=3500\tmsg=job L2 finished after 58m20s (agenty)\n\
+               state=cleared\trule=done\tsubject=jobs.L3\tsince=1796710000\tuntil=1796713400\tvalue=3400\tmsg=job big (one) finished after 56m (L3)\n\
+               state=cleared\trule=done\tsubject=jobs.L4\tsince=1796710000\tuntil=1796713300\tvalue=3300\tmsg=job L4 finished after 55m\n\
+               this line is not an alert\n\
+               state=cleared\trule=busy\tsubject=cpu\tsince=1796710000\tuntil=1796713200\tvalue=93\tlimit=90\top=>\tmsg=cpu 93 > 90 (agentx)\n";
+    let path = dir.0.join(FILE);
+    std::fs::write(&path, old).unwrap();
+    let cfg = cfg_with(&dir.0, &[("done", "jobs.done"), ("busy", "cpu > 90")], "");
+    let e = Engine::new(&cfg).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.0.join("alerts.pre-v4")).unwrap(), old);
+    let msgs: Vec<String> = read_alerts(&text).into_iter().map(|a| a.msg).collect();
+    assert_eq!(
+        msgs,
+        [
+            "job train finished after 1h (L1); it used the GPU; leased by agentx",
+            "job L2 finished after 58m20s; leased by agenty",
+            "job big (one) finished after 56m (L3)",
+            "job L4 finished after 55m",
+            "cpu 93 > 90 (agentx)",
+        ]
+    );
+    // the other lines as they were
+    let kept: Vec<&str> = old.lines().filter(|l| !l.contains("subject=jobs.L1") && !l.contains("subject=jobs.L2")).collect();
+    assert_eq!(text.lines().filter(|l| !l.contains("subject=jobs.L1") && !l.contains("subject=jobs.L2")).collect::<Vec<_>>(), kept);
+    assert_eq!(text.lines().count(), old.lines().count());
+    // the migrated line keeps every other field
+    let a1 = &read_alerts(&text)[0];
+    assert_eq!((a1.since, a1.until, a1.value, a1.notified), (1796710000, Some(1796713600), Some(3600.0), true));
+    let mut safe = String::new();
+    e.write_answer(&mut safe, 1796714000, false);
+    assert!(!safe.contains("agenty") && safe.contains("msg=job L2 finished after 58m20s\n"), "{safe}");
+    assert!(safe.contains("msg=job train finished after 1h (L1); it used the GPU\n"), "{safe}");
+    // a job message only: another rule's text is its own
+    assert_eq!(safe.matches("agentx").count(), 1, "{safe}");
+    drop(e);
+    // a second start changes nothing
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::remove_file(dir.0.join("alerts.pre-v4")).unwrap();
+    let _e = Engine::new(&cfg).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), before);
+    assert!(!dir.0.join("alerts.pre-v4").exists());
+}
+
+/// Job messages without agent details: the current and the old form lose
+/// the agent; one that cannot be taken apart is withheld but for the lease.
+#[test]
+fn job_messages_without_details() {
+    let cut = |subject: &str, msg: &str| without_details(&Alert { subject: subject.into(), msg: msg.into(), ..Alert::default() }).map(|a| a.msg);
+    for (subject, msg, want) in [
+        ("jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1", "job train finished after 1h (L1); it used the GPU"),
+        ("jobs.L1", "job train finished after 1h (L1, a1); it used the GPU", "job train finished after 1h (L1); it used the GPU"),
+        ("jobs.L1", "job train finished after 1h (L1, a1)", "job train finished after 1h (L1)"),
+        ("jobs.L2", "job L2 finished after 5m (a1)", "job L2 finished after 5m"),
+        ("jobs.L2", "job L2 finished after 5m (a1); it used the GPU", "job L2 finished after 5m; it used the GPU"),
+        ("jobs.L2", "job L2 finished after 5m", "job L2 finished after 5m"),
+        ("jobs.L3", "job x finished after 5m (y) finished after 1h (L3, a1)", "job x finished after 5m (y) finished after 1h (L3)"),
+        // a label that is not the lease, with one name in parentheses: not ours
+        ("jobs.L4", "job train finished after 1h (a1)", "job L4 finished"),
+        ("jobs.L4", "job train done (a1)", "job L4 finished"),
+    ] {
+        assert_eq!(cut(subject, msg).as_deref(), Some(want), "{msg}");
+    }
+    assert_eq!(cut("jobs.count", "jobs.count 6 > 5"), None);
+}

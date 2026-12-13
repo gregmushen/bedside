@@ -602,7 +602,7 @@ impl Engine {
             let _ = write!(msg, " ({})", e.lease);
         }
         if e.gpu {
-            msg.push_str("; it used the GPU");
+            msg.push_str(JOB_GPU);
         }
         // last, so that the safe view can cut it off (`without_details`)
         if !e.agent.is_empty() {
@@ -855,6 +855,7 @@ impl Engine {
     /// Read the history file: cleared alerts into the history, active ones
     /// to continue (their rule is gone: cleared now).
     fn load(&mut self, now: i64) {
+        migrate_job_messages(&self.dir);
         let Ok(b) = sys::read_file(self.dir.join(FILE), 16 << 20) else { return };
         let mut removed = Vec::new();
         for a in read_alerts(&String::from_utf8_lossy(&b)) {
@@ -933,9 +934,12 @@ const JOB_AGENT: &str = "; leased by ";
 /// (cleared: and of the subject). None: not such an alert (one of a rule
 /// since removed is told by its subject and message).
 fn without_details(a: &Alert) -> Option<Alert> {
-    if a.subject.starts_with("jobs.") && a.msg.starts_with("job ") {
-        let at = a.msg.rfind(JOB_AGENT)?;
-        return Some(Alert { msg: a.msg[..at].to_string(), ..a.clone() });
+    if let Some(lease) = a.subject.strip_prefix("jobs.")
+        && a.msg.starts_with("job ")
+    {
+        // one we cannot take apart may hold an agent anywhere: withheld
+        let msg = split_job_msg(lease, &a.msg).map_or_else(|| format!("job {lease} finished"), |(m, _)| m);
+        return Some(Alert { msg, ..a.clone() });
     }
     let mut parts = a.subject.split('.');
     let (Some("agents"), Some(kind), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
@@ -945,6 +949,92 @@ fn without_details(a: &Alert) -> Option<Alert> {
     let subject = format!("agents.{kind}");
     let msg = format!("{kind} session{}", &a.msg[at..]).replace(&a.subject, &subject);
     Some(Alert { subject, msg, ..a.clone() })
+}
+
+/// What a `jobs.done` message says of a job that used the GPU.
+const JOB_GPU: &str = "; it used the GPU";
+
+/// A `jobs.done` message of lease `lease` without its agent-coord agent,
+/// in the current form ("job train finished after 1h (L1); it used the
+/// GPU"), and that agent. Reads the current form (the agent after
+/// "; leased by ") and the one before protocol 4, which put the agent in
+/// the parentheses: "job train finished after 1h (L1, a1); it used the
+/// GPU", or without a label "job L1 finished after 1h (a1)". None: neither.
+fn split_job_msg<'a>(lease: &str, msg: &'a str) -> Option<(String, Option<&'a str>)> {
+    if let Some(at) = msg.rfind(JOB_AGENT) {
+        return Some((msg[..at].to_string(), Some(&msg[at + JOB_AGENT.len()..])));
+    }
+    let (rest, gpu) = msg.strip_suffix(JOB_GPU).map_or((msg, ""), |r| (r, JOB_GPU));
+    let body = rest.strip_prefix("job ")?;
+    const AFTER: &str = " finished after ";
+    // a label may hold the words too: the first place where a run time
+    // and what may follow it fit
+    for (i, _) in body.match_indices(AFTER) {
+        let label = &body[..i];
+        let tail = &body[i + AFTER.len()..];
+        let (span, paren) = tail.split_once(' ').map_or((tail, None), |(s, p)| (s, Some(p)));
+        if span.is_empty() || !span.bytes().all(|b| b.is_ascii_digit() || b"smhd".contains(&b)) {
+            continue;
+        }
+        let head = &rest[.."job ".len() + i + AFTER.len() + span.len()];
+        let Some(p) = paren else { return Some((msg.to_string(), None)) };
+        let Some(inner) = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else { continue };
+        if inner == lease {
+            return Some((msg.to_string(), None));
+        }
+        if let Some(agent) = inner.strip_prefix(lease).and_then(|r| r.strip_prefix(", ")).filter(|a| !a.is_empty()) {
+            return Some((format!("{head} ({lease}){gpu}"), Some(agent)));
+        }
+        if label == lease && !inner.is_empty() {
+            return Some((format!("{head}{gpu}"), Some(inner)));
+        }
+    }
+    None
+}
+
+/// The alert of a pre-protocol-4 `jobs.done` message in the current form
+/// (the agent last, after "; leased by "). None: not one.
+fn job_alert_migrated(a: &Alert) -> Option<Alert> {
+    let lease = a.subject.strip_prefix("jobs.")?;
+    if !a.msg.starts_with("job ") || a.msg.contains(JOB_AGENT) {
+        return None;
+    }
+    let (m, agent) = split_job_msg(lease, &a.msg)?;
+    Some(Alert { msg: format!("{m}{JOB_AGENT}{}", agent?), ..a.clone() })
+}
+
+/// Rewrite, once, the `jobs.done` messages of a history file written
+/// before protocol 4 in the current form, so that clients without agent
+/// details are not shown the agent (`without_details`). Every other line
+/// stays as it is; the file as it was is kept as `alerts.pre-v4` (unless
+/// one is there already). Nothing to do: the file is not written.
+fn migrate_job_messages(dir: &std::path::Path) {
+    let Ok(b) = sys::read_file(dir.join(FILE), 16 << 20) else { return };
+    let Ok(text) = std::str::from_utf8(&b) else { return };
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut n = 0;
+    for line in text.split_inclusive('\n') {
+        match Some(line).filter(|l| !l.starts_with('#')).and_then(wire::parse_line).and_then(|a| job_alert_migrated(&a)) {
+            Some(a) => {
+                wire::write_line(&mut out, &a);
+                n += 1;
+            }
+            None => out.push_str(line),
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    let backup = dir.join(format!("{FILE}.pre-v4"));
+    if !backup.exists()
+        && let Err(e) = sys::write_atomic(dir, &format!("{FILE}.pre-v4"), &b)
+    {
+        elog!("alerts: cannot write {}: {e}", backup.display());
+    }
+    match sys::write_atomic(dir, FILE, out.as_bytes()) {
+        Ok(()) => elog!("alerts: {n} job alert(s) of the history rewritten in the protocol 4 form (the old file: {})", backup.display()),
+        Err(e) => elog!("alerts: cannot write {}: {e}", dir.join(FILE).display()),
+    }
 }
 
 /// "claude session in bedside/wt1 (fix the flake)".
