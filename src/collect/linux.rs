@@ -294,6 +294,8 @@ pub struct Linux {
     v3d: Option<(File, Option<V3dReading>, u32)>,
     /// Raspberry Pi firmware under-voltage alarm (rpi_volt in0_lcrit_alarm), pi.uv id
     uv: Option<(File, u32)>,
+    /// when the under-voltage alarm was last seen set (Unix seconds)
+    uv_last: Option<i64>,
 }
 
 /// gpu_stats timestamp and per-queue runtimes (ns)
@@ -408,6 +410,7 @@ impl Linux {
             board: None,
             v3d: None,
             uv: None,
+            uv_last: None,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -665,8 +668,10 @@ impl Linux {
         if let Some(b) = self.battery() {
             b.write(out);
         }
-        if let Some((_, id)) = self.uv {
-            sensors::write_row(out, "power", "Under-voltage (Pi firmware)", "", sval(id), Some(1.0));
+        if let Some((_, id)) = self.uv
+            && let Some(v) = sval(id)
+        {
+            sensors::write_under_voltage(out, v != 0.0, self.uv_last, sys::now());
         }
         if let Some((_, _, id)) = self.v3d {
             sensors::write_row(out, "gpu", "V3D busy", "%", sval(id), Some(100.0));
@@ -1260,6 +1265,9 @@ impl Linux {
             && let Some(v) = read_i64(f)
         {
             s.set(*id, i64::from(v != 0));
+            if v != 0 {
+                self.uv_last = Some(sys::now());
+            }
         }
     }
 
