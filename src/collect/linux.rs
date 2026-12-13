@@ -271,6 +271,8 @@ pub struct Linux {
     /// every hwmon reading, for the sensors panel; board temperatures and
     /// chassis fans also become series (t.board, fan.N)
     hw: Hwmon,
+    module_ids: Option<[u32; 4]>,
+    orin_gpu_temp: Option<File>,
     board_id: Option<u32>,
     fan_ids: Vec<(u32, usize)>,
     batt_id: Option<u32>,
@@ -398,6 +400,8 @@ impl Linux {
             core_ids: vec![0; MAX_CORES],
             prof: Prof::new(PHASES, sys::mono_ns),
             hw: Hwmon::default(),
+            module_ids: None,
+            orin_gpu_temp: None,
             board_id: None,
             fan_ids: Vec::new(),
             batt_id: None,
@@ -606,10 +610,12 @@ impl Linux {
     }
 
     /// Board temperatures and chassis fans become series (t.board, fan.N);
-    /// a battery gives batt.w. The rest of hwmon is read only for the panel.
+    /// the Orin inputs give p.module and a battery gives batt.w. The rest of hwmon is read only for the panel.
     fn scan_sensors(&mut self, reg: &mut Registry, hw_changed: bool) {
         if hw_changed {
             self.hw.scan();
+            self.module_ids =
+                self.hw.has_orin_power().then(|| ["p.module", "p.module.gpu_soc", "p.module.cpu_cv", "p.module.5v"].map(|name| reg.add(name, 10)));
             self.hw.scan_ns = sys::mono_ns();
             self.fan_ids.clear();
             for (i, it) in self.hw.items.iter().enumerate() {
@@ -647,6 +653,9 @@ impl Linux {
         let sval = |id: u32| super::sval(reg, s, id);
         self.hw.refresh_all(sys::mono_ns());
         self.hw.write(out);
+        if let Some(cpu) = self.temps.iter().find(|t| t.name == "cpu" && t.path.starts_with("/sys/class/thermal/")) {
+            sensors::write_row(out, "cpu", "cpu-thermal", "C", sval(cpu.id), None);
+        }
         if self.rapl.mode != Mode::None {
             sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
             sensors::write_row(out, "cpu", "CPU cores", "W", sval(self.id.core), None);
@@ -731,7 +740,15 @@ impl Linux {
     }
 
     fn scan_temps(&mut self, reg: &mut Registry) {
-        let found = sensors::temp_sources(&self.hw.root);
+        let mut found = sensors::temp_sources(&self.hw.root);
+        if !found.temps.iter().any(|(name, _)| name == "cpu")
+            && let Some(path) = sensors::thermal_zone("/sys/class/thermal", "cpu-thermal")
+        {
+            found.temps.push(("cpu".into(), path));
+        }
+        if self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == "Orin (nvgpu)")) {
+            self.orin_gpu_temp = sensors::thermal_zone("/sys/class/thermal", "gpu-thermal").and_then(open);
+        }
         if self.uv.is_none()
             && let Some(base) = &found.rpi_volt
             && let Some(f) = open(format!("{base}/in0_lcrit_alarm"))
@@ -866,6 +883,13 @@ impl Linux {
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
         sample_temps(&mut self.temps, slow_tick, s);
         self.sample_pi(s);
+        if let Some(ids) = self.module_ids
+            && let Some([gpu, cpu, sys]) = self.hw.sample_orin()
+        {
+            for (id, watts) in ids.into_iter().zip([gpu + cpu + sys, gpu, cpu, sys]) {
+                s.set_f(id, 10, watts);
+            }
+        }
         // CPU frequency and per-core temperatures change slowly and some of
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
         let medium_tick = self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS);
@@ -1182,7 +1206,14 @@ impl Linux {
             if let Some(v) = g.limit_w {
                 s.set_f(ids[5], 1, v);
             }
-            set(s, 6, g.temp.map(i64::from));
+            let temp = g.temp.map(i64::from).or_else(|| {
+                let zone = self.orin_gpu_temp.as_ref()?;
+                if g.suspended || nv.dev_name(i) != "Orin (nvgpu)" {
+                    return None;
+                }
+                read_temp(zone)
+            });
+            set(s, 6, temp);
             set(s, 7, g.sm_mhz.map(i64::from));
             set(s, 8, g.mem_mhz.map(i64::from));
             set(s, 9, g.reasons.map(|v| (v & 0x7fff_ffff) as i64));
