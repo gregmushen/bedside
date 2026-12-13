@@ -1480,7 +1480,7 @@ impl Tracker {
     /// `days`: a period of the last `days` days besides the usual ones (0: none).
     #[allow(clippy::too_many_arguments)]
     pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::links::JobLink], flags: u8, days: u16) {
-        let req = crate::proto::usage::AgentsRequest { since, flags, days, ..Default::default() };
+        let req = crate::proto::usage::AgentsRequest::new(since, flags, days);
         self.write_answer(out, now, details, jobs, &req);
     }
 

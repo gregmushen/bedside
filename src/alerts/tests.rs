@@ -45,6 +45,13 @@ fn active(e: &Engine) -> Vec<(String, String)> {
     e.active().into_iter().map(|a| (a.rule, a.subject)).collect()
 }
 
+/// An alert on `subject` with message `msg` (the rest default).
+fn alert(subject: &str, msg: &str) -> Alert {
+    let mut a = Alert::default();
+    (a.subject, a.msg) = (subject.into(), msg.into());
+    a
+}
+
 #[test]
 fn fires_after_its_duration_and_clears_with_hysteresis() {
     let dir = crate::store::TmpDir::new("alerts-basic");
@@ -259,7 +266,8 @@ fn messages_and_text() {
     assert_eq!(fire_msg(&r, "host.nas.up", 0.0, None), "nas is not answering for 2m");
     let r = rule::parse("spend", "agents.cost.today > 20").unwrap();
     assert_eq!(fire_msg(&r, "agents.cost.today", 23.4, None), "agents.cost.today $23.4 > $20");
-    let a = Alert { state: State::Active, rule: "busy".into(), subject: "cpu".into(), since: 100, msg: "cpu 95 > 90".into(), ..Alert::default() };
+    let mut a = alert("cpu", "cpu 95 > 90");
+    (a.state, a.rule, a.since) = (State::Active, "busy".into(), 100);
     let s = to_text(std::slice::from_ref(&a), "box", 400);
     assert!(s.starts_with("box: 1 active, 0 cleared\nACTIVE   busy  ") && s.contains("(5m ago)  cpu 95 > 90"), "{s}");
     let j = to_json(&[a], true);
@@ -570,14 +578,13 @@ fn alerts_off_ends_running_hooks() {
 /// A title that holds the words the message is cut at is left out too.
 #[test]
 fn waiting_alerts_without_details_hide_a_title_that_mimics_the_message() {
-    let a = Alert {
-        subject: "agents.claude.01234567".into(),
-        msg: "claude session in x (debug waiting for input for TOP_SECRET) waiting for input for 2m; agents.claude.01234567 no longer waiting after 80s".into(),
-        ..Alert::default()
-    };
+    let a = alert(
+        "agents.claude.01234567",
+        "claude session in x (debug waiting for input for TOP_SECRET) waiting for input for 2m; agents.claude.01234567 no longer waiting after 80s",
+    );
     let r = without_details(&a).expect("a waiting alert");
     assert_eq!((r.subject.as_str(), r.msg.as_str()), ("agents.claude", "claude session waiting for input for 2m; agents.claude no longer waiting after 80s"));
-    assert!(without_details(&Alert { subject: "agents.cost.today".into(), msg: "agents.cost.today $30 > $25".into(), ..Alert::default() }).is_none());
+    assert!(without_details(&alert("agents.cost.today", "agents.cost.today $30 > $25")).is_none());
 }
 
 /// A history file from before protocol 4, with the agent in the
@@ -660,7 +667,9 @@ fn no_migration_without_the_backup() {
 #[test]
 fn job_messages_without_details() {
     let cut = |subject: &str, msg: &str, value: Option<f64>| {
-        without_details(&Alert { subject: subject.into(), msg: msg.into(), value, ..Alert::default() }).map(|a| a.msg)
+        let mut a = alert(subject, msg);
+        a.value = value;
+        without_details(&a).map(|a| a.msg)
     };
     let name = |l: &str| crate::links::job_label(l);
     let (l1, l2, l3, l4) = (name("L1"), name("L2"), name("L3"), name("L4"));

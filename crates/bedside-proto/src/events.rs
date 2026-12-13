@@ -20,7 +20,10 @@
 //!
 //! let mut text = String::new();
 //! events::write_header(&mut text, 1_800_000_000_250);
-//! let job = Job { lease: "L7".into(), label: "build".into(), start: 1_800_000_000, ..Job::default() };
+//! let mut job = Job::default();
+//! job.lease = "L7".into();
+//! job.label = "build".into();
+//! job.start = 1_800_000_000;
 //! events::write_line(&mut text, &EventKind::JobStarted(job.clone()));
 //! let got = events::parse(text.as_bytes());
 //! assert_eq!(got.len(), 1);
@@ -36,8 +39,10 @@ use std::fmt::Write as _;
 /// label); longer ones are cut on a character boundary.
 pub const MAX_VALUE: usize = 1024;
 
-/// One event: when the daemon saw it, and what happened.
+/// One event: when the daemon saw it, and what happened. Later versions
+/// may add fields: build one with [`Event::new`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct Event {
     /// when the daemon saw the change, Unix milliseconds (the frame's `t`)
     pub t_ms: i64,
@@ -80,6 +85,13 @@ pub enum EventKind {
     },
 }
 
+impl Event {
+    /// An event seen at `t_ms` (Unix milliseconds).
+    pub fn new(t_ms: i64, kind: EventKind) -> Event {
+        Event { t_ms, kind }
+    }
+}
+
 impl EventKind {
     /// The name on the wire (`ev=`).
     pub fn name(&self) -> &'static str {
@@ -99,8 +111,10 @@ impl EventKind {
     }
 }
 
-/// A coding-agent session, as an event tells of it.
+/// A coding-agent session, as an event tells of it. Later versions may
+/// add fields: build one from [`AgentSession::default`] and set the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AgentSession {
     /// the daemon's number for the session, the same in all its events
     /// and in the agents answer's `id` while the daemon runs, in every
@@ -126,8 +140,10 @@ pub struct AgentSession {
 }
 
 /// Where a session runs: sent where `[api] agent_details` allows, as for
-/// `g`.
+/// `g`. Later versions may add fields: build one from
+/// [`AgentDetails::default`] and set the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AgentDetails {
     /// the session's id (empty: a process without a log)
     pub session: String,
@@ -143,8 +159,10 @@ pub struct AgentDetails {
     pub title: String,
 }
 
-/// An agent-coord job, as an event tells of it.
+/// An agent-coord job, as an event tells of it. Later versions may add
+/// fields: build one from [`Job::default`] and set the fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Job {
     /// the lease id (`L123`)
     pub lease: String,

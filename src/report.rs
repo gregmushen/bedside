@@ -253,7 +253,7 @@ impl<'a> Source<'a> {
     /// The `g` answer (JSON); without a daemon, the per-day table from the
     /// state file.
     pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
-        self.agents_request(&proto::usage::AgentsRequest { since, flags, ..Default::default() })
+        self.agents_request(&proto::usage::AgentsRequest::new(since, flags, 0))
     }
 
     /// Without a daemon the history is in the files, which a build without
@@ -470,13 +470,13 @@ impl Buckets for RSeries {
         self.scale.max(1)
     }
     fn nb(&self) -> usize {
-        self.b.len()
+        self.buckets.len()
     }
     fn n(&self, i: usize) -> i32 {
-        self.b.get(i).map_or(0, |b| b.n)
+        self.buckets.get(i).map_or(0, |b| b.n)
     }
     fn avg_max(&self, i: usize) -> (i32, i32) {
-        (self.b[i].avg, self.b[i].max)
+        (self.buckets[i].avg, self.buckets[i].max)
     }
 }
 
@@ -694,7 +694,7 @@ impl SeriesAccum {
 
 fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
     let mut acc = SeriesAccum::new(s.name.clone(), thresholds);
-    acc.vals.reserve(s.b.len());
+    acc.vals.reserve(s.buckets.len());
     acc.feed(s);
     acc.finish()
 }
@@ -1015,7 +1015,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
                 seen += 1;
                 if is_wanted {
                     if s.name == "cpu" {
-                        let n = s.b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
+                        let n = s.buckets.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
                         coverage = coverage_pct(n, step, interval, nb_fb as u64);
                     }
                     if let Some(st) = compute_stats(&s, thresholds) {
@@ -1036,7 +1036,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
             }
         })?;
         hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
-        let ef = RFrame { start, step, nb: nb_fb, tier: tier.clone(), series: energy_series.into_iter().flatten().collect() };
+        let ef = RFrame::new(start, step, nb_fb, tier.clone(), energy_series.into_iter().flatten().collect());
         let es = compute_energy_from(&ef, &all_names, params, interval, step);
         (stats, coverage, hours, es)
     };
@@ -1815,7 +1815,7 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
             for s in f.series {
                 let scale = s.scale.max(1);
                 let mut col = vec![proto::NONE; nb];
-                for (dst, bk) in col.iter_mut().zip(&s.b) {
+                for (dst, bk) in col.iter_mut().zip(&s.buckets) {
                     if bk.n > 0 {
                         *dst = bk.avg;
                     }
@@ -2150,7 +2150,7 @@ mod tests {
                 None => proto::Bucket { n: 0, min: proto::NONE, avg: proto::NONE, max: proto::NONE },
             })
             .collect();
-        RSeries { name: name.into(), scale, b }
+        RSeries::new(name, scale, b)
     }
 
     /// America/New_York in 2026 without a tz database: EST (UTC-5), EDT
@@ -2179,7 +2179,7 @@ mod tests {
         assert_eq!(hs[2], None);
         // weights: n samples per bucket; missing buckets are skipped
         let mut s = series_of("mem.used", 1, &[Some(1000), Some(4000), None]);
-        s.b[1].n = 3;
+        s.buckets[1].n = 3;
         let hs = by_hour(&s, SPRING + 3600 * 5, 60, &ny_hour).unwrap();
         assert_eq!(hs[ny_hour(SPRING + 3600 * 5) as usize], Some(3250.0));
         // buckets wider than an hour cannot be split by hour

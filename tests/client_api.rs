@@ -504,8 +504,9 @@ fn changes_follow_a_cursor_across_restarts() {
     }
     assert!(!after.full && after.history_from <= third.history_from && after.history_from >= Some(first.t), "{after:?}");
     // a cursor from somewhere else, or a lost journal: a full sync
-    let mut alien = second.cursor;
-    alien.0[0] ^= 0xff;
+    let mut alien = *second.cursor.as_bytes();
+    alien[0] ^= 0xff;
+    let alien = bedside_client::Cursor::from_bytes(alien);
     assert!(ask(&alien).full);
     drop(d);
     std::fs::remove_file(s.0.join("data").join("changes")).unwrap();

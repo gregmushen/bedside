@@ -402,7 +402,7 @@ keeps.
 The request is a **cursor**: 40 bytes the last `Y` answer handed out, or
 40 zero bytes the first time (or after losing it). It is opaque: a client
 keeps it per daemon as it came and sends it back unchanged
-(bedside-client's `Cursor`, with `to_hex`/`from_hex` to store it). Any
+(bedside-client's `Cursor`, stored as its hex text or its bytes). Any
 other payload length is `E` `Corrupt`.
 
 `Y` is text, `key=value` lines; unknown keys are ignored (later versions

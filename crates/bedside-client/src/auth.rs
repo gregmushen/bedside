@@ -125,6 +125,8 @@ impl fmt::Display for InvalidKey {
     }
 }
 
+impl std::error::Error for InvalidKey {}
+
 impl fmt::Display for KeyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -243,6 +245,12 @@ impl fmt::Debug for Key {
 }
 
 impl Key {
+    /// The credentials of token `name` with this secret (as
+    /// `bedside token add NAME` printed them).
+    pub fn new(name: impl Into<String>, secret: Secret) -> Key {
+        Key { name: name.into(), secret }
+    }
+
     /// Parse `NAME SECRET` (or `NAME:SECRET`): the first line of a key file
     /// that is not empty or a `#` comment.
     pub fn parse(text: &str) -> Result<Key, KeyError> {

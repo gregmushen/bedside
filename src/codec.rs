@@ -574,7 +574,7 @@ mod tests {
         let mut u = Vec::new();
         let mut r = Reader::new(&out);
         decode_column(&mut r, &mut back, &mut u).unwrap();
-        assert_eq!(r.pos, out.len());
+        assert_eq!(r.pos(), out.len());
         assert_eq!(slots, &back[..]);
         out.len()
     }

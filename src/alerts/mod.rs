@@ -614,19 +614,12 @@ impl Engine {
         elog!("alert {name}: {msg}");
         let subject = format!("jobs.{}", e.lease);
         let notify = self.may_notify(t);
-        let a = Alert {
-            state: State::Cleared,
-            rule: name,
-            subject,
-            since: e.start,
-            until: Some(e.end),
-            value: Some(ran as f64),
-            peak: None,
-            limit: None,
-            op: String::new(),
-            msg,
-            notified: notify,
-        };
+        let mut a = Alert::default();
+        a.state = State::Cleared;
+        (a.rule, a.subject, a.msg) = (name, subject, msg);
+        (a.since, a.until) = (e.start, Some(e.end));
+        a.value = Some(ran as f64);
+        a.notified = notify;
         if notify {
             self.sent.push_back(t);
             let ev = Event {
@@ -868,7 +861,8 @@ impl Engine {
                     removed.push(a);
                     self.dirty = true;
                 }
-                State::Cleared => self.history.push_back(a),
+                // cleared, or a state of a later version: history
+                _ => self.history.push_back(a),
             }
         }
         // newest first, as written; those cleared now before them
@@ -895,19 +889,18 @@ impl Engine {
 
 fn alert_of(rs: &RuleState, ti: usize, a: &Active) -> Alert {
     let r = &rs.rule;
-    Alert {
-        state: State::Active,
-        rule: r.name.clone(),
-        subject: rs.targets[ti].subject.clone(),
-        since: a.since,
-        until: None,
-        value: Some(a.value).filter(|v| v.is_finite()),
-        peak: Some(a.peak).filter(|v| v.is_finite()),
-        limit: Some(r.limit),
-        op: r.op.name().to_string(),
-        msg: a.msg.clone(),
-        notified: a.notified,
-    }
+    let mut out = Alert::default();
+    out.state = State::Active;
+    out.rule = r.name.clone();
+    out.subject = rs.targets[ti].subject.clone();
+    out.since = a.since;
+    out.value = Some(a.value).filter(|v| v.is_finite());
+    out.peak = Some(a.peak).filter(|v| v.is_finite());
+    out.limit = Some(r.limit);
+    out.op = r.op.name().to_string();
+    out.msg = a.msg.clone();
+    out.notified = a.notified;
+    out
 }
 
 fn parse_rules(cfg: &Config) -> Vec<RuleState> {
@@ -966,7 +959,9 @@ fn without_details(a: &Alert) -> Option<Alert> {
             let _ = write!(msg, " after {}", crate::textfmt::span(v as i64));
         }
         let _ = write!(msg, " ({lease})");
-        return Some(Alert { msg, ..a.clone() });
+        let mut a = a.clone();
+        a.msg = msg;
+        return Some(a);
     }
     let mut parts = a.subject.split('.');
     let (Some("agents"), Some(kind), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
@@ -975,7 +970,9 @@ fn without_details(a: &Alert) -> Option<Alert> {
     let at = a.msg.rfind(WAITING_FOR)?;
     let subject = format!("agents.{kind}");
     let msg = format!("{kind} session{}", &a.msg[at..]).replace(&a.subject, &subject);
-    Some(Alert { subject, msg, ..a.clone() })
+    let mut a = a.clone();
+    (a.subject, a.msg) = (subject, msg);
+    Some(a)
 }
 
 /// What a `jobs.done` message says of a job that used the GPU.
@@ -1030,7 +1027,9 @@ fn job_alert_migrated(a: &Alert) -> Option<Alert> {
         return None;
     }
     let (m, agent) = split_job_msg(lease, &a.msg)?;
-    Some(Alert { msg: format!("{m}{JOB_AGENT}{}", agent?), ..a.clone() })
+    let mut a = a.clone();
+    a.msg = format!("{m}{JOB_AGENT}{}", agent?);
+    Some(a)
 }
 
 /// Rewrite, once, the `jobs.done` messages of a history file written

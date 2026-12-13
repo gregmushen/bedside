@@ -157,23 +157,16 @@ pub(super) struct Feed {
 pub(super) type Pass = Vec<EventKind>;
 
 fn session_of(s: &AgentSnap, id: u64, state: &str, details: bool) -> AgentSession {
-    AgentSession {
-        id,
-        kind: s.kind.to_string(),
-        state: state.to_string(),
-        pid: s.pid.max(0) as u32,
-        model: s.model.clone(),
-        start: s.start,
-        last: s.last,
-        details: details.then(|| AgentDetails {
-            session: s.session.clone(),
-            cwd: s.cwd.clone(),
-            repo: s.repo.clone(),
-            worktree: s.worktree.clone(),
-            branch: s.branch.clone(),
-            title: s.title.clone(),
-        }),
-    }
+    let mut a = AgentSession::default();
+    (a.id, a.kind, a.state, a.pid) = (id, s.kind.to_string(), state.to_string(), s.pid.max(0) as u32);
+    (a.model, a.start, a.last) = (s.model.clone(), s.start, s.last);
+    a.details = details.then(|| {
+        let mut d = AgentDetails::default();
+        (d.session, d.cwd, d.repo) = (s.session.clone(), s.cwd.clone(), s.repo.clone());
+        (d.worktree, d.branch, d.title) = (s.worktree.clone(), s.branch.clone(), s.title.clone());
+        d
+    });
+    a
 }
 
 impl Feed {
@@ -218,14 +211,11 @@ impl Feed {
     pub(super) fn jobs(&mut self, now: Vec<JobLink>, t: i64, out: &mut Pass) {
         let first = self.jobs.is_none();
         let mut prev = self.jobs.take().unwrap_or_default();
-        let job = |j: &JobLink, end: Option<i64>| Job {
-            lease: j.lease.clone(),
-            label: j.label.clone(),
-            unit: j.unit.clone(),
-            agent: j.agent.clone(),
-            repo: j.repo.clone(),
-            start: j.start,
-            end,
+        let job = |j: &JobLink, end: Option<i64>| {
+            let mut e = Job::default();
+            (e.lease, e.label, e.unit) = (j.lease.clone(), j.label.clone(), j.unit.clone());
+            (e.agent, e.repo, e.start, e.end) = (j.agent.clone(), j.repo.clone(), j.start, end);
+            e
         };
         let mut next = BTreeMap::new();
         for j in now {
@@ -293,13 +283,19 @@ impl Feed {
             for p in prev.iter().filter(|p| !active.iter().any(|a| same(p, a))) {
                 let a = match fresh.iter().find(|c| same(c, p)) {
                     Some(c) => (*c).clone(),
-                    None => Alert { state: State::Cleared, until: Some(t), ..p.clone() },
+                    None => {
+                        let mut a = p.clone();
+                        (a.state, a.until) = (State::Cleared, Some(t));
+                        a
+                    }
                 };
                 out.push(EventKind::AlertCleared(a));
             }
             // oldest first
             for c in fresh.iter().rev().filter(|c| !prev.iter().any(|p| same(p, c))) {
-                out.push(EventKind::AlertFired(Alert { state: State::Active, until: None, ..(*c).clone() }));
+                let mut fired = (*c).clone();
+                (fired.state, fired.until) = (State::Active, None);
+                out.push(EventKind::AlertFired(fired));
                 out.push(EventKind::AlertCleared((*c).clone()));
             }
         }
@@ -409,7 +405,8 @@ fn for_view(e: &EventKind, view: View) -> std::borrow::Cow<'_, EventKind> {
     use std::borrow::Cow;
     match e {
         EventKind::AgentStarted(a) | EventKind::AgentWorking(a) | EventKind::AgentWaiting(a) | EventKind::AgentEnded(a) if !view.details => {
-            let b = AgentSession { details: None, ..a.clone() };
+            let mut b = a.clone();
+            b.details = None;
             Cow::Owned(match e {
                 EventKind::AgentStarted(_) => EventKind::AgentStarted(b),
                 EventKind::AgentWorking(_) => EventKind::AgentWorking(b),
@@ -422,7 +419,8 @@ fn for_view(e: &EventKind, view: View) -> std::borrow::Cow<'_, EventKind> {
         EventKind::JobStarted(j) | EventKind::JobEnded(j) if !view.details => {
             let label = crate::links::job_label(if j.lease.is_empty() { &j.unit } else { &j.lease });
             let unit = crate::links::job_unit_safe(&j.unit).to_string();
-            let b = Job { label, unit, agent: String::new(), repo: String::new(), ..j.clone() };
+            let mut b = j.clone();
+            (b.label, b.unit, b.agent, b.repo) = (label, unit, String::new(), String::new());
             Cow::Owned(if matches!(e, EventKind::JobStarted(_)) { EventKind::JobStarted(b) } else { EventKind::JobEnded(b) })
         }
         EventKind::ListenerOpened(l) | EventKind::ListenerClosed(l) if !view.args && l.args.is_some() => {
@@ -540,11 +538,17 @@ mod tests {
     fn alerts_fire_and_clear() {
         let mut f = Feed::default();
         let mut p = Pass::new();
-        let a = |rule: &str, since: i64| Alert { rule: rule.into(), subject: "cpu".into(), since, msg: "m".into(), ..Alert::default() };
+        let a = |rule: &str, since: i64| {
+            let mut a = Alert::default();
+            (a.rule, a.subject, a.since, a.msg) = (rule.into(), "cpu".into(), since, "m".into());
+            a
+        };
         f.alerts(vec![a("old", 1)], std::iter::empty(), 10, &mut p);
         assert!(p.is_empty());
         f.alerts(vec![a("old", 1), a("busy", 11)], std::iter::empty(), 11, &mut p);
-        let hist = [Alert { state: State::Cleared, until: Some(12), msg: "cleared after 1m".into(), ..a("old", 1) }];
+        let mut old = a("old", 1);
+        (old.state, old.until, old.msg) = (State::Cleared, Some(12), "cleared after 1m".into());
+        let hist = [old];
         f.alerts(vec![a("busy", 11)], hist.iter(), 12, &mut p);
         // gone without a history entry: cleared now
         f.alerts(vec![], std::iter::empty(), 13, &mut p);
@@ -555,7 +559,11 @@ mod tests {
         assert_eq!((c.state, c.until, c.rule.as_str()), (State::Cleared, Some(13), "busy"));
         // a job's alert goes straight to the history: fired and cleared
         p.clear();
-        let job = |l: &str| Alert { state: State::Cleared, rule: "done".into(), subject: format!("jobs.{l}"), since: 5, until: Some(14), ..Alert::default() };
+        let job = |l: &str| {
+            let mut a = Alert::default();
+            (a.state, a.rule, a.subject, a.since, a.until) = (State::Cleared, "done".into(), format!("jobs.{l}"), 5, Some(14));
+            a
+        };
         let hist = [job("L2"), job("L1"), hist[0].clone()];
         f.alerts(vec![], hist.iter(), 14, &mut p);
         assert_eq!(names(&p), ["alert.fired", "alert.cleared", "alert.fired", "alert.cleared"]);
