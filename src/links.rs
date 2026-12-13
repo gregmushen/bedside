@@ -16,6 +16,10 @@ pub struct JobLink {
     pub pid: i32,
     pub cpu_h: f64,
     pub mem_peak: u64,
+    /// when the job started (Unix seconds) and its unit, for the daemon's
+    /// job events
+    pub start: i64,
+    pub unit: String,
 }
 
 /// Agent session matched to a live job lease (for `req::JOBS` JSON).
@@ -49,6 +53,44 @@ pub struct AgentWaiting {
     pub since: i64,
     /// where it runs: the repository (and worktree), or the directory
     pub place: String,
+    pub title: String,
+}
+
+/// The daemon's number for a coding-agent session (`id` in the agents
+/// answer and in events): the same for the session while the daemon runs,
+/// in every view, and of no use for finding its session id (a hash under
+/// a key drawn at start). A session without a log is known by its process.
+/// Under 2^53, so that JSON numbers hold it exactly.
+pub fn agent_session_id(kind: &str, session: &str, pid: i32) -> u64 {
+    use std::hash::{BuildHasher, Hash, Hasher};
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> = std::sync::OnceLock::new();
+    let mut h = KEY.get_or_init(std::collections::hash_map::RandomState::new).build_hasher();
+    kind.hash(&mut h);
+    if session.is_empty() {
+        pid.hash(&mut h);
+    } else {
+        session.hash(&mut h);
+    }
+    (h.finish() >> 11).max(1)
+}
+
+/// A coding-agent session as the agents answer lists it, for the daemon's
+/// events (`AgentsTracker::sessions`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentSnap {
+    pub kind: &'static str,
+    /// the session id (empty: a process without a log)
+    pub session: String,
+    pub pid: i32,
+    /// `working`, `idle` or `recent`, as in the agents answer
+    pub state: &'static str,
+    pub model: String,
+    pub start: i64,
+    pub last: i64,
+    pub cwd: String,
+    pub repo: String,
+    pub worktree: String,
+    pub branch: String,
     pub title: String,
 }
 

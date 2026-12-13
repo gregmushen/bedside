@@ -21,6 +21,7 @@ use std::io::{self, Write as _};
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
+mod anon;
 mod app;
 mod conn;
 mod draw;
@@ -264,7 +265,10 @@ pub(crate) struct State<'c> {
     /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
     /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
     /// identity: CPU/GPU models, interface, disk and volume names.
+    /// Level 1 also shows work as generic labels (anon.rs).
     privacy: u8,
+    /// the numbers of those labels ("job 3"), kept while the TUI runs
+    anon: std::sync::Arc<anon::Anon>,
 }
 
 pub struct App<'c> {
@@ -381,6 +385,7 @@ impl<'c> State<'c> {
             frame_buf: Vec::new(),
             look: btheme::Look::default(),
             privacy: 0,
+            anon: Default::default(),
         }
     }
 

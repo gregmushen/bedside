@@ -121,7 +121,8 @@ impl State<'_> {
     pub(super) fn draw(&mut self, s: &mut Screen) {
         // a development build gives its top row to the dev bar: the view is
         // drawn a row shorter, then moved down under it
-        let bar = self.build.bar().filter(|_| s.h >= DEV_BAR_MIN_H && s.w >= 8);
+        // (its branch can name the work: not at privacy 1 and above)
+        let bar = self.build.bar().filter(|_| s.h >= DEV_BAR_MIN_H && s.w >= 8).map(|b| if self.privacy > 0 { "development build" } else { b });
         if bar.is_some() {
             s.h -= 1;
         }
@@ -136,7 +137,8 @@ impl State<'_> {
         // the palette and options this frame is drawn with: copied once, so
         // drawing borrows them while it changes the rest of the state
         let (th, o) = (*self.look.theme(), *self.look.opts());
-        let cx = &btop::Ctx::new(&th, &o, self.privacy);
+        let anon = self.anon.clone();
+        let cx = &btop::Ctx::new(&th, &o, self.privacy, &anon);
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
         let full = self.draw_view(cx, s);
@@ -211,7 +213,8 @@ impl State<'_> {
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
-            above_dock(s, |s| fleet::draw(f, cx, s, &self.status, Some(&mut self.hits)));
+            let status = cx.scrub(&self.status);
+            above_dock(s, |s| fleet::draw(f, cx, s, &status, Some(&mut self.hits)));
             if sub_dock(s) {
                 btop::draw_subview_dock(cx, s, "f", "HOST", b'f', &mut self.hits);
             }
@@ -295,8 +298,8 @@ impl State<'_> {
             (n, p) => sf!(24, "▼ {n} rows, {p} panels"),
         };
         if !self.status.is_empty() {
-            let segs =
-                [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
+            let status = cx.scrub(&self.status);
+            let segs = [Hint::new(&status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
             input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
             return;
         }

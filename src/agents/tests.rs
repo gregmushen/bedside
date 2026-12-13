@@ -948,6 +948,41 @@ fn opencode_missing_and_empty_databases() {
     assert!(tr.day_table(0).is_empty());
 }
 
+/// An OpenCode database there at the start counts as present until it
+/// answered a read: through a failed first read and its retry wait, and
+/// not again for a later read once one found no sessions.
+#[test]
+fn opencode_present_until_its_database_answered() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let now = sys::now();
+    let db = oc::db_path(&st);
+    // not a database: its first read fails
+    std::fs::write(&db, b"not a database, not at all; sqlite3 refuses this file").unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.kinds_present(), [Kind::OpenCode]);
+    tr.pass(now);
+    tr.settle(now);
+    assert!(tr.oc[0].errors > 0 && !tr.oc[0].answered, "{}", tr.oc[0].last_err);
+    assert_eq!(tr.kinds_present(), [Kind::OpenCode], "waiting to try again");
+    // a database with its tables and no sessions: answered, none present
+    std::fs::remove_file(&db).unwrap();
+    oc::run(&db, oc::V2);
+    tr.pass(now + 3600);
+    tr.settle(now + 3600);
+    assert!(tr.oc[0].answered, "{}", tr.oc[0].last_err);
+    assert!(tr.kinds_present().is_empty());
+    // a change: its read runs, and the hint does not come back meanwhile
+    oc::run(&db, "INSERT INTO project VALUES ('prj', '/nonexistent/oc');\n");
+    tr.pass(now + 3615);
+    assert!(tr.oc[0].pending(now + 3615));
+    assert!(tr.kinds_present().is_empty());
+    tr.settle(now + 3615);
+    assert!(tr.kinds_present().is_empty());
+}
+
 /// Schema drift: unknown columns and JSON keys are ignored, optional
 /// session columns that are missing read as empty, OpenCode 1.x's tables
 /// are read, and a database with neither is left alone without errors.
@@ -1345,8 +1380,26 @@ fn link_sessions_to_jobs_and_session_spark() {
     tr.procs =
         vec![procs::Agent { kind: Some(Kind::Claude), pid: 500, start: 1, cwd: "/w/wt-a".into(), cpu_ns: 0, rss: 1024, nprocs: 2, pids: vec![500, 501] }];
     let jobs = vec![
-        crate::links::JobLink { lease: "L10".into(), label: "build".into(), agent: "other".into(), repo: "".into(), pid: 501, cpu_h: 0.25, mem_peak: 2 << 30 },
-        crate::links::JobLink { lease: "L11".into(), label: "test".into(), agent: "wt-a".into(), repo: "".into(), pid: 0, cpu_h: 0.5, mem_peak: 1 << 30 },
+        crate::links::JobLink {
+            lease: "L10".into(),
+            label: "build".into(),
+            agent: "other".into(),
+            repo: "".into(),
+            pid: 501,
+            cpu_h: 0.25,
+            mem_peak: 2 << 30,
+            ..Default::default()
+        },
+        crate::links::JobLink {
+            lease: "L11".into(),
+            label: "test".into(),
+            agent: "wt-a".into(),
+            repo: "".into(),
+            pid: 0,
+            cpu_h: 0.5,
+            mem_peak: 1 << 30,
+            ..Default::default()
+        },
         crate::links::JobLink {
             lease: "L99".into(),
             label: "unrelated".into(),
@@ -1355,6 +1408,7 @@ fn link_sessions_to_jobs_and_session_spark() {
             pid: 999,
             cpu_h: 1.0,
             mem_peak: 1 << 30,
+            ..Default::default()
         },
     ];
     let mut out = String::new();
@@ -1363,6 +1417,13 @@ fn link_sessions_to_jobs_and_session_spark() {
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();
     assert_eq!(sp.len(), 60);
+    // the session's number, as events give it, in every view
+    let session = row.get("session").and_then(|s| s.as_str()).unwrap();
+    let id = crate::links::agent_session_id("claude", session, 500);
+    assert_eq!(row.get("id").and_then(|i| i.as_f64()), Some(id as f64));
+    let mut safe = String::new();
+    tr.write_json_with_jobs(&mut safe, now, 0, false, &jobs, 0, 0);
+    assert!(safe.contains(&format!("\"id\":{id},")) && !safe.contains(session), "{safe}");
     assert!(sp.iter().any(|x| x.as_f64() == Some(700.0)), "per-session spark missing 700: {out}");
     let linked: Vec<&str> = row.get("jobs").unwrap().as_arr().unwrap().iter().filter_map(|x| x.as_str()).collect();
     assert_eq!(linked, ["L10", "L11"]);
@@ -1564,9 +1625,11 @@ fn an_older_store_converts_once_from_the_logs() {
     let tr = Tracker::new(mo());
     assert!(tr.migration.is_some() && dir.join(MIGRATING_FILE).exists());
     drop(tr);
-    // its next start goes on: reads the log from its start
+    // its next start goes on: reads the log from its start; until it has
+    // looked through the logs, the info names the kinds whose logs exist
     let mut tr = Tracker::new(mo());
-    assert!(tr.migration.is_some());
+    assert!(tr.migration.is_some() && tr.files.is_empty());
+    assert_eq!(tr.info_value(), "claude");
     tr.pass(now);
     assert!(tr.migration.is_none(), "the logs are read: done");
     assert!(!dir.join(MIGRATING_FILE).exists());
@@ -1591,6 +1654,36 @@ fn an_older_store_converts_once_from_the_logs() {
     let mut js = String::new();
     tr.write_json(&mut js, now, now - 30 * 86400, false);
     assert!(js.contains("\"approx\":true") && !js.contains("rebuilding"), "{js}");
+}
+
+/// The kinds present are right before the first pass (the daemon's first
+/// info goes out before it): those whose log roots exist, until the logs
+/// were looked through; then those of the logs found.
+#[test]
+fn kinds_present_before_the_first_pass() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.info_value(), "none", "no logs, no roots");
+    tr.pass(now);
+    assert_eq!(tr.info_value(), "none");
+    append(&st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl"), &claude_line(now - 60, "1", 30));
+    append(&st.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl"), &codex_lines(now - 60, 100, 10));
+    // a root without logs: present until the logs were looked through
+    sys::mkdirp(st.home.join(".pi/agent/sessions")).unwrap();
+    // a fresh data directory, nothing read yet
+    let tr2 = Tracker::new(opts(&st));
+    assert!(tr2.files.is_empty());
+    assert_eq!(tr2.kinds_present(), [Kind::Claude, Kind::Codex, Kind::Pi]);
+    let mut tr = tr2;
+    tr.pass(now);
+    assert_eq!(tr.kinds_present(), [Kind::Claude, Kind::Codex]);
+    // a restart: the logs from the state file
+    tr.shutdown();
+    drop(tr);
+    std::fs::remove_dir(st.home.join(".pi/agent/sessions")).unwrap();
+    let tr = Tracker::new(opts(&st));
+    assert_eq!(tr.info_value(), "claude,codex");
 }
 
 /// The live list leaves out sessions quiet for 15 minutes unless a running

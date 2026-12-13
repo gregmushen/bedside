@@ -166,6 +166,9 @@ pub struct Db {
     tmp: PathBuf,
     pub queries: u64,
     pub errors: u64,
+    /// a read answered: its sessions are in the tracker's logs (a probe
+    /// that found no tables: there are none)
+    pub answered: bool,
     pub last_err: String,
     /// its directory is watched: stat'ed only when an event names the
     /// database or its -wal (`poke`), and every `RESYNC_SECS`
@@ -397,6 +400,7 @@ impl Db {
             tmp,
             queries: 0,
             errors: 0,
+            answered: false,
             last_err: String::new(),
             watched: false,
             poke: false,
@@ -475,10 +479,12 @@ impl Db {
                             if self.schema.is_none() {
                                 // nothing to read until the database changes
                                 self.done_sig = Some(j.sig);
+                                self.answered = true;
                             }
                         }
                         Step::Query => {
                             self.done_sig = Some(j.sig);
+                            self.answered = true;
                             found = Some(self.take(parse_rows(&rows)));
                         }
                     }
