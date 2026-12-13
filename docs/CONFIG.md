@@ -336,8 +336,8 @@ btop's where btop has the option. Booleans are `true`/`false`.
 | `proc_per_core` | `true` | Process CPU % of one core (`true`) or of all cores (`C`) |
 | `cpu_single_graph` | `false` | One CPU graph, without the lower half |
 | `cpu_invert_lower` | `true` | Draw the lower CPU graph upside down |
-| `cpu_graph_upper` | `"total"` | `total`, `user`, `system` or `iowait` |
-| `cpu_graph_lower` | `"auto"` | `auto` (the GPU total where there is a GPU), `gpu`, `total`, `user`, `system` or `iowait` |
+| `cpu_graph_upper` | `"total"` | `total`, `user`, `system`, `nice` or `iowait` |
+| `cpu_graph_lower` | `"auto"` | `auto` (the GPU total where there is a GPU), `gpu`, `total`, `user`, `system`, `nice` or `iowait` |
 | `show_coretemp` | `true` | Per-core temperatures in the CPU box |
 | `show_cpu_freq` | `true` | The CPU clock in the CPU box |
 | `show_battery` | `true` | The battery in the top border |

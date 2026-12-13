@@ -9,18 +9,20 @@ pub(crate) enum Mode {
     D1,
     W1,
     Mo1,
+    Mo3,
+    Y1,
 }
 
 impl Mode {
-    pub(super) const ALL: [Mode; 5] = [Mode::Live, Mode::H1, Mode::D1, Mode::W1, Mode::Mo1];
-    fn span(self) -> i64 {
-        [0, 3600, 86400, 7 * 86400, 30 * 86400][self as usize]
+    pub(super) const ALL: [Mode; 7] = [Mode::Live, Mode::H1, Mode::D1, Mode::W1, Mode::Mo1, Mode::Mo3, Mode::Y1];
+    pub(super) fn span(self) -> i64 {
+        [0, 3600, 86400, 7 * 86400, 30 * 86400, 90 * 86400, 365 * 86400][self as usize]
     }
     pub(super) fn name(self) -> &'static str {
-        ["live", "1h", "1d", "1w", "1mo"][self as usize]
+        ["live", "1h", "1d", "1w", "1mo", "3mo", "1y"][self as usize]
     }
     pub(super) fn step(self, d: i32) -> Mode {
-        Mode::ALL[(self as i32 + d).clamp(0, 4) as usize]
+        Mode::ALL[(self as i32 + d).clamp(0, Mode::ALL.len() as i32 - 1) as usize]
     }
 }
 
@@ -54,6 +56,18 @@ impl<'c> State<'c> {
             self.z.n = 0;
             self.set_status(format_args!("history needs the daemon (bedside daemon)"));
             return;
+        }
+        // the first time zoomed on this connection: how far back the
+        // daemon's history goes (its oldest chunk), for the zoom levels
+        // and the window's label. Not while the history fill-in waits for
+        // its answer: an older daemon answers `E`, which would end it.
+        if !self.hist_asked && self.prefill.is_none() {
+            self.hist_asked = true;
+            let mut b = Vec::new();
+            proto::changes::encode_request(&mut b, &proto::changes::Cursor::NONE);
+            if let Some(cn) = self.conn.as_mut() {
+                let _ = cn.send(&b);
+            }
         }
         let span = self.mode.span();
         let end = sys::now() - self.offset;
@@ -107,7 +121,77 @@ impl<'c> State<'c> {
         self.mode != Mode::Live && self.z.n > 0
     }
 
+    /// The daemon's answer to the changes request: the first time its
+    /// history holds (the oldest of its tiers).
+    pub(super) fn on_changes(&mut self, payload: &[u8]) {
+        let c = proto::changes::parse(payload);
+        self.hist_oldest = c.history_oldest.iter().flatten().min().copied();
+    }
+
+    /// Seconds of history the host can have: from its oldest data when
+    /// the daemon said (`on_changes`), else the longest retention.
+    pub(super) fn history_reach(&self) -> i64 {
+        if let Some(o) = self.hist_oldest {
+            return (sys::now() - o).max(0);
+        }
+        self.retention_reach()
+    }
+
+    /// The longest retention (the 15m tier: 10 years by default, up to 50
+    /// when the daemon's storage planner has room for it: its `store.*`
+    /// info): beyond it there is never data.
+    fn retention_reach(&self) -> i64 {
+        let t = &self.cfg.tiers;
+        let reported = ["raw", "1m", "15m"]
+            .iter()
+            .filter_map(|n| self.info.get(&format!("store.{n}")).and_then(crate::budget::parse_info))
+            .map(|u| u.retention)
+            .max()
+            .unwrap_or(0);
+        t.m15.retention.max(t.m1.retention).max(t.raw.retention).max(reported).max(0)
+    }
+
+    /// The zoomed window starts before the host's data: "since 11-04"
+    /// for the window's label. The first time the daemon holds (its
+    /// changes answer), else, from an older daemon, the window's first
+    /// bucket with data (None: data from the window's start).
+    pub(super) fn zoom_since(&self) -> Option<crate::tui::SBuf<24>> {
+        if !self.zoomed() {
+            return None;
+        }
+        let first = match self.hist_oldest {
+            Some(o) => o,
+            None => {
+                let n = self.z.n;
+                let i = self.z.cpu[..n].iter().position(|v| !v.is_nan())?;
+                self.z.start + (self.z.end - self.z.start) * i as i64 / n as i64
+            }
+        };
+        if first <= self.z.start {
+            return None;
+        }
+        let f = sys::fmt_local(first);
+        Some(sf!(24, "since {}", f.get(5..10).unwrap_or("")))
+    }
+
     pub(super) fn zoom(&mut self, dir: i32) {
+        // zooming out past a level that already shows all the history
+        // would only add empty space: stay, and say how far it goes
+        if dir > 0 && self.mode != Mode::Live && self.mode.step(dir) != self.mode {
+            let reach = self.history_reach();
+            if self.mode.span() >= reach {
+                let days = reach / 86400;
+                let mode = self.mode.name();
+                match self.hist_oldest {
+                    Some(o) => {
+                        let since = sys::fmt_local(o);
+                        self.set_status(format_args!("history starts {} ({days}d): {mode} shows all of it", since.get(..10).unwrap_or("")));
+                    }
+                    None => self.set_status(format_args!("history is kept {days}d: {mode} shows all of it")),
+                }
+                return;
+            }
+        }
         self.mode = self.mode.step(dir);
         if self.mode == Mode::Live {
             self.offset = 0;
@@ -124,17 +208,9 @@ impl<'c> State<'c> {
             }
             return;
         }
-        // no further back than the longest retention (the 15m tier: 10 years
-        // by default, up to 50 when the daemon's storage planner has room
-        // for it: its `store.*` info): beyond it there is never data
-        let t = &self.cfg.tiers;
-        let reported = ["raw", "1m", "15m"]
-            .iter()
-            .filter_map(|n| self.info.get(&format!("store.{n}")).and_then(crate::budget::parse_info))
-            .map(|u| u.retention)
-            .max()
-            .unwrap_or(0);
-        let oldest = t.m15.retention.max(t.m1.retention).max(t.raw.retention).max(reported).max(0);
+        // no further back than the window's start reaching the oldest data
+        // (else the longest retention): further back there is never data
+        let oldest = (self.history_reach() - self.mode.span()).max(0);
         self.offset = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
         self.z_dirty = true;
     }

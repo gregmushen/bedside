@@ -134,6 +134,10 @@ pub(crate) struct State<'c> {
     z: Box<Zoom>,
     z_dirty: bool,
     z_last_ns: u64,
+    /// the first time the host's history holds (the changes answer), and
+    /// whether this connection asked for it
+    hist_oldest: Option<i64>,
+    hist_asked: bool,
     last_t: i64,
     status: String,
     show_jobs: bool,
@@ -316,6 +320,8 @@ impl<'c> State<'c> {
             z: Box::default(),
             z_dirty: true,
             z_last_ns: 0,
+            hist_oldest: None,
+            hist_asked: false,
             last_t: 0,
             status: String::new(),
             show_jobs: false,

@@ -210,6 +210,8 @@ impl<'c> State<'c> {
         self.backoff_ms = 0;
         self.last_frame_ns = sys::mono_ns();
         self.local = None;
+        self.hist_oldest = None;
+        self.hist_asked = false;
         let mut b = Vec::with_capacity(16);
         proto::simple(&mut b, proto::req::INFO);
         proto::simple(&mut b, proto::req::SUBSCRIBE);
@@ -424,6 +426,7 @@ impl<'c> State<'c> {
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 proto::resp::ALERTS => self.alerts.on_alerts(&p),
+                proto::resp::CHANGES => self.on_changes(&p),
                 _ => {}
             }
         }

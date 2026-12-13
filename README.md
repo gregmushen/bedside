@@ -15,7 +15,7 @@ written in Rust. One binary of about 2.7–3.6 MB has three parts:
 - **`bedside`** is a terminal UI in the style of
   [btop](https://github.com/aristocratos/btop). It reads the local daemon
   or a remote one, and samples by itself when none runs. It zooms from live
-  to a month with scrollback, shows many hosts at once in a fleet view, and
+  to a year with scrollback, shows many hosts at once in a fleet view, and
   has views for coding agents and agent-coord jobs.
 - **`bedside show | tail | summary | export | jobs | agents | alerts | ports
   | status | fsck`** report on the stored data, for people and for scripts
