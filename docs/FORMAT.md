@@ -401,7 +401,9 @@ reports as `mem_used`), disk bytes read and written, and `ri_energy_nj`
 leaves the tree stops adding. CPU of children that exit between samples is
 counted exactly when a tree member reaps them (the reaper's
 `ri_child_user/system_time` grows by their total; the part already counted
-is subtracted). Disk bytes and energy have no child totals, so a child's
+is subtracted, also when a child and its own children exit in the same
+2 s: what was counted of each goes to the nearest member still there).
+Disk bytes and energy have no child totals, so a child's
 use after its last sample, and all of a child that lived less than one
 tick, is not counted (an undercount for jobs of many short processes).
 `cpu_user_s`/`cpu_sys_s` cover the tree since its root started, unless the
