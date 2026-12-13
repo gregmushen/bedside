@@ -66,8 +66,9 @@ impl Drop for Scratch {
 
 /// What a client reads from a daemon: `data` is the byte stream. Its
 /// frames go through each decoder, and the stream through bedside-client
-/// itself (the first byte: info, a history query, a subscription or the
-/// token handshake).
+/// itself (the first byte: info, a history query, a subscription (with
+/// events when bit 4 is set) or the token handshake). Events (`H`) that
+/// parse write back to the same events.
 pub fn frames(data: &[u8]) {
     let Some((&mode, stream)) = data.split_first() else { return };
     let mut buf = stream;
@@ -103,6 +104,24 @@ pub fn frames(data: &[u8]) {
                         }
                     }
                 }
+            }
+            resp::EVENTS => {
+                let got = proto::events::parse(p);
+                let mut text = String::new();
+                proto::events::write_header(&mut text, got.first().map_or(0, |e| e.t_ms));
+                for e in &got {
+                    proto::events::write_line(&mut text, &e.kind);
+                }
+                let again = proto::events::parse(text.as_bytes());
+                assert_eq!(again.len(), got.len(), "events write back: {text:?}");
+                // written again, they read the same (values are cut and
+                // cleaned on the first write only)
+                let mut text2 = String::new();
+                proto::events::write_header(&mut text2, again.first().map_or(0, |e| e.t_ms));
+                for e in &again {
+                    proto::events::write_line(&mut text2, &e.kind);
+                }
+                assert_eq!(text, text2, "events written twice");
             }
             resp::CHANGES => {
                 // reading what it wrote gives what it read
@@ -146,7 +165,19 @@ pub fn frames(data: &[u8]) {
         2 => {
             let mut c = bedside_client::Client::from_conn(cn);
             c.set_timeout(t);
-            if let Ok(mut s) = c.subscribe() {
+            let sub = if mode & 4 != 0 { c.subscribe_events() } else { c.subscribe() };
+            if let Ok(mut s) = sub {
+                if mode & 4 != 0 {
+                    let mut n = 0;
+                    while let Ok(e) = s.next_event(t) {
+                        assert!(!e.kind.name().is_empty());
+                        n += 1;
+                        if n == 64 {
+                            break;
+                        }
+                    }
+                    assert!(s.events().map_or(0, |v| v.len()) <= bedside_client::MAX_EVENTS);
+                }
                 for _ in 0..64 {
                     match s.next() {
                         Ok(x) => {
@@ -735,6 +766,43 @@ mod seeds {
         let mut old = vec![2];
         old.extend_from_slice(&[7; proto::auth::NONCE_LEN]);
         let err = frame(resp::ERR, b"BadRange");
+        let y = {
+            use proto::events::{AgentDetails, AgentSession, EventKind, Job};
+            let mut l = proto::listening::Listener::new(proto::listening::Proto::Udp, "::".parse().unwrap(), 5353);
+            l.pid = Some(9);
+            l.name = "mdns".into();
+            l.args = Some("mdns -v".into());
+            let a = AgentSession {
+                id: 2,
+                kind: "codex".into(),
+                state: "idle".into(),
+                pid: 77,
+                details: Some(AgentDetails { session: "s-1".into(), cwd: "/w".into(), ..AgentDetails::default() }),
+                ..AgentSession::default()
+            };
+            let al = proto::alerts::Alert {
+                rule: "busy".into(),
+                subject: "cpu".into(),
+                since: BASE,
+                value: Some(99.5),
+                msg: "cpu 99.5 > 90".into(),
+                ..Default::default()
+            };
+            let mut text = String::new();
+            proto::events::write_header(&mut text, BASE * 1000 + 250);
+            for k in [
+                EventKind::AgentStarted(a.clone()),
+                EventKind::AgentWaiting(AgentSession { details: None, ..a }),
+                EventKind::JobEnded(Job { lease: "L3".into(), label: "test".into(), start: BASE, end: Some(BASE + 60), ..Job::default() }),
+                EventKind::ListenerOpened(l),
+                EventKind::AlertFired(al),
+                EventKind::Resync { dropped: 3 },
+            ] {
+                proto::events::write_line(&mut text, &k);
+            }
+            text.push_str("ev=future.kind\tx=1\n");
+            frame(resp::EVENTS, text.as_bytes())
+        };
         let cat = |mode: u8, parts: &[&[u8]]| {
             let mut v = vec![mode];
             for p in parts {
@@ -748,6 +816,10 @@ mod seeds {
             cat(1, &[&c]),
             cat(1, &[&err]),
             cat(2, &[&dir, &live(BASE, &[1500, 42, proto::NONE]), &live(BASE + 1, &[1600, 43]), &dir, &live(BASE + 2, &[1, 2, 3])]),
+            // a subscription with events: between the samples, and before
+            // the directory's answer
+            cat(6, &[&dir, &live(BASE, &[1500, 42, 7]), &y, &live(BASE + 1, &[1600, 43]), &y]),
+            cat(6, &[&y, &dir, &y, &live(BASE, &[1])]),
             cat(3, &[&challenge, &x]),
             cat(3, &[&open]),
             cat(3, &[&frame(proto::auth::resp::CHALLENGE, &[0])]),
@@ -860,8 +932,8 @@ mod seeds {
             req(1, &[(b'x', x.clone())]),
             req(1, &[(b'i', vec![]), (b'a', hello.clone())]),
             req(1, &[(b'a', hello), (b'x', x)]),
-            // subscribe, then one with a payload it does not take
-            req(0, &[(b's', vec![]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
+            // subscribe (flags 0), with events, without flags, then payloads it does not take
+            req(0, &[(b's', vec![0]), (b'i', vec![]), (b's', vec![1]), (b's', vec![]), (b's', vec![0xfe]), (b's', vec![1, 9])]),
             // processes: plain, by pid, a list cut short
             req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
             // changes: the first sync, a cursor of another daemon, one cut short

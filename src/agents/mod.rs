@@ -1643,6 +1643,29 @@ impl Tracker {
         out
     }
 
+    /// The sessions as the agents answer lists them (`live`, without the
+    /// figures), for the daemon's events.
+    pub fn sessions(&mut self, now: i64) -> Vec<crate::links::AgentSnap> {
+        self.refresh_procs();
+        self.live(now, 0)
+            .into_iter()
+            .map(|l| crate::links::AgentSnap {
+                kind: l.kind.map_or("", Kind::name),
+                session: l.session,
+                pid: l.pid,
+                state: l.state,
+                model: l.model,
+                start: l.start,
+                last: l.last,
+                cwd: l.cwd,
+                repo: l.repo,
+                worktree: l.worktree,
+                branch: l.branch,
+                title: l.title,
+            })
+            .collect()
+    }
+
     /// The sessions waiting for input (`agents.waiting` alert rules): a
     /// running agent whose turn has ended, so its state is idle, not
     /// working. It waits since its log's last write.
@@ -2654,7 +2677,9 @@ fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::links::
 
 impl Live {
     fn json(&self, o: &mut String, details: bool) {
-        let _ = write!(o, "{{\"kind\":{},\"pid\":{},\"state\":{},\"model\":{}", q(self.kind.map_or("", Kind::name)), self.pid, q(self.state), q(&self.model));
+        let kind = self.kind.map_or("", Kind::name);
+        let id = crate::links::agent_session_id(kind, &self.session, self.pid);
+        let _ = write!(o, "{{\"kind\":{},\"id\":{id},\"pid\":{},\"state\":{},\"model\":{}", q(kind), self.pid, q(self.state), q(&self.model));
         if details {
             let _ = write!(
                 o,

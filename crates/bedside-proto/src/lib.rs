@@ -19,7 +19,7 @@
 //! // ask for the daemon's info and subscribe to live samples
 //! let mut out = Vec::new();
 //! proto::simple(&mut out, req::INFO);
-//! proto::simple(&mut out, req::SUBSCRIBE);
+//! proto::encode_subscribe(&mut out);
 //! // a history query: CPU and memory over an hour, 60 s buckets
 //! proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
 //! assert_eq!(&out[..5], &[1, 0, 0, 0, b'i']);
@@ -46,6 +46,7 @@ pub mod alerts;
 pub mod auth;
 pub mod changes;
 pub mod codec;
+pub mod events;
 pub mod info;
 pub mod listening;
 pub mod procs;
@@ -95,8 +96,8 @@ pub fn sane_time(t: i64) -> bool {
 pub mod req {
     /// no payload: the daemon's info (answer `I`)
     pub const INFO: u8 = b'i';
-    /// no payload: live samples (answer `D`, then `L` every sample; see
-    /// [`crate::encode_subscribe`])
+    /// u8 flags: live samples (answer `D`, then `L` every sample, and `H`
+    /// events with [`crate::SUBSCRIBE_EVENTS`]; see [`crate::Subscribe`])
     pub const SUBSCRIBE: u8 = b's';
     /// history (answer `C`; see [`crate::encode_query`])
     pub const QUERY: u8 = b'c';
@@ -185,6 +186,9 @@ pub mod resp {
     pub const LISTENING: u8 = b'T';
     /// text: storage facts (see [`crate::storage`])
     pub const STORAGE: u8 = b'V';
+    /// text: events, on a subscription that asked for them
+    /// ([`crate::SUBSCRIBE_EVENTS`], [`crate::events`]); not an answer
+    pub const EVENTS: u8 = b'H';
     /// text: what changed since a cursor (see [`crate::changes`])
     pub const CHANGES: u8 = b'Y';
 }
@@ -626,7 +630,65 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     Ok(Directory { generation, series })
 }
 
-/// A subscribe frame (`s`, no payload).
+/// [`Subscribe`] flag: interleave event frames (`H`, [`crate::events`])
+/// with the live samples.
+pub const SUBSCRIBE_EVENTS: u8 = 1;
+
+/// A subscribe request (`s`) as the frame carries it: no payload (live
+/// samples only, as protocol 4 began), or u8 flags ([`SUBSCRIBE_EVENTS`];
+/// the other bits are reserved and must be 0). Without flags it is sent
+/// with no payload, so that every protocol-4 daemon takes it; a daemon
+/// from before events answers a flags byte with `E` `Corrupt`, as it does
+/// a payload of another length or a reserved bit.
+///
+/// ```
+/// use bedside_proto::{SUBSCRIBE_EVENTS, Subscribe};
+///
+/// let s = Subscribe { flags: SUBSCRIBE_EVENTS };
+/// let mut b = Vec::new();
+/// s.encode(&mut b);
+/// assert_eq!(b, [2, 0, 0, 0, b's', 1]);
+/// assert_eq!(Subscribe::decode(&b[5..]).unwrap(), s);
+/// let mut plain = Vec::new();
+/// Subscribe::default().encode(&mut plain);
+/// assert_eq!(plain, [1, 0, 0, 0, b's']);
+/// assert_eq!(Subscribe::decode(&[]).unwrap(), Subscribe::default());
+/// assert!(Subscribe::decode(&[2]).is_err() && Subscribe::decode(&[1, 0]).is_err());
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Subscribe {
+    /// `SUBSCRIBE_*` flags
+    pub flags: u8,
+}
+
+impl Subscribe {
+    /// The `s` frame.
+    pub fn encode(&self, b: &mut Vec<u8>) {
+        let at = begin(b, req::SUBSCRIBE);
+        if self.flags != 0 {
+            b.push(self.flags);
+        }
+        end(b, at);
+    }
+
+    /// Read an `s` payload (after the type byte): Corrupt when it is
+    /// neither empty nor one byte of flags, or sets a reserved bit.
+    pub fn decode(payload: &[u8]) -> Result<Subscribe, Corrupt> {
+        match payload {
+            [] => Ok(Subscribe::default()),
+            [flags] if flags & !SUBSCRIBE_EVENTS == 0 => Ok(Subscribe { flags: *flags }),
+            _ => Err(Corrupt),
+        }
+    }
+
+    /// Whether it asks for event frames.
+    pub fn events(&self) -> bool {
+        self.flags & SUBSCRIBE_EVENTS != 0
+    }
+}
+
+/// A subscribe frame (`s`) for live samples only ([`Subscribe`] with no
+/// flags).
 ///
 /// ```
 /// let mut b = Vec::new();
@@ -634,7 +696,7 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
 /// assert_eq!(b, [1, 0, 0, 0, b's']);
 /// ```
 pub fn encode_subscribe(b: &mut Vec<u8>) {
-    simple(b, req::SUBSCRIBE);
+    Subscribe::default().encode(b);
 }
 
 /// When a live sample was taken ([`decode_live`]): Unix time to the

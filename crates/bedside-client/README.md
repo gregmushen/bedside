@@ -81,6 +81,50 @@ meanwhile, which `next()`, `latest()` and `latest_or_wait()` then give in
 order. A request that times out leaves the subscription usable (its late
 answer is skipped).
 
+### Events
+
+`Client::subscribe_events()` subscribes as `subscribe()` does, and the
+daemon also pushes events as they happen, so a client need not poll for
+them: coding-agent sessions starting, working, waiting for input and
+ending, agent-coord jobs starting and ending, sockets starting and
+stopping to listen, alerts firing and clearing. `Subscription::events()`
+takes those that have arrived without waiting; `next_event(timeout)` waits
+for the next. Samples that arrive meanwhile are held for `next()` and the
+others, and events that arrive during a request are kept, so samples,
+answers and events share one connection. A daemon from before events
+refuses the subscribe with `Server` `Corrupt`; `subscribe()` works with
+every protocol-4 daemon.
+
+```rust,no_run
+use bedside_client::{Client, EventKind};
+
+let mut live = Client::open("/run/user/1000/bedside.sock", None)?.subscribe_events()?;
+// what holds now, then what changes from here
+let listening = live.listening()?;
+loop {
+    let e = live.next_event(None)?;
+    match e.kind {
+        EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
+        EventKind::JobEnded(j) => println!("job {} ({}) ended at {:?}", j.lease, j.label, j.end),
+        EventKind::ListenerOpened(l) => println!("{} {}:{} opened by {}", l.proto.name(), l.addr, l.port, l.name),
+        EventKind::AlertFired(a) => println!("alert: {}", a.msg),
+        EventKind::Resync { dropped } => println!("{dropped} events lost: ask for the state again"),
+        _ => {}
+    }
+}
+# Ok::<(), bedside_client::ConnError>(())
+```
+
+Events say what changes after the subscribe: ask for the state as it is
+first (agents, jobs, `listening()`, `alerts()`) and apply them to it. The
+`EventKind` enum is `non_exhaustive`: later versions may add kinds. Each
+connection is told what its answers would carry (the daemon's `[api]`
+settings): over TCP without a token's session, a session is known only
+by its `AgentSession::id`, with no `details`, and a listening process
+comes without its command line. A client that stops reading loses its
+oldest events to one `EventKind::Resync` (the daemon keeps at most 1024
+for it, this crate `MAX_EVENTS`); it then asks for the state again.
+
 `Client::listening()` (and `Subscription::listening()`) lists the host's
 listening TCP and UDP sockets with the process holding each (pid, name,
 parent, and the command line over the local socket), .

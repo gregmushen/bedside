@@ -39,7 +39,8 @@ requests; responses come in request order, interleaved with live frames if
 the client subscribed. A subscribed connection takes every other request
 too (one connection can carry live samples and history): each request
 other than `s` gets exactly one answer frame (or `E`), and every frame
-that is not `L` or `D` answers the oldest such request not yet answered.
+that is not `L`, `D` or `H` answers the oldest such request not yet
+answered.
 Errors produce an `E` frame instead of the expected response. Clients that
 send malformed frames (len 0 or over 1 MiB) are disconnected.
 
@@ -56,7 +57,10 @@ Limits:
   in the socket); it answers them once the client has read enough. So one
   answer of up to 16 MiB always goes out whole, beyond the 8 MiB backlog.
   A subscriber whose unread output passes 8 MiB (it stopped reading the
-  live stream) is disconnected.
+  live stream) is disconnected. Events wait in a queue of their own
+  ([Events](#events-s-with-flag-1--h)): they go out only while less than
+  256 KiB of the output is unread, and a queue past its bound is dropped
+  for one `resync`.
 - **Clients.** At most 64 clients are served. A client that has not
   subscribed and for 30 s has neither sent a request nor read any output is
   disconnected. When all 64 slots are taken, a new connection displaces the
@@ -310,7 +314,7 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `a`  | hello       | u32 version (see [The hello](#the-hello)) | `A` |
 | `x`  | key exchange | str16 name, 48-byte Noise message (see [Encryption](#encryption)) | `X`, or `E` and close |
 | `i`  | info        | none | `I` |
-| `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
+| `s`  | subscribe   | none, or u8 flags (1 = events; the other bits are reserved: `E` `Corrupt`); sent without flags as none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed); with 1, `H` frames of events between them ([Events](#events-s-with-flag-1--h)) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C` |
 | `j`  | jobs        | i64 since (0 = live jobs only), u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` (tier `job`), as for `c` |
@@ -526,6 +530,106 @@ state=cleared	rule=cpu_busy	subject=cpu	since=1797061000	until=1797061900	value=
 
 `bedside_proto::alerts` parses and writes it; the daemon's history file
 (`alerts` in its data directory) holds the same lines after a `#` comment.
+
+### Events (`s` with flag 1 → `H`)
+
+Clients that would otherwise poll `g`, `j`, `t` and `w` for what changed
+subscribe with flag 1: the daemon then puts `H` frames of events between
+the samples. A subscription without the flag gets exactly the frames it
+did before (the same bytes); a later `s` with or without the flag turns
+events on or off for the connection. Events came within protocol 4: an
+`s` without flags is sent with no payload, which every protocol-4 daemon
+takes, and a daemon from before events answers flag 1 with `E` `Corrupt`
+(a client then knows to poll).
+
+While at least one subscriber has the flag, the daemon keeps what it last
+saw of each source and, after each sample, says what changed since its
+last look: the jobs and alerts every sample, the coding-agent sessions
+every 2 s (a process scan and the sessions' list, as for `g`), the
+listening sockets every 5 s (as for `t`). With no such subscriber none of
+this runs. The first subscriber starts the keeping with a look of its
+own, which sends nothing: events say what changes from the subscribe on.
+To start, a client subscribes with the flag, then asks for the state as it
+is (`g`, `j`, `t`, `w`) on the same connection, and applies the events
+that follow to it; an event may repeat what such an answer already
+showed.
+
+`H` is text, at most one frame a sample for each subscriber: a header
+line `t=<unix milliseconds>` (when the daemon looked), then one line per
+event, tab-separated `key=value` fields in any order, the first `ev`.
+Unknown `ev` names and keys must be ignored, and values hold no tabs or
+newlines (control characters become spaces; a text value is at most
+1024 bytes, cut on a character boundary).
+
+| `ev` | when | fields |
+|------|------|--------|
+| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state`, `pid`, `model`, `start`, `last`; with details `details=1`, `session`, `cwd`, `repo`, `worktree`, `branch`, `title` |
+| `agent.working` | a running session starts working (`idle` → `working`, as `g` tells them apart) | as `agent.started` |
+| `agent.waiting` | a running session waits for input (`working` → `idle`) | as `agent.started` |
+| `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
+| `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, as for `j` |
+| `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end) |
+| `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr`, `port`, `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
+| `listener.closed` | it stops | as `listener.opened` |
+| `alert.fired` | an alert fires | the fields of a `W` line (`state=active`, ...) |
+| `alert.cleared` | it clears | the fields of a `W` line (`state=cleared`, `until`, ...) |
+| `resync` | this subscriber lost events (below) | `dropped`: how many |
+
+An alert that fires and clears at once (a `jobs.done` rule's, for a job
+that ended) comes as an `alert.fired` (`state=active`) and then its
+`alert.cleared`, in the same frame.
+
+A session runs while `g` calls it `working` or `idle` (an `idle` session's
+process waits for input); one with no process (`recent`) does not. `id`
+is the daemon's number for a session (below 2^53), the same in all its
+events and in `g`'s `live` rows while the daemon runs, in every view: it
+is how a client matches events to the sessions it holds where the
+session id is withheld (it is a keyed hash, which says nothing of the
+session id). `start` and `last` are Unix seconds, `pid` 0 is
+no process found.
+
+```
+t=1800000001250
+ev=agent.waiting	id=3	kind=claude	state=idle	pid=4242	model=claude-opus-4-5	start=1799999000	last=1800000001
+ev=job.ended	lease=L812	label=cargo test	unit=agent-coord-L812.scope	agent=wt3	repo=/home/me/bedside	start=1799999400	end=1800000001
+ev=listener.opened	proto=tcp	addr=127.0.0.1	port=8080	pid=5120	ppid=4242	uid=1000	name=python3
+ev=alert.fired	state=active	rule=disk_full	subject=fs.root.free%	since=1800000001	value=9.2	limit=10	op=<	msg=fs.root.free% 9.2 < 10
+```
+
+**Privacy.** Each connection gets what its answers would carry, by the
+same `[api]` settings and its session (local, a token's encrypted
+session, or TCP with `auth = "off"`): a session's `details` and its
+fields, and a job's `agent` and `repo`, where `agent_details` allows, as
+for `g` and `j` (a job's label stays); a listening process's
+`args` where `proc_args` allows, as for `t` (environment variables are
+never sent with events); a waiting session's alert with
+`subject=agents.<kind>` and no place or title in `msg` where
+`agent_details` withholds them, as for `w`. So by default the local
+socket and authenticated TCP clients get everything, and a TCP client of
+a daemon with auth off gets sessions only by their `id`.
+
+**Bounds.** A subscriber's events wait in a queue of their own, and go
+into its output only while less than 256 KiB of the output is unread
+(samples and answers do not wait for them). When more than 1024 events or
+256 KiB of them wait (the subscriber stopped reading), the queue is
+dropped, and the next frame that goes out begins with one `resync`
+counting the events lost; what the client holds may be stale, so it asks
+for the state again (`g`, `j`, `t`, `w`). A look that finds more than 4096
+changes at once sends a `resync` instead. A subscriber is never
+disconnected for its events (the 8 MiB rule above still holds for its
+samples).
+
+**Cost.** The looking is done once for all subscribers: on an M1 Pro
+(macOS, 1 s interval) it added about 0.1 s of CPU per 2 minutes (under
+0.1 % of a core) and 3 MB of memory to the daemon. Each subscriber with
+events then costs a queue (empty while it keeps up) and one copy of each
+frame into its output: 60 subscribers with events cost no more CPU than
+one, within the measurement's noise (about 0.05 s per 2 minutes), and
+about 3 MB more memory than 60 without.
+
+`bedside_proto::events` parses and writes the frames; bedside-client's
+`Client::subscribe_events` gives them as typed events
+(`Subscription::events`, `Subscription::next_event`).
 
 ### Processes (`p` → `P`)
 
@@ -781,6 +885,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
 | `V`  | storage facts | text (see "Storage settings") |
+| `H`  | events | text (see [Events](#events-s-with-flag-1--h)); not an answer: only on a subscription with flag 1 |
 | `Y`  | changes | text (see [Changes](#changes-y--y)) |
 | `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
@@ -895,7 +1000,10 @@ included), `kinds` (agents with logs on the host), and:
 
 - `live` (at most 64): agent processes, each matched to the newest session
   log of its kind with the same working directory, and logs written in the
-  last 15 minutes that no process claimed: `kind`, `pid` (0: no process found), `state` (`working`:
+  last 15 minutes that no process claimed: `kind`, `id` (the daemon's
+  number for the session, the same while the daemon runs and in every
+  view, also in [events](#events-s-with-flag-1--h); it says nothing of
+  the session id), `pid` (0: no process found), `state` (`working`:
   log written in the last 30 s, the process tree above 5 % CPU, or a turn
   of the session (or of one of its subagents) still open, for up to 30
   minutes after its log's last write: a long generation or tool run; `idle`:
@@ -1053,7 +1161,7 @@ before the new directory goes out. A subscriber that sees the directory's
 generation change and wants the names of the newcomers (a GPU, filesystem,
 disk or interface that appeared) asks for `i` again on the same connection.
 The daemon does not push info frames: on a subscribed connection every
-frame but `L` and `D` answers a request.
+frame but `L`, `D` and `H` answers a request.
 
 ## Series
 
