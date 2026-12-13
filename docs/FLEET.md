@@ -79,6 +79,14 @@ host at once: each host's jobs tagged with their host, and every host's
 coding-agent sessions with a host column and the totals summed. `f` goes
 back to the host's own view.
 
+In the fleet's jobs view `↑` `↓` select a job and `Enter` opens its graphs
+and totals ([TUI.md](TUI.md#a-jobs-graphs-and-totals)), asked of the host
+the job ran on over the fleet's connection to it; the title names that
+host. There `↑` `↓` show the previous and next job of the whole list,
+crossing from one host's jobs to another's, and `Esc` goes back to the
+list. At privacy 1 and 2 the host and the job keep the names the list
+gives them (`host 2`, `job 3`).
+
 ## The history collector
 
 One daemon can keep a copy of the other hosts' history, so it outlives a

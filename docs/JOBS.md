@@ -19,7 +19,11 @@ in (docs/FEATURES.md).
 
 ## The jobs view
 
-`j` in the TUI lists each job of the last 24 hours.
+`j` in the TUI lists each job of the last 24 hours. Its name column is as
+wide as the longest name on screen while the rest of each row still fits
+(a quarter of the window, at most 28 columns, when it does not); narrower
+still, a finished job's line drops its cost, then p95, the GPU, the memory
+peak and the wall time, keeping its end time, cores and energy.
 `d` switches to totals by label over 7 or 30 days or the last `D` days,
 typed in (saved as `job_days` in `[btop]`): jobs, wall time, core-hours
 used and reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy
@@ -27,12 +31,14 @@ and cost. In the fleet view, `j` shows every host's jobs, tagged with
 their host, and the fleet's period view (`e`) has each host's jobs and
 their energy.
 
-`↑` `↓` select one of a host's jobs and `Enter` opens its graphs of CPU,
+`↑` `↓` select a job (one host's, or in the fleet view any host's) and
+`Enter` opens its graphs of CPU,
 memory, GPU and power over its lifetime with its totals: cores avg, p95
 and max, user and system CPU time, memory average and peak, bytes read
 and written, energy of the CPU and the GPU and its cost, and seconds
-stalled on CPU, memory and I/O (Linux); a running job's update live
-(docs/TUI.md, "A job's graphs and totals").
+stalled on CPU, memory and I/O (Linux); a running job's update live.
+There `↑` `↓` show the previous and next job of the list without going
+back to it (docs/TUI.md, "A job's graphs and totals").
 
 ## `bedside jobs`
 

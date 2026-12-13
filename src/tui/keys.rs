@@ -99,8 +99,15 @@ impl<'c> State<'c> {
             self.show_help = false;
             return true;
         }
-        // a job's drill-down: back to the list
+        // a job's drill-down: back to the list (the host's or the fleet's)
         if self.show_jobs && !self.show_fleet && self.jobs.close() {
+            return true;
+        }
+        if self.show_jobs
+            && self.show_fleet
+            && let Some(f) = self.fleet.as_mut()
+            && f.jobs.close()
+        {
             return true;
         }
         // the ports view: the filter first, then back to the host view
@@ -305,9 +312,14 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            // Enter on a job: its drill-down (one host's jobs of the day)
-            if self.show_jobs && !self.show_fleet && matches!(k, b'\r' | b'\n') {
-                changed |= self.jobs.open(self.look.opts().job_days);
+            // Enter on a job: its drill-down (the jobs of the day, one
+            // host's or the fleet's: asked of the job's own host)
+            if self.show_jobs && matches!(k, b'\r' | b'\n') {
+                let days = self.look.opts().job_days;
+                changed |= match self.fleet.as_mut() {
+                    Some(f) if self.show_fleet => f.jobs.open(days),
+                    _ => self.jobs.open(days),
+                };
                 continue;
             }
             // d: the jobs view's period (24 h of jobs, totals by label)
@@ -411,6 +423,9 @@ impl<'c> State<'c> {
                     self.show_ports = false;
                     self.jobs.last_req_ns = 0;
                     self.jobs.detail = None;
+                    if let Some(f) = self.fleet.as_mut() {
+                        f.jobs.detail = None;
+                    }
                 }
                 b'a' | b'A' => {
                     self.show_agents = !self.show_agents;
@@ -574,7 +589,7 @@ impl<'c> State<'c> {
             let fleet = if self.show_fleet { self.fleet.as_deref_mut() } else { None };
             return match fleet {
                 Some(f) if self.show_agents => f.agents.scroll.nav(n),
-                Some(f) => f.jobs.scroll.nav(n),
+                Some(f) => f.jobs.nav(n, self.look.opts().job_days),
                 None if self.show_agents => self.agents.scroll.nav(n),
                 None => self.jobs.nav(n, self.look.opts().job_days),
             };
@@ -619,6 +634,11 @@ impl<'c> State<'c> {
             Ev::WheelUp | Ev::WheelDown => {
                 let up = m.ev == Ev::WheelUp;
                 let dir = if up { Nav::Up } else { Nav::Down };
+                // a job's drill-down: arrows browse the jobs, the wheel
+                // (easily brushed) does not
+                if self.show_jobs && self.job_detail_open() {
+                    return false;
+                }
                 if self.show_fleet {
                     return self.nav(dir, false);
                 }
@@ -769,6 +789,11 @@ impl<'c> State<'c> {
                 self.on_keys(&[k])
             }
         }
+    }
+
+    /// A job's drill-down is shown (the host's or the fleet's jobs view).
+    fn job_detail_open(&self) -> bool {
+        if self.show_fleet { self.fleet.as_ref().is_some_and(|f| f.jobs.detail.is_some()) } else { self.jobs.detail.is_some() }
     }
 
     /// What the fleet view shows: its cards, or every host's agents or jobs.
