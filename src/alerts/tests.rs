@@ -611,6 +611,24 @@ fn old_job_messages_are_migrated_once() {
     assert!(!dir.0.join("alerts.pre-v4").exists());
 }
 
+/// No backup, no rewrite: a history whose old file cannot be kept stays as
+/// it was (and its view without details still has no agent).
+#[cfg(unix)]
+#[test]
+fn no_migration_without_the_backup() {
+    let dir = crate::store::TmpDir::new("alerts-migrate-nobackup");
+    let old = "state=cleared\trule=done\tsubject=jobs.L2\tsince=1796710000\tuntil=1796713500\tvalue=3500\tmsg=job L2 finished after 58m20s (agenty)\n";
+    std::fs::write(dir.0.join(FILE), old).unwrap();
+    // a directory where the backup's temp file would go
+    std::fs::create_dir(dir.0.join(".tmp-alerts.pre-v4")).unwrap();
+    let e = Engine::new(&cfg_with(&dir.0, &[("done", "jobs.done")], "")).unwrap();
+    assert_eq!(std::fs::read_to_string(dir.0.join(FILE)).unwrap(), old);
+    assert!(!dir.0.join("alerts.pre-v4").exists());
+    let mut safe = String::new();
+    e.write_answer(&mut safe, 1796714000, false);
+    assert!(!safe.contains("agenty") && safe.contains("msg=job L2 finished after 58m20s\n"), "{safe}");
+}
+
 /// Job messages without agent details: the current and the old form lose
 /// the agent; one that cannot be taken apart is withheld but for the lease.
 #[test]
@@ -624,6 +642,9 @@ fn job_messages_without_details() {
         ("jobs.L2", "job L2 finished after 5m (a1); it used the GPU", "job L2 finished after 5m; it used the GPU"),
         ("jobs.L2", "job L2 finished after 5m", "job L2 finished after 5m"),
         ("jobs.L3", "job x finished after 5m (y) finished after 1h (L3, a1)", "job x finished after 5m (y) finished after 1h (L3)"),
+        // a label that ends like a message: either reading fits, so withheld
+        ("jobs.L1", "job x finished after 5m (L1, draft) finished after 1h (L1)", "job L1 finished"),
+        ("jobs.L1", "job x finished after 5m (L1, draft) finished after 1h (L1, a1)", "job L1 finished"),
         // a label that is not the lease, with one name in parentheses: not ours
         ("jobs.L4", "job train finished after 1h (a1)", "job L4 finished"),
         ("jobs.L4", "job train done (a1)", "job L4 finished"),

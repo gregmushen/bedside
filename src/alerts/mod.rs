@@ -967,8 +967,9 @@ fn split_job_msg<'a>(lease: &str, msg: &'a str) -> Option<(String, Option<&'a st
     let (rest, gpu) = msg.strip_suffix(JOB_GPU).map_or((msg, ""), |r| (r, JOB_GPU));
     let body = rest.strip_prefix("job ")?;
     const AFTER: &str = " finished after ";
-    // a label may hold the words too: the first place where a run time
-    // and what may follow it fit
+    // a label may hold the words too: the one place where a run time and
+    // what may follow it fit (more than one: we cannot tell)
+    let mut found = None;
     for (i, _) in body.match_indices(AFTER) {
         let label = &body[..i];
         let tail = &body[i + AFTER.len()..];
@@ -977,19 +978,21 @@ fn split_job_msg<'a>(lease: &str, msg: &'a str) -> Option<(String, Option<&'a st
             continue;
         }
         let head = &rest[.."job ".len() + i + AFTER.len() + span.len()];
-        let Some(p) = paren else { return Some((msg.to_string(), None)) };
-        let Some(inner) = p.strip_prefix('(').and_then(|p| p.strip_suffix(')')) else { continue };
-        if inner == lease {
-            return Some((msg.to_string(), None));
-        }
-        if let Some(agent) = inner.strip_prefix(lease).and_then(|r| r.strip_prefix(", ")).filter(|a| !a.is_empty()) {
-            return Some((format!("{head} ({lease}){gpu}"), Some(agent)));
-        }
-        if label == lease && !inner.is_empty() {
-            return Some((format!("{head}{gpu}"), Some(inner)));
+        let fit = match paren.map(|p| p.strip_prefix('(').and_then(|p| p.strip_suffix(')'))) {
+            None => (msg.to_string(), None),
+            Some(None) => continue,
+            Some(Some(inner)) if inner == lease => (msg.to_string(), None),
+            Some(Some(inner)) => match inner.strip_prefix(lease).and_then(|r| r.strip_prefix(", ")) {
+                Some(agent) if !agent.is_empty() => (format!("{head} ({lease}){gpu}"), Some(agent)),
+                _ if label == lease && !inner.is_empty() => (format!("{head}{gpu}"), Some(inner)),
+                _ => continue,
+            },
+        };
+        if found.replace(fit).is_some() {
+            return None;
         }
     }
-    None
+    found
 }
 
 /// The alert of a pre-protocol-4 `jobs.done` message in the current form
@@ -1007,7 +1010,8 @@ fn job_alert_migrated(a: &Alert) -> Option<Alert> {
 /// before protocol 4 in the current form, so that clients without agent
 /// details are not shown the agent (`without_details`). Every other line
 /// stays as it is; the file as it was is kept as `alerts.pre-v4` (unless
-/// one is there already). Nothing to do: the file is not written.
+/// one is there already; one that cannot be written: no rewrite). Nothing
+/// to do: the file is not written.
 fn migrate_job_messages(dir: &std::path::Path) {
     let Ok(b) = sys::read_file(dir.join(FILE), 16 << 20) else { return };
     let Ok(text) = std::str::from_utf8(&b) else { return };
@@ -1026,10 +1030,13 @@ fn migrate_job_messages(dir: &std::path::Path) {
         return;
     }
     let backup = dir.join(format!("{FILE}.pre-v4"));
+    // not without the old file kept (the view without agent details
+    // reads the old form too)
     if !backup.exists()
         && let Err(e) = sys::write_atomic(dir, &format!("{FILE}.pre-v4"), &b)
     {
-        elog!("alerts: cannot write {}: {e}", backup.display());
+        elog!("alerts: cannot write {}: {e}; the history is left as it was", backup.display());
+        return;
     }
     match sys::write_atomic(dir, FILE, out.as_bytes()) {
         Ok(()) => elog!("alerts: {n} job alert(s) of the history rewritten in the protocol 4 form (the old file: {})", backup.display()),
