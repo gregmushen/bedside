@@ -948,6 +948,41 @@ fn opencode_missing_and_empty_databases() {
     assert!(tr.day_table(0).is_empty());
 }
 
+/// An OpenCode database there at the start counts as present until it
+/// answered a read: through a failed first read and its retry wait, and
+/// not again for a later read once one found no sessions.
+#[test]
+fn opencode_present_until_its_database_answered() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let now = sys::now();
+    let db = oc::db_path(&st);
+    // not a database: its first read fails
+    std::fs::write(&db, b"not a database, not at all; sqlite3 refuses this file").unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.kinds_present(), [Kind::OpenCode]);
+    tr.pass(now);
+    tr.settle(now);
+    assert!(tr.oc[0].errors > 0 && !tr.oc[0].answered, "{}", tr.oc[0].last_err);
+    assert_eq!(tr.kinds_present(), [Kind::OpenCode], "waiting to try again");
+    // a database with its tables and no sessions: answered, none present
+    std::fs::remove_file(&db).unwrap();
+    oc::run(&db, oc::V2);
+    tr.pass(now + 3600);
+    tr.settle(now + 3600);
+    assert!(tr.oc[0].answered, "{}", tr.oc[0].last_err);
+    assert!(tr.kinds_present().is_empty());
+    // a change: its read runs, and the hint does not come back meanwhile
+    oc::run(&db, "INSERT INTO project VALUES ('prj', '/nonexistent/oc');\n");
+    tr.pass(now + 3615);
+    assert!(tr.oc[0].pending(now + 3615));
+    assert!(tr.kinds_present().is_empty());
+    tr.settle(now + 3615);
+    assert!(tr.kinds_present().is_empty());
+}
+
 /// Schema drift: unknown columns and JSON keys are ignored, optional
 /// session columns that are missing read as empty, OpenCode 1.x's tables
 /// are read, and a database with neither is left alone without errors.

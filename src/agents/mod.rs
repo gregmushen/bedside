@@ -366,6 +366,9 @@ pub struct Tracker {
     /// (and the OpenCode databases first read), so the daemon's info does
     /// not say `agents=none` meanwhile (a first start, a conversion)
     early_kinds: Vec<Kind>,
+    /// every OpenCode database found at the first look answered a read
+    /// (through failed tries: one that cannot be read keeps the hint)
+    oc_answered: bool,
     /// usage counted into the series this pass, and the rates it gives
     acc: [Usage; NKINDS],
     rates: [[f64; 6]; NKINDS],
@@ -553,6 +556,7 @@ impl Tracker {
             loaded: false,
             discover_synced: false,
             early_kinds: Vec::new(),
+            oc_answered: false,
             acc: Default::default(),
             rates: [[0.0; 6]; NKINDS],
             ses: [0; NKINDS],
@@ -613,12 +617,12 @@ impl Tracker {
 
     /// Kinds that have logs on this host (the info key `agents`): those of
     /// the logs found, and until they were first looked through (and the
-    /// OpenCode databases first read), those whose log roots exist.
+    /// OpenCode databases first answered), those whose log roots exist.
     pub fn kinds_present(&self) -> Vec<Kind> {
         let mut k: Vec<Kind> = self.files.iter().filter_map(|f| f.kind).collect();
         if !self.discover_synced {
             k.extend_from_slice(&self.early_kinds);
-        } else if self.early_kinds.contains(&Kind::OpenCode) && !self.oc.iter().all(|d| d.caught_up()) {
+        } else if !self.oc_answered && self.early_kinds.contains(&Kind::OpenCode) {
             // a session enters `files` when its database's query answers
             k.push(Kind::OpenCode);
         }
@@ -1107,6 +1111,9 @@ impl Tracker {
         self.buf = buf;
         self.reconcile(t);
         self.pass_opencode(t);
+        // once: a later read (or a database that comes later) does not
+        // bring the hint back
+        self.oc_answered |= self.discover_synced && self.oc.iter().all(|d| d.answered);
         self.fs_ops += self.oc.iter_mut().map(|d| std::mem::take(&mut d.fs_ops)).sum::<u64>();
         // rates over the time since the last pass (each tick until the next
         // pass carries them, so the stored minutes add up to the tokens)
