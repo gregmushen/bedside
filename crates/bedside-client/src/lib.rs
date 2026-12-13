@@ -1108,7 +1108,8 @@ impl Subscription {
     /// an [`EventKind::Unknown`].
     pub fn drain_events(&mut self) -> Result<Drained, ConnError> {
         let open = self.pull_events()?;
-        if !open && self.events.is_empty() && self.malformed.is_empty() {
+        // (a count of lost lines is news too, even with nothing else left)
+        if !open && self.events.is_empty() && self.malformed.is_empty() && self.malformed_dropped == 0 {
             return Err(self.conn.eof_error());
         }
         let events: Vec<Event> = self.events.drain(..).collect();
@@ -1674,6 +1675,18 @@ mod tests {
         let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
         assert!(got.len() <= MAX_EVENTS);
         assert_eq!(dropped as usize + got.len() - 1, 100 + frames * per);
+    }
+
+    /// A count of lost malformed lines is handed out before the end of
+    /// the connection, even with no event or line left to give.
+    #[test]
+    fn a_loss_count_comes_before_closed() {
+        let (mut s, d) = subscribed();
+        s.malformed_dropped = 3;
+        drop(d);
+        let got = s.drain_events().unwrap();
+        assert_eq!((got.events.len(), got.malformed.len(), got.malformed_dropped), (0, 0, 3));
+        assert!(s.drain_events().unwrap_err().is_closed());
     }
 
     /// Malformed lines in frames dropped while a request waits are counted
