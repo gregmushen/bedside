@@ -517,9 +517,11 @@ waiting for input for 2m". A finished job's message ends with the
 agent-coord agent that held it ("job train finished after 1h (L7); it
 used the GPU; leased by wt-3"); such a client gets the message without
 "; leased by …", and with the job's generic label in place of its own
-("job 3 finished after 1h (L7); it used the GPU", as in `j`, below):
-the message is written anew from the lease and the run time, so nothing
-of the label or the agent comes through, whatever they hold. A history file from before
+("job 3 finished after 1h (L7)", as in `j`, below): the message is
+written anew from the lease and the run time (`value`) alone, so nothing
+of the label or the agent comes through, whatever they hold. It does not
+say whether the job used the GPU (a label could fake that too; `j` has
+each job's GPU time). A history file from before
 protocol 4 ("job train finished after 1h (L7, wt-3)") is rewritten in
 this form once when the daemon starts; the old file stays as
 `alerts.pre-v4` in the data directory.

@@ -356,7 +356,11 @@ fn setup_jobs(tag: &str, api: &str) -> Setup {
         std::io::Write::write_all(&mut f, summary(lease, unit, end).as_bytes()).unwrap();
     }
     let ac = dir.join("ac").display().to_string().replace('\\', "/");
-    setup_with(&dir, &format!("jobs = true\nagent_coord_dir = \"{ac}\""), &format!("{api}\n[alerts.rules]\ndone = \"jobs.done\"\n"))
+    // an empty cgroup tree: on Linux the real one holds this user's own
+    // agent-coord scopes
+    std::fs::create_dir_all(dir.join("cg")).unwrap();
+    let cg = dir.join("cg").display().to_string().replace('\\', "/");
+    setup_with(&dir, &format!("jobs = true\nagent_coord_dir = \"{ac}\"\ncgroup_root = \"{cg}\""), &format!("{api}\n[alerts.rules]\ndone = \"jobs.done\"\n"))
 }
 
 /// "YYYY-MM" of the Unix time `t` (UTC), as the month files are named.
