@@ -145,49 +145,59 @@ they show:
 
 ## The storage page
 
-`S` in the `?` overlay opens the storage page for the host shown: one
-total size for its history on a slider, and the rows it is split into
-(docs/STORAGE.md, "One total per machine").
+`S` in the `?` overlay opens the storage page for the host shown: its
+disk limit on a slider, and the rows it is split into (docs/STORAGE.md,
+"One disk limit per machine"):
 
-- The top row is the total, opened on the one in use: `auto 256M` (the
-  default: the recommended notch, `★`, or 256M when that is lower) unless
-  one was set. `←`/`→` (or a click, a tap, or a drag along the slider)
-  move it between 8M, 16M, 32M, 64M, 128M, 256M, 512M, 1G, 2G, 4G, 8G
-  (MiB and GiB) and no limit, the auto notch being "auto" (followed as
-  the disk and growth change; `bedside storage --target 256M` fixes that
-  size instead). Above the slider, `▼` marks the use now, `◆` the size
-  the settings shown settle at and `★` the recommended notch; the line
-  below gives the reason ("data on / (1.8 TiB, 354.6 GiB free) → 512M; at
-  default retention it needs ~387.3 MiB; auto caps at 256M"), and with
-  the total selected the footer says "★ 512M recommended · auto caps at
-  256M" when auto is below the ★. The total is a limit, not reserved
-  space.
-- Below it one row each for raw, 1m, 15m and jobs: use and growth per day
-  (wide windows), the budget it gets ("auto 21M": the planner's), its
-  retention ("auto 1.1 y": the planner's, longer than the default when the
-  total has room), the history that leaves ("≈ 7 d of 30 d") and, where
-  the window has room, the size that history comes to ("~90.0 MiB"); the
-  header shows the projected total ("projected ~256.0 MiB"), all of it
-  updated as any setting moves. `↓` moves into the rows, `tab` switches
-  between a row's budget and its retention, and `←`/`→` step it through
-  its notches and "auto", which sits where the planner's value falls: on
-  a notch the row is set by hand and the others rebalance under the
-  total. A row's budget and retention are linked by its growth: a
-  retention set by hand gives its size, a budget the days it holds. A
-  total too small for the rows set by hand is raised to the notch that
-  holds them, and the total says so: "auto 512M (raised by raw 90 d)" on
-  auto, "512M (raised to fit raw 90 d)" on a size, with the line under
-  the rows naming what it was raised from; the review lists it before
-  anything is applied (docs/STORAGE.md, "Rows set by hand"). Below the
-  minimum retention that line says what it needs. `a` gives a row back
-  to the planner at once (on the total: auto). Tapping a value
-  selects it, tapping it again steps it up, and the `‹` `›` around the
-  selected value step it down and up.
-- `Enter` shows what changes and what would be deleted at once ("raw:
-  budget auto → 32M; deletes 35.0 MiB older than 8 d", "raw: keeps auto
-  30 d → auto 1 y; size ~90.0 MiB → ~1.1 GiB", "total: auto 256M → auto
-  512M (raised by raw 90 d); projected ~256.0 MiB → ~512.0 MiB"); `y` applies it, `n` or `Esc` goes back. `Esc` or `q` on the page closes it without
-  writing anything.
+```
+╭─┐S storage · gpu-box┌───────────────────────────────────────────────┐× close┌╮
+│ disk limit ‹ 256M ★auto ›   using 15.6 MiB now · levels off at ~256.0 MiB    │
+│       ▼ now                      ◆      ★ 512M recommended                   │
+│ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━●──────┼─────┼──────┼──────┼─────┼──────┼ ∞ │
+│ 8M    16M   32M    64M    128M  256M   512M   1G     2G     4G    8G         │
+│ a limit, not reserved · auto caps at 256M (512M recommended for /)           │
+│                                                                              │
+│ detail          goes back          uses                                      │
+│ every 2 s          7 days        21 MiB     auto                             │
+│ every minute    1.4 years       151 MiB     auto                             │
+│ every 15 min     10 years        76 MiB     auto                             │
+│ jobs             180 days       7.0 MiB     auto                             │
+│ ←→ scales every row · a row edit sets the limit                              │
+│ ←→ change  ↑↓ row  tab goes back/uses  a auto  Enter review & apply  q close │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+- The top line is the disk limit, opened on the one in use: `256M ★auto`
+  (the default: the recommended notch, `★`, or 256M when that is lower)
+  unless one was set. `←`/`→` (or a click, a tap, or a drag along the
+  slider) move it between 8M, 16M, 32M, 64M, 128M, 256M, 512M, 1G, 2G, 4G,
+  8G (MiB and GiB) and no limit (`∞`), and every row's size scales with
+  it by the same ratio, each within its minimum and ceiling; when every
+  row is at an edge the limit stops there and the page says so ("disk
+  limit can't go below 57M: every row at its minimum"). Coming back to
+  where the edits started restores those settings, ★auto included. Above
+  the slider, `▼` marks the use now, `◆` the size the settings shown
+  settle at and `★` the recommended notch; the line below says why
+  ("auto caps at 256M (512M recommended for /)"), or warns when the rows
+  need more than the limit or the limit is below the minimum retention.
+  The limit is a limit, not reserved space.
+- Below it one row each for "every 2 s" (raw samples, named by the
+  daemon's raw interval), "every minute", "every 15 min" and "jobs": how
+  far it goes back, what it uses, and whether it was set (`set`) or is the
+  planner's (`auto`). `↓` moves into the rows, `tab` switches between
+  "goes back" and "uses" (the focused one is shown `‹ … ›`), and `←`/`→`
+  step it through its notches; the other value follows from the row's
+  growth at once. A row edit sets that row, keeps the others, and makes
+  the disk limit their sum: "disk limit 505M (set by every 2 s 90 d)".
+  `a` on a row gives it back to the planner within the limit; `a` on the
+  limit gives everything back (★auto). Tapping a value selects it,
+  tapping it again steps it up, and the `‹` `›` around the selected value
+  step it down and up. Below 80 columns the notch labels go first.
+- `Enter` shows what changes and what would be deleted at once ("every
+  2 s: goes back 30 days → 7 days; uses 90 MiB → 21 MiB; deletes 69.0 MiB
+  older than 7 d", "disk limit: 256M ★auto → 505M (set by every 2 s 90 d);
+  levels off at ~256.0 MiB → ~504.3 MiB"); `y` applies it, `n` or `Esc`
+  goes back. `Esc` or `q` on the page closes it without writing anything.
 
 Applying writes `[retention]` and `[budget]` into the host's config file,
 nothing else in it, and the daemon reloads them. A daemon that says

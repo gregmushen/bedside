@@ -152,50 +152,42 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
-    // raw's 30 d by hand is 90M: with the ~235M the others get at 256M,
-    // auto is raised to 512M
-    assert!(screen_has(&s, "total storage ‹auto 512M (raised by raw 30 d)›") && screen_has(&s, "★ data on "), "auto selected, the recommendation's reason");
-    assert!(screen_has(&s, "9.0 MiB") && screen_has(&s, "3.0 MiB") && screen_has(&s, " 30 d "), "raw: 72 × 128 KiB, 3 MiB a day, kept 30 d by hand");
-    let page = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
-    assert!(screen_has(&s, "auto 2.5 y") && screen_has(&s, "~90.0 MiB"), "1m: the planner's, past its 2 y in the 512M; raw's size\n{page}");
+    let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
+    // raw's 30 d by hand (90M) under ★auto: it keeps them, the others share the rest
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "★ 512M recommended"), "{}", text(&s));
+    assert!(screen_has(&s, "30 days") && screen_has(&s, "90 MiB") && screen_has(&s, " set "), "raw: 3 MiB a day, 30 d by hand\n{}", text(&s));
     assert!(st.hits.has(Act::StorageNotch(0)) && st.hits.has(Act::StorageNotch(NO_LIMIT)) && st.hits.has(Act::StorageRow(1)));
-    // ← from auto (512M) is 256M; a tap on a notch picks it
+    // ← from auto (256M) is 128M, every row halved; a tap on a notch picks it
+    let before = st.storage.plan().unwrap().rows.map(|r| r.proj);
     assert!(st.on_keys(b"\x1b[D"));
-    assert_eq!(st.storage.choice.unwrap().total, Total::Size(256 << 20));
+    assert_eq!(st.storage.choice.unwrap().total, Total::Size(128 << 20));
+    let half = st.storage.plan().unwrap().rows.map(|r| r.proj);
+    assert!((half[0] - 0.5 * before[0]).abs() <= (1 << 20) as f64, "{before:?} {half:?}");
     assert!(st.act(Act::StorageNotch(3)));
     s.clear();
     st.draw(&mut s);
-    // 64M is less than raw's 30 d by hand (90M): raised to 128M, and said
-    assert!(
-        screen_has(&s, "‹128M (raised to fit raw 30 d)*›") && screen_has(&s, "raised from 64M to hold the rows set by hand: raw 30 d"),
-        "the total changed"
-    );
-    assert!(screen_has(&s, "≈ 88 d of 2 y"), "1m shares what raw leaves of 128M: about its 90-day floor (26M)");
+    assert!(screen_has(&s, "disk limit ‹ 64M ›") && screen_has(&s, "unsaved"), "{}", text(&s));
     // a drag along the slider from the first notch to the 1G one
     let at = |st: &State, a: Act| st.hits.items.iter().find(|h| h.act == a).map(|h| (h.x + h.w / 2 + 1, h.y + 1)).unwrap();
     let (x0, y0) = at(&st, Act::StorageNotch(0));
     let (x4, _) = at(&st, Act::StorageNotch(7));
     st.on_keys(format!("\x1b[<0;{x0};{y0}M\x1b[<32;{x4};{y0}M\x1b[<0;{x4};{y0}m").as_bytes());
     assert_eq!(st.storage.choice.unwrap().total, Total::Size(1 << 30));
-    // 128M; then raw with no budget of its own, and 1m kept a year: the
-    // two (90M and 107M) raise it to 256M
-    assert!(st.act(Act::StorageNotch(4)));
+    // raw back one notch further; 1m's uses one notch down: the limit is their sum
     assert!(st.on_keys(b"j+j\t-"));
     let ch = st.storage.choice.unwrap();
-    assert_eq!((ch.pinned[0].is_some(), ch.retention[1]), (true, Some(365 * 86400)));
+    assert_eq!(ch.set[..2], [true, true]);
+    let p = st.storage.plan().unwrap();
+    let sum: f64 = p.rows.iter().map(|r| r.proj).sum();
+    assert_eq!(p.total, Some(((sum / (1 << 20) as f64).ceil() as u64) << 20));
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "‹1 y*›") && screen_has(&s, "unsaved"));
+    assert!(screen_has(&s, "(set by every minute ") && screen_has(&s, "unsaved"), "{}", text(&s));
     // Enter: the summary; Esc goes back to editing, q would discard it all
     assert!(st.on_keys(b"\r") && st.storage.confirm);
     s.clear();
     st.draw(&mut s);
-    assert!(
-        screen_has(&s, "apply to gpu-box:")
-            && screen_has(&s, "total: auto 512M (raised by raw 30 d) → 256M (raised to fit raw 30 d, 1m 1 y)")
-            && screen_has(&s, "1m: "),
-        "summary"
-    );
+    assert!(screen_has(&s, "apply to gpu-box:") && screen_has(&s, "disk limit: 256M ★auto → ") && screen_has(&s, "every minute: "), "summary\n{}", text(&s));
     assert!(st.hits.has(Act::Key(b'y')));
     assert!(st.on_esc() && !st.storage.confirm && st.show_storage);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n", "nothing written yet");
@@ -211,15 +203,17 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     s.resize(100, 30);
     s.clear();
     st.draw(&mut s);
+    let shown = p.total;
     assert!(st.on_keys(b"y"));
     assert!(st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
     let out = std::fs::read_to_string(&file).unwrap();
-    // the raised total is written; raw off by hand, 15m and jobs the planner's
-    assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n1m = 365\n"), "{out}");
-    assert!(out.contains("   # auto\nraw = \"off\"\n") && out.contains("\ntotal = \"256M\"\n"), "{out}");
-    // reopened from the file: raw set by hand, the planner's rows auto
-    assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Total::Size(256 << 20));
-    assert!(st.storage.choice.unwrap().pinned[0].is_some());
+    // every row written; the two set by hand without the mark, the limit as the sum
+    assert!(out.starts_with("# mine\nstyle = \"btop\"\n[retention]\nraw = "), "{out}");
+    assert!(out.contains(&format!("\ntotal = \"{}\"\n", crate::budget::fmt_size(shown.unwrap()))), "{out}");
+    assert!(out.contains("\n15m = ") && out.contains("   # auto\n"), "{out}");
+    // reopened from the file: as shown
+    assert!(!st.storage.dirty() && st.storage.choice.unwrap().total == Total::Size(shown.unwrap()), "{out}");
+    assert_eq!(st.storage.choice.unwrap().set, [true, true, false, false]);
     assert!(st.on_keys(b"q") && !st.show_storage);
     // a remote host: read-only, nothing written
     st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
@@ -255,23 +249,22 @@ fn storage_page_on_a_phone() {
     s.resize(40, 30);
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
-    assert!(screen_has(&s, "total ‹auto 256M›") && screen_has(&s, "8M") && screen_has(&s, "●"));
-    for name in ["raw ", "1m ", "15m ", "jobs "] {
+    assert!(screen_has(&s, "‹256M ★auto›") && screen_has(&s, "●") && screen_has(&s, "∞"));
+    for name in ["every ", "every minute", "every 15 min", "jobs "] {
         assert!(screen_has(&s, name), "{name}");
     }
-    assert!(st.on_keys(b"\x1b[Bh"), "into raw, its budget down");
+    assert!(st.on_keys(b"\x1b[B\t\x1b[D"), "into every 2 s, its uses down");
     s.clear();
     st.draw(&mut s);
-    assert!(screen_has(&s, "‹16M*›"), "auto (21M, raw cut to its week by the 256M total), down one");
+    assert!(screen_has(&s, "‹16 MiB›"), "auto (21M, raw cut to its week by the 256M limit), down one");
 }
 
-/// The page opens on auto (the recommended 512M capped at 256M; the ★ on
-/// 512M) with the keeps as they are, raw shortened; at 8G every keep is at
-/// its ceiling.
-/// `BEDSIDE_PRINT_RENDERS=1` prints both.
+/// The page opens on ★auto (the recommended 512M capped at 256M; the ★
+/// on 512M), raw shortened to its week; at 8G every row is at its
+/// ceiling and the limit stops there.
 #[cfg(feature = "storage")]
 #[test]
-fn storage_page_opens_on_auto_and_spare_room_extends_keeps() {
+fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     let (_dir, cfg) = storage_cfg("tui-storage-auto");
     let mut st = fake_state(&cfg, false);
     assert!(st.on_keys(b"?S"));
@@ -280,63 +273,25 @@ fn storage_page_opens_on_auto_and_spare_room_extends_keeps() {
     let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
     st.draw(&mut s);
     let default = text(&s);
-    assert!(screen_has(&s, "total storage ‹auto 256M›") && screen_has(&s, "★ 512M recommended · auto caps at 256M"), "{default}");
-    assert!(screen_has(&s, "auto 30 d") && screen_has(&s, "a limit, not reserved"), "{default}");
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "auto caps at 256M (512M recommended for "), "{default}");
+    assert!(screen_has(&s, "7 days") && screen_has(&s, "a limit, not reserved") && screen_has(&s, "goes back"), "{default}");
     assert_eq!(st.storage.choice.unwrap().total, Total::Auto);
     assert!(!st.storage.dirty());
     assert!(st.hits.has(Act::StorageNotch(5)) && screen_has(&s, "256M") && screen_has(&s, "512M"));
-    // to 8G: auto 1 y raw, 50 y 15m
+    // to 8G: every row at its ceiling, the limit stops below it
     assert!(st.act(Act::StorageNotch(10)));
     s.clear();
     st.draw(&mut s);
     let eight = text(&s);
-    assert!(screen_has(&s, "‹8G*›") && screen_has(&s, "auto 1 y") && screen_has(&s, "auto 50 y"), "{eight}");
+    assert!(screen_has(&s, "1 year") && screen_has(&s, "50 years") && screen_has(&s, "every row at its ceiling"), "{eight}");
     assert!(st.on_keys(b"\r"));
     s.clear();
     st.draw(&mut s);
     let review = text(&s);
-    assert!(screen_has(&s, "keeps auto 30 d → auto 1 y;"), "{review}");
-    if std::env::var_os("BEDSIDE_PRINT_RENDERS").is_some() {
-        println!("{default}\n\n{eight}\n\n{review}");
-    }
-}
-
-/// A row set by hand raises auto: raw kept 90 d (270M) with what the
-/// others get at 256M is "auto 512M (raised by raw 90 d)"; each row shows
-/// its size and the header the projection, and `a` gives raw back.
-/// `BEDSIDE_PRINT_RENDERS=1` prints the page and its review.
-#[cfg(feature = "storage")]
-#[test]
-fn storage_page_raises_auto_for_a_row_set_by_hand() {
-    let (_dir, cfg) = storage_cfg("tui-storage-raise");
-    let mut st = fake_state(&cfg, false);
-    assert!(st.on_keys(b"?S"));
-    let mut s = Screen::default();
-    s.resize(100, 18);
-    let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
-    st.draw(&mut s);
-    assert!(screen_has(&s, "total storage ‹auto 256M›") && screen_has(&s, "projected ~256.0 MiB") && screen_has(&s, "size"), "{}", text(&s));
-    // raw's keep: auto 30 d, one up is 90 d
-    assert!(st.on_keys(b"j\t+"));
-    s.clear();
-    st.draw(&mut s);
-    let raised = text(&s);
-    assert!(screen_has(&s, "auto 512M (raised by raw 90 d)") && screen_has(&s, "‹90 d*›") && screen_has(&s, "~270.0 MiB"), "{raised}");
-    assert!(screen_has(&s, "raised from 256M to hold the rows set by hand: raw 90 d"), "{raised}");
-    assert!(st.on_keys(b"\r"));
-    s.clear();
-    st.draw(&mut s);
-    let review = text(&s);
-    assert!(screen_has(&s, "total: auto 256M → auto 512M (raised by raw 90 d); projected ~255.4 MiB → ~512.0 MiB"), "{review}");
-    assert!(screen_has(&s, "raw: budget auto 21M → auto; keeps auto 30 d → 90 d") && screen_has(&s, "size ~21.0 MiB →"), "{review}");
-    // back, then a: raw the planner's again, auto 256M
+    assert!(screen_has(&s, "goes back 7 days → 1 year;"), "{review}");
+    // back, then a on the limit: ★auto again
     assert!(st.on_esc() && st.on_keys(b"a"));
-    s.clear();
-    st.draw(&mut s);
-    assert!(screen_has(&s, "total storage  auto 256M ") && !st.storage.dirty(), "{}", text(&s));
-    if std::env::var_os("BEDSIDE_PRINT_RENDERS").is_some() {
-        println!("{raised}\n\n{review}");
-    }
+    assert!(!st.storage.dirty());
 }
 
 /// A live-only daemon (built without storage) has no storage settings: the
@@ -1088,6 +1043,48 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     assert!(st.prefill.is_none());
     assert_eq!(st.live_n, 1);
     assert_eq!((st.last_t, st.dir.get("cpu.busy")), (t, Some(42.5)));
+}
+
+/// The renders for the PR: auto, a row edit by days and by size, the
+/// limit 256M → 1G → 128M, at 80 and 60 columns.
+/// `BEDSIDE_PRINT_RENDERS=1` prints them.
+#[cfg(feature = "storage")]
+#[test]
+fn storage_page_renders() {
+    let (_dir, cfg) = storage_cfg("tui-storage-renders");
+    let mut st = fake_state(&cfg, false);
+    assert!(st.on_keys(b"?S"));
+    let mut s = Screen::default();
+    let text = |s: &Screen| {
+        (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect::<Vec<_>>().join("\n")
+    };
+    let mut out = Vec::new();
+    let mut shot = |st: &mut State, s: &mut Screen, w: usize, what: &str| {
+        s.resize(w, 17);
+        s.clear();
+        st.draw(s);
+        out.push(format!("--- {what} ({w} columns)\n{}", text(s)));
+    };
+    shot(&mut st, &mut s, 80, "default: ★auto");
+    shot(&mut st, &mut s, 60, "default: ★auto");
+    assert!(st.on_keys(b"j+"));
+    shot(&mut st, &mut s, 80, "every 2 s goes back one notch further (a days edit)");
+    assert!(st.on_keys(b"\t+"));
+    shot(&mut st, &mut s, 80, "then its uses one notch up (a size edit)");
+    shot(&mut st, &mut s, 60, "then its uses one notch up (a size edit)");
+    assert!(st.on_keys(b"a"));
+    st.storage.select(-4);
+    assert!(st.on_keys(b"a"));
+    shot(&mut st, &mut s, 80, "a, then a on the limit: ★auto again");
+    assert!(st.act(Act::StorageNotch(7)));
+    shot(&mut st, &mut s, 80, "disk limit 256M → 1G");
+    assert!(st.act(Act::StorageNotch(4)));
+    shot(&mut st, &mut s, 80, "then → 128M");
+    assert!(st.act(Act::StorageNotch(0)));
+    shot(&mut st, &mut s, 80, "then → 8M: stops at the minimum");
+    if std::env::var_os("BEDSIDE_PRINT_RENDERS").is_some() {
+        println!("{}", out.join("\n\n"));
+    }
 }
 
 /// A daemon of protocol 3 (its `A` starts with the mode byte): the host

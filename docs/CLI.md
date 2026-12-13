@@ -108,34 +108,34 @@ the `--tz` zone) and a `unix` column, then one column per series.
 
 ## storage
 
-`bedside storage` shows how this machine's history is kept: where the
-data directory is and how big its filesystem is, the recommended total and
-why, the total in use (`auto` by default: the recommended one capped at
-256M, followed as the disk and growth change), and per store (raw, 1m, 15m, jobs) its
-use, growth per day, budget, retention and the history that leaves.
-`--target` sets the total the way the TUI's storage page does
-(docs/STORAGE.md, "One total per machine"): `auto`, a size (512M, 2G;
-binary units) or
-`off` (no limit); the planner's budgets and retention are planned for it
-and rows set by hand stay as they are (a total too small for them is
-raised to the notch that holds them: "32M (raised to fit raw 7 d)").
-Each store's line ends with the size its history comes to, and the total
-with the projected size of the whole. It prints what changes and what
-would be deleted at once, then has the local daemon write its config file
-and reload; `--dry-run` stops before that.
+`bedside storage` shows how this machine's history is kept, in the
+storage page's words: where the data directory is and how big its
+filesystem is, the recommended disk limit and why, the limit in use
+(`★auto` by default: the recommended one capped at 256M, followed as the
+disk and growth change), and per row ("every 2 s", "every minute", "every
+15 min", "jobs") its use, growth per day, how far it goes back, what it
+uses and whether it was set by hand (`set`) or not (`auto`). `--target`
+edits the limit the way the TUI's storage page does (docs/STORAGE.md,
+"One disk limit per machine"): `auto` gives the limit and every row back
+to the planner; a size (512M, 2G; binary units) scales every row's size
+by the same ratio, each within its minimum and ceiling (the limit stops
+where every row is at one, and says so); `off` (no limit) keeps the rows.
+It prints what changes and what would be deleted at once, then has the
+local daemon write its config file and reload; `--dry-run` stops before
+that.
 
 ```
-$ bedside storage --target 4G --dry-run
-data         /home/me/.local/state/bedside (on /: 1.8 TiB, 354.7 GiB free)
+$ bedside storage --target 1G --dry-run
+data         /home/me/.local/state/bedside (on /: 1.8 TiB, 234.6 GiB free)
 config       /home/me/.config/bedside/config.toml
-recommended  data on / (1.8 TiB, 354.7 GiB free) → 512M; at default retention it needs ~387.3 MiB; auto caps at 256M
-total        auto 256M → 4G, projected ~2.5 GiB (a limit, not reserved)
-store         used      per day             budget                 keep      history        size  now
-raw       60.0 MiB      3.0 MiB    auto 21M → auto auto 30 d → auto 1 y          1 y    ~1.1 GiB
-1m        17.6 MiB    300.0 KiB   auto 156M → auto auto 2 y → auto 10 y         10 y    ~1.0 GiB
-15m        1.5 MiB     21.4 KiB               auto auto 10 y → auto 50 y         50 y  ~381.1 MiB
-jobs       1.6 MiB     40.0 KiB               auto auto 180 d → auto 5 y          5 y   ~71.3 MiB
-agents/, jobs/live.state and the open hour (the WAL) are outside the budgets
+recommended  data on / (1.8 TiB, 234.6 GiB free) → 512M; at default retention it needs ~385.7 MiB, estimated until growth is measured; auto caps at 256M
+disk limit   256M ★auto → 1G, levels off at ~1022.0 MiB (a limit, not reserved)
+detail              used     per day                goes back                  uses        now
+every 2 s            0 B    ~3.0 MiB         7 days → 28 days       21 MiB → 84 MiB  auto
+every minute         0 B  ~307.2 KiB    1.4 years → 5.8 years     158 MiB → 632 MiB  auto
+every 15 min         0 B   ~21.5 KiB    10 years → 39.9 years      77 MiB → 306 MiB  auto
+jobs                 0 B         0 B                 180 days                   0 B  auto
+agents/, jobs/live.state and the open hour (the WAL) are outside the limit
 
 dry run: nothing written
 ```

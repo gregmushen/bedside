@@ -116,6 +116,8 @@ pub struct Facts {
     /// `[budget] total` is "auto": `total.budget` is the daemon's
     /// recommendation for this machine
     pub total_auto: bool,
+    /// milliseconds between raw samples (`interval_ms`; None from older daemons)
+    pub interval_ms: Option<u64>,
     /// the files, oldest first within each category
     pub files: Vec<File>,
 }
@@ -172,6 +174,9 @@ pub fn write(out: &mut String, f: &Facts) {
     let ret: Vec<&str> = (0..4).filter(|&i| f.retention_auto[i]).map(|i| CATEGORIES[i]).collect();
     let _ = writeln!(out, "auto.retention={}", ret.join(","));
     let _ = writeln!(out, "auto.total={}", u8::from(f.total_auto));
+    if let Some(i) = f.interval_ms {
+        let _ = writeln!(out, "interval_ms={i}");
+    }
     for x in &f.files {
         let Some(name) = CATEGORIES.get(x.category) else { continue };
         let _ = writeln!(out, "file={name},{},{},{},{}", x.start, x.end, x.size, u8::from(x.keep));
@@ -204,6 +209,7 @@ pub fn parse(text: &[u8]) -> Facts {
                 }
             }
             "auto.total" => f.total_auto = v.trim() == "1",
+            "interval_ms" => f.interval_ms = v.trim().parse().ok().filter(|&i| i > 0),
             "file" => {
                 let p: Vec<&str> = v.split(',').collect();
                 if p.len() < 5 {
@@ -351,6 +357,7 @@ mod tests {
         f.auto = [true, false, true, false];
         f.retention_auto = [false, true, true, true];
         f.total_auto = true;
+        f.interval_ms = Some(2000);
         f.files = vec![File { category: 0, start: 1, end: 3601, size: 4, keep: false }, File { category: 2, start: 7, end: 9, size: 5, keep: true }];
         let mut t = String::new();
         write(&mut t, &f);
@@ -358,7 +365,7 @@ mod tests {
             t.contains("\nstore.raw=10,3,2592000,1048576,2\n")
                 && t.contains("\nstore.total=15,3,,1073741824,3\n")
                 && t.contains("\nauto=raw,15m\n")
-                && t.contains("\nauto.retention=1m,15m,jobs\nauto.total=1\n"),
+                && t.contains("\nauto.retention=1m,15m,jobs\nauto.total=1\ninterval_ms=2000\n"),
             "{t}"
         );
         assert_eq!(parse(t.as_bytes()), f);

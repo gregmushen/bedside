@@ -356,15 +356,17 @@ fn storage_settings_over_the_socket_not_tcp() {
     };
     let o = run(&[]);
     assert!(
-        o.contains("\ntotal        auto ")
+        o.contains("\ndisk limit   ")
+            && o.contains(" ★auto, levels off at ~")
             && o.contains("(a limit, not reserved)")
+            && o.contains("\nevery 1 s ")
             && o.contains("--target auto|SIZE|off")
             && o.contains("auto is the recommendation capped at 256M (here "),
         "{o}"
     );
-    // 4G: every keep of the planner's grows to its ceiling
+    // 4G: every row scaled up to its ceiling, where the limit stops
     let o = run(&["--target", "4G", "--dry-run"]);
-    assert!(o.contains("\ntotal        auto ") && o.contains(" → 4G, projected ~") && o.contains("→ auto 1 y") && o.contains("→ auto 50 y"), "{o}");
+    assert!(o.contains(" ★auto → ") && o.contains("→ 1 year") && o.contains("→ 50 years") && o.contains("every row at its ceiling"), "{o}");
     assert!(o.ends_with("\ndry run: nothing written\n") && std::fs::read_to_string(&file).unwrap() == before, "{o}");
     let mut set = proto::storage::Settings::default();
     set.retention[0] = Some(7 * 86400);
@@ -374,17 +376,18 @@ fn storage_settings_over_the_socket_not_tcp() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{before}\n[retention]\nraw = 7\n\n[budget]\ntotal = \"1G\"\n"));
     let info = c.info().unwrap();
     assert!(info.get("store.raw").is_some_and(|v| v.contains(",604800,")), "{info:?}");
+    // a size: every row as written (raw 7 d by hand, the others their default)
     let o = run(&[]);
-    assert!(o.contains("\nrecommended  data on ") && o.contains("\ntotal        1G, projected ~") && o.contains("bedside storage --target "), "{o}");
-    // raw kept 7 d by hand (~21M at the estimated 3 MiB a day): a 16M
-    // total is raised to hold it, and the dry run says so
+    assert!(o.contains("\nrecommended  data on ") && o.contains("\ndisk limit   1G, levels off at ~") && o.contains("bedside storage --target "), "{o}");
+    assert!(o.contains("7 days ") && o.contains("2 years ") && o.contains(" set"), "{o}");
+    // 16M is below every row's minimum (~56M): the limit stops there
     let o = run(&["--target", "16M", "--dry-run"]);
-    assert!(o.contains("\ntotal        1G → 32M (raised to fit raw 7 d), projected ~"), "{o}");
+    assert!(o.contains("\ndisk limit   1G → ") && o.contains("disk limit can't go below ") && o.contains("every row at its minimum"), "{o}");
     let o = run(&["--target", "256M", "--dry-run"]);
-    assert!(o.contains("\ntotal        1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
+    assert!(o.contains("\ndisk limit   1G → 256M") && o.ends_with("\ndry run: nothing written\n"), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"1G\""));
     let o = run(&["--target", "256M"]);
-    assert!(o.contains("\nset 256M: reloaded "), "{o}");
+    assert!(o.contains("\nset disk limit 256M: reloaded "), "{o}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("total = \"256M\""));
     let o = run(&["--target", "256M"]);
     assert!(o.ends_with("\nnothing to change\n"), "{o}");
