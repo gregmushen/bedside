@@ -1376,7 +1376,7 @@ fn ports_view_detail_card_ports_and_job_drill_down_keys() {
     st.pv.detail = false;
     assert!(!st.want_ports());
     // jobs: Enter on the second job, Esc back to the list
-    st.jobs.on_jobs(fixtures::GPU_JOBS.as_bytes());
+    st.jobs.on_jobs_at(fixtures::GPU_JOBS.as_bytes(), fixtures::NOW);
     st.on_keys(b"j");
     st.draw(&mut s);
     st.on_keys(b"\x1b[B");

@@ -171,6 +171,10 @@ udp	::	52968	4113614	4113583	1000	rex	/home/mac/.local/bin/rex server run --log-
 "#;
 
 /// `j` on the Mac: one finished job (a process tree: no pressure, no VRAM).
+/// A clock just after the captures, for answers merged in tests (jobs
+/// that ended over 24 h before "now" are dropped).
+pub const NOW: i64 = 1_797_131_800;
+
 pub const MAC_JOBS: &str = r#"{"live":[],"done":[{"v":1,"lease":"L1148","unit":"pid-39229","label":"agent-coord go test","as":"locks","repo":"agent-coord","locks":"","start":1797131605,"wall":55,"res_cores":4.0,"res_mem":4294967296,"cpu_user_s":24.4,"cpu_sys_s":16.2,"cpu_seen_s":40.3,"cores_avg":0.74,"cores_p95":2.0,"cores_max":3.0,"mem_peak":498618088,"mem_avg":87881876,"io_r":9506816,"io_w":487198720,"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":0.0,"gpu_active_s":0,"e_cpu_wh":0.02,"e_gpu_wh":0.0,"e_wh":0.02,"end":1797131660}],"agent_coord":true}"#;
 
 /// `k L1148` on the Mac.

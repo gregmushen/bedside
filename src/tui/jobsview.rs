@@ -395,6 +395,10 @@ pub struct View {
     /// its drill-down while open
     pub sel: usize,
     pub detail: Option<Box<Detail>>,
+    /// the series keys asked with `k`, oldest first: the daemon answers in
+    /// order, so each answer (or `E NoJobs`) is for the oldest one, and is
+    /// dropped when the drill-down now shows another job
+    series_asked: std::collections::VecDeque<String>,
 }
 
 /// Seconds between asks for the totals by label (they change slowly; the
@@ -493,7 +497,9 @@ impl View {
             d.req_ns = now;
             let mut b = Vec::with_capacity(64);
             encode_series_request(&mut b, d.row.series_key());
-            let _ = cn.send(&b);
+            if cn.send(&b).is_ok() {
+                self.series_asked.push_back(d.row.series_key().to_string());
+            }
         }
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
@@ -506,11 +512,38 @@ impl View {
 
     /// A jobs answer from the daemon: fresh, merged into the list.
     pub fn on_jobs(&mut self, payload: &[u8]) {
-        if self.feed.merge(payload, sys::now()) {
+        self.on_jobs_at(payload, sys::now());
+    }
+
+    /// on_jobs at `now` (tests: answers captured on another day). The
+    /// selection stays on its job as the list re-sorts and grows.
+    pub fn on_jobs_at(&mut self, payload: &[u8], now: i64) {
+        let selected = self.selected_row().cloned();
+        if self.feed.merge(payload, now) {
             self.fleet = false;
             self.cached_at = 0;
+            if let Some(r) = selected {
+                let (live, done) = (&self.feed.live, &self.feed.done);
+                if let Some(i) = live.iter().position(|o| o.same_run(&r)).or_else(|| done.iter().position(|o| o.same_run(&r)).map(|i| live.len() + i)) {
+                    self.sel = i;
+                    self.scroll.follow(i);
+                }
+            }
             self.follow_detail();
         }
+    }
+
+    /// The row the selection is on, running ones first.
+    fn selected_row(&self) -> Option<&Row> {
+        let live = self.feed.live.len();
+        if self.sel < live { self.feed.live.get(self.sel) } else { self.feed.done.get(self.sel - live) }
+    }
+
+    /// Whether a series answer (or error) is for the job shown: answers
+    /// come in the order asked; one not asked for here (tests) is taken.
+    fn series_is_shown(&mut self) -> bool {
+        let asked = self.series_asked.pop_front();
+        self.detail.as_ref().is_some_and(|d| asked.is_none_or(|k| k == d.row.series_key()))
     }
 
     /// The drill-down follows its job in the new answer: a running job's
@@ -535,6 +568,9 @@ impl View {
 
     /// A job's series (a `C` answer of tier `job`) for the drill-down.
     pub fn on_series(&mut self, f: &crate::proto::RFrame) {
+        if !self.series_is_shown() {
+            return;
+        }
         if let Some(d) = self.detail.as_mut() {
             let mut sr = Series::from_history(f);
             // the latest values already shown stay until the series has them
@@ -547,6 +583,9 @@ impl View {
 
     /// The daemon keeps no job series (`E NoJobs` to `k`).
     pub fn on_series_error(&mut self) {
+        if !self.series_is_shown() {
+            return;
+        }
         if let Some(d) = self.detail.as_mut() {
             d.no_series = true;
         }
@@ -631,6 +670,7 @@ impl View {
         self.scroll = ListScroll::default();
         self.sel = 0;
         self.detail = None;
+        self.series_asked.clear();
     }
 
     /// The fleet view: every host's list (label, feed) together, with each
@@ -1392,9 +1432,9 @@ mod tests {
     /// says so and asks for its whole series again. Esc goes back.
     #[test]
     fn drill_down_of_a_running_linux_job_updates_live_and_ends() {
-        use super::super::fixtures::{GPU_JOBS, GPU_K_L51563};
+        use super::super::fixtures::{GPU_JOBS, GPU_K_L51563, NOW};
         let mut v = View::default();
-        v.on_jobs(GPU_JOBS.as_bytes());
+        v.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
         assert!(v.open(0));
         let d = v.detail.as_ref().unwrap();
         assert!(d.running && d.row.lease == "L51563");
@@ -1424,7 +1464,7 @@ mod tests {
         assert!(lines[cpu_at + 1..cpu_at + 3].iter().any(|l| l.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c))), "{all}");
         // 10 s later: the job's latest values land in a new bucket
         let later = GPU_JOBS.replacen("\"wall\":336", "\"wall\":346", 1).replacen("\"cpu\":3.99", "\"cpu\":7.5", 1);
-        v.on_jobs(later.as_bytes());
+        v.on_jobs_at(later.as_bytes(), NOW);
         let d = v.detail.as_ref().unwrap();
         let sr = d.series.as_ref().unwrap();
         let i = ((1797131424 + 346 - sr.start) / sr.step) as usize;
@@ -1432,7 +1472,7 @@ mod tests {
         assert!(frame(&v, 80, 24, false).lines().next().unwrap().ends_with("running 5m46s"));
         // it ends: the list's ended row, the whole series asked for again
         let row = GPU_JOBS.split("\"live\":[").nth(1).unwrap().split(",\"now\"").next().unwrap().replacen("\"wall\":336", "\"wall\":350", 1);
-        v.on_jobs(format!(r#"{{"live":[],"done":[{row},"end":1797131774}}],"agent_coord":true}}"#).as_bytes());
+        v.on_jobs_at(format!(r#"{{"live":[],"done":[{row},"end":1797131774}}],"agent_coord":true}}"#).as_bytes(), NOW);
         let d = v.detail.as_ref().unwrap();
         assert!(!d.running && d.req_ns == 0);
         let all = frame(&v, 80, 24, false);
@@ -1446,9 +1486,9 @@ mod tests {
     /// it in the list first.
     #[test]
     fn drill_down_of_a_finished_gpu_job() {
-        use super::super::fixtures::{GPU_JOBS, GPU_K_L51544};
+        use super::super::fixtures::{GPU_JOBS, GPU_K_L51544, NOW};
         let mut v = View::default();
-        v.on_jobs(GPU_JOBS.as_bytes());
+        v.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
         frame(&v, 120, 30, false);
         assert!(v.nav(super::super::Nav::Down, 0));
         assert_eq!(v.sel, 1);
@@ -1471,9 +1511,9 @@ mod tests {
     /// its key (a pid repeats).
     #[test]
     fn drill_down_of_a_mac_job_without_pressure() {
-        use super::super::fixtures::{MAC_JOBS, MAC_K_L1148};
+        use super::super::fixtures::{MAC_JOBS, MAC_K_L1148, NOW};
         let mut v = View::default();
-        v.on_jobs(MAC_JOBS.as_bytes());
+        v.on_jobs_at(MAC_JOBS.as_bytes(), NOW);
         assert!(v.open(0));
         assert_eq!(v.detail.as_ref().unwrap().row.series_key(), "L1148");
         v.on_series(&series(MAC_K_L1148));
@@ -1488,9 +1528,9 @@ mod tests {
     /// and a job without any say so; privacy hides the job's work.
     #[test]
     fn drill_down_sizes_states_and_privacy() {
-        use super::super::fixtures::{GPU_JOBS, GPU_K_L51544};
+        use super::super::fixtures::{GPU_JOBS, GPU_K_L51544, NOW};
         let mut v = View::default();
-        v.on_jobs(GPU_JOBS.as_bytes());
+        v.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
         v.sel = 1;
         assert!(v.open(0));
         v.on_series(&series(GPU_K_L51544));
@@ -1501,7 +1541,7 @@ mod tests {
         }
         // a finished Linux job with CPU pressure (its stalls in yellow)
         let mut t = View::default();
-        t.on_jobs(GPU_JOBS.as_bytes());
+        t.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
         t.sel = 2;
         assert!(t.open(0));
         t.on_series(&series(super::super::fixtures::GPU_K_L51520));
@@ -1513,7 +1553,7 @@ mod tests {
             .unwrap();
         assert_eq!(s.back[y * 80].st, Style::fg(Color::Yellow));
         let mut none = View::default();
-        none.on_jobs(GPU_JOBS.as_bytes());
+        none.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
         assert!(none.open(0));
         none.detail.as_mut().unwrap().series = Some(Series::from_history(&series("1797131240 2 150 job")));
         assert!(frame(&none, 80, 24, false).contains("no series kept for this job"));
@@ -1618,5 +1658,37 @@ mod tests {
         assert_eq!(f.running(), 0);
         assert!(f.merge(br#"{"live":[],"from":500,"groups":[],"groups_more":7}"#, 1000));
         assert_eq!(f.group_totals(), Some(GroupTotals { from: 500, jobs: 0.0, wh: 0.0, partial: true }));
+    }
+
+    /// The selection stays on its job as running ones re-sort by watts and
+    /// one ends; a series answer for a job closed meanwhile is dropped.
+    #[test]
+    fn selection_follows_its_job_and_stale_series_are_dropped() {
+        use super::super::fixtures::{GPU_JOBS, GPU_K_L51544, GPU_K_L51563, NOW};
+        let live = |l: &str, w: f64| format!(r#"{{"lease":"{l}","unit":"u-{l}","label":"{l}","start":1797131000,"wall":60,"now":{{"w":{w}}}}}"#);
+        let mut v = View::default();
+        v.on_jobs_at(format!(r#"{{"live":[{},{}],"done":[],"agent_coord":true}}"#, live("A", 50.0), live("B", 10.0)).as_bytes(), NOW);
+        v.sel = 1; // B
+        v.on_jobs_at(format!(r#"{{"live":[{},{}],"done":[],"agent_coord":true}}"#, live("A", 5.0), live("B", 90.0)).as_bytes(), NOW);
+        assert_eq!(v.feed.live[v.sel].lease, "B");
+        let ended = r#"{"live":[],"done":[{"lease":"B","unit":"u-B","label":"B","start":1797131000,"wall":70,"end":1797131070}],"agent_coord":true}"#;
+        v.on_jobs_at(ended.as_bytes(), NOW);
+        assert_eq!(v.sel, 0);
+        assert_eq!(v.feed.done[0].lease, "B");
+        // job L51563 asked for, closed, L51544 opened and asked for: the
+        // first answer (L51563's) is not shown as L51544's
+        let mut v = View::default();
+        v.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
+        assert!(v.open(0));
+        v.series_asked.push_back(v.detail.as_ref().unwrap().row.series_key().to_string());
+        assert!(v.close());
+        v.sel = 2;
+        assert!(v.open(0));
+        v.series_asked.push_back(v.detail.as_ref().unwrap().row.series_key().to_string());
+        v.on_series(&series(GPU_K_L51563));
+        assert!(v.waiting_series());
+        v.on_series(&series(GPU_K_L51544));
+        assert!(!v.waiting_series());
+        assert!(v.series_asked.is_empty());
     }
 }

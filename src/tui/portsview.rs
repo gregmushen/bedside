@@ -122,8 +122,14 @@ impl View {
                 self.data = Some(l);
                 self.err = None;
             }
-            Err(e) => self.err = Some(e),
+            Err(e) => self.fail(e),
         }
+    }
+
+    /// A refresh failed: the error shows instead of the sockets of before.
+    fn fail(&mut self, e: String) {
+        self.data = None;
+        self.err = Some(e);
     }
 
     /// A `T` answer.
@@ -134,14 +140,14 @@ impl View {
                 self.data = Some(l);
                 self.err = None;
             }
-            Err(_) => self.err = Some("the answer did not parse".into()),
+            Err(_) => self.fail("the answer did not parse".into()),
         }
     }
 
     /// An `E` answer to the `t` sent (an older daemon, or no socket table).
     pub fn on_error(&mut self, payload: &[u8]) {
         self.pending = false;
-        self.err = Some(String::from_utf8_lossy(payload).into_owned());
+        self.fail(String::from_utf8_lossy(payload).into_owned());
     }
 
     /// Forget the list (host switch).
@@ -162,7 +168,9 @@ impl View {
                     self.filter.clear();
                     self.filter_edit = false;
                 }
+                // a full filter takes no more (nor runs them as shortcuts)
                 32..=126 if self.filter.len() < 64 => self.filter.push(k as char),
+                32..=126 => return true,
                 _ => return false,
             }
             self.scroll = super::ListScroll::default();
@@ -469,6 +477,19 @@ mod tests {
         e.on_error(b"Sys");
         assert!(draw(&e, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
         assert!(draw(&view("t=1\n\n"), &Ctx::DEFAULT, 80, 24).contains("nothing listens"));
+        // a refresh that fails shows the error, not the sockets of before
+        let mut v = view(fixtures::MAC_PORTS);
+        v.on_error(b"Sys");
+        assert!(draw(&v, &Ctx::DEFAULT, 80, 24).contains("cannot list the listening sockets: Sys"));
+        // a full filter keeps taking keys (none falls through as a shortcut)
+        let mut v = view(fixtures::MAC_PORTS);
+        assert!(v.on_key(b'/'));
+        for _ in 0..64 {
+            assert!(v.on_key(b'x'));
+        }
+        assert!(v.on_key(b'q') && v.on_key(b'b'));
+        assert_eq!(v.filter.len(), 64);
+        assert!(v.filter_edit);
     }
 
     /// The detail card's line: each port once, wildcard addresses as the

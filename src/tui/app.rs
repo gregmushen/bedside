@@ -470,9 +470,17 @@ impl App<'_> {
         // mouse reports such as "\e[<65;10;5M" for a wheel step down), on
         // the process rows (Enter opens one's detail card)
         if let Some(ks) = keys {
+            // the process rows' order comes with a frame drawn
             Self::gather_panels(st);
+            st.draw(&mut self.scr);
             let mut i = 0;
             while i < ks.len() {
+                // a ports list shown (at first or after a key): its rows
+                // before keys that scroll it
+                if !st.show_fleet && st.want_ports() && st.ports.data.is_none() && st.ports.err.is_none() {
+                    Self::gather_asked(st);
+                    st.draw(&mut self.scr);
+                }
                 let n = input::parse_key(&ks[i..]).1.max(1).min(ks.len() - i);
                 st.on_keys(&ks[i..i + n]);
                 if std::mem::take(&mut st.want_connect) {
