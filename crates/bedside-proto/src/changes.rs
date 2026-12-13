@@ -39,7 +39,7 @@
 
 use crate::codec::{Corrupt, Reader};
 use crate::{begin, end, req};
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
 /// The history tiers, in the order of [`Changes::history_oldest`].
 pub const TIERS: [&str; 3] = ["raw", "1m", "15m"];
@@ -48,10 +48,24 @@ pub const TIERS: [&str; 3] = ["raw", "1m", "15m"];
 pub const CURSOR_LEN: usize = 40;
 
 /// Where a client's last sync left off, as the daemon handed it out.
-/// Opaque: keep it per daemon as it came and send it back unchanged
-/// ([`Cursor::to_hex`] and [`Cursor::from_hex`] store it as text).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Cursor(pub [u8; CURSOR_LEN]);
+/// Opaque: keep it per daemon as it came and send it back unchanged. To
+/// store it, keep its text ([`Display`](fmt::Display) or
+/// [`Cursor::to_hex`]: 80 lowercase hex digits, read back with
+/// [`str::parse`] or [`Cursor::from_hex`]) or its bytes
+/// ([`Cursor::as_bytes`], [`Cursor::from_bytes`]).
+///
+/// ```
+/// use bedside_proto::changes::Cursor;
+///
+/// let c = Cursor::from_bytes([7; 40]);
+/// let text = c.to_string();
+/// assert_eq!(text.len(), 80);
+/// assert_eq!(text.parse::<Cursor>().unwrap(), c);
+/// assert_eq!(Cursor::from_bytes(*c.as_bytes()), c);
+/// assert!("not a cursor".parse::<Cursor>().is_err());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Cursor([u8; CURSOR_LEN]);
 
 impl Default for Cursor {
     fn default() -> Self {
@@ -63,21 +77,30 @@ impl Cursor {
     /// No cursor: the first sync (every `from` is the oldest time kept).
     pub const NONE: Cursor = Cursor([0; CURSOR_LEN]);
 
+    /// The cursor of these bytes, as [`Cursor::as_bytes`] gave them (or
+    /// as a daemon reads them from a `y` frame).
+    pub const fn from_bytes(bytes: [u8; CURSOR_LEN]) -> Cursor {
+        Cursor(bytes)
+    }
+
+    /// Its bytes, as the `y` frame carries them.
+    pub const fn as_bytes(&self) -> &[u8; CURSOR_LEN] {
+        &self.0
+    }
+
     /// Whether this is [`Cursor::NONE`].
     pub fn is_none(&self) -> bool {
         *self == Cursor::NONE
     }
 
-    /// Lowercase hex, 80 digits.
+    /// Lowercase hex, 80 digits (what [`Display`](fmt::Display) writes).
     pub fn to_hex(&self) -> String {
-        let mut s = String::with_capacity(2 * CURSOR_LEN);
-        for b in self.0 {
-            let _ = write!(s, "{b:02x}");
-        }
-        s
+        self.to_string()
     }
 
-    /// From [`Cursor::to_hex`]'s text; None unless it is 80 hex digits.
+    /// From [`Cursor::to_hex`]'s text (surrounding white space ignored);
+    /// None unless it is 80 hex digits. [`str::parse`] does the same with
+    /// an error.
     pub fn from_hex(s: &str) -> Option<Cursor> {
         let s = s.trim().as_bytes();
         if s.len() != 2 * CURSOR_LEN {
@@ -91,6 +114,41 @@ impl Cursor {
         Some(Cursor(c))
     }
 }
+
+impl fmt::Display for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for b in self.0 {
+            write!(f, "{b:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for Cursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Cursor({self})")
+    }
+}
+
+impl std::str::FromStr for Cursor {
+    type Err = InvalidCursor;
+
+    fn from_str(s: &str) -> Result<Cursor, InvalidCursor> {
+        Cursor::from_hex(s).ok_or(InvalidCursor)
+    }
+}
+
+/// Text that is not a [`Cursor`] (not 80 hex digits), from [`str::parse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidCursor;
+
+impl fmt::Display for InvalidCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "not a change cursor (80 hex digits)")
+    }
+}
+
+impl std::error::Error for InvalidCursor {}
 
 /// The `y` frame: the cursor (40 bytes).
 pub fn encode_request(b: &mut Vec<u8>, c: &Cursor) {

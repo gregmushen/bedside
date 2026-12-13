@@ -82,7 +82,12 @@ pub mod err {
 
 // ------------------------------------------------------------------- mode
 
-/// `[api] auth`: who may use the TCP listeners.
+/// `[api] auth`: who may use the TCP listeners. Exhaustive on purpose: a
+/// new mode would change the handshake (a new protocol [`VERSION`]), and
+/// a match on the mode should then fail to build rather than let a client
+/// fall through to an unchecked arm.
+///
+/// [`VERSION`]: crate::VERSION
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// no authentication
@@ -184,8 +189,10 @@ pub fn parse_version_error(text: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
-/// A challenge (`A`) as a client reads it.
+/// A challenge (`A`) as a client reads it ([`parse_challenge`]). Later
+/// versions may add fields.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub struct Challenge {
     /// the daemon's protocol version; 3 for the challenge of a daemon of
     /// protocol 3 (bedside 0.3), which sent none

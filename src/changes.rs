@@ -226,14 +226,14 @@ impl Journal {
         for (i, f) in self.frontier.iter().enumerate() {
             c[16 + 8 * i..24 + 8 * i].copy_from_slice(&f.to_le_bytes());
         }
-        Cursor(c)
+        Cursor::from_bytes(c)
     }
 
     /// Per store, the earliest data time written since `c` was handed
     /// out; None when `c` is not one of this journal's (none, another
     /// daemon's, or of a journal that was lost).
     pub fn since(&self, c: &Cursor) -> Option<[i64; 3]> {
-        let u = |at: usize| u64::from_le_bytes(c.0[at..at + 8].try_into().expect("8 bytes"));
+        let u = |at: usize| u64::from_le_bytes(c.as_bytes()[at..at + 8].try_into().expect("8 bytes"));
         let (id, seq) = (u(0), u(8));
         if id != self.id || seq > self.next() {
             return None;
@@ -399,8 +399,9 @@ mod tests {
         assert_eq!(j.since(&Cursor::NONE), None);
         let other = mem().cursor();
         assert_eq!(j.since(&other), None);
-        let mut c = j.cursor();
-        c.0[8] = c.0[8].wrapping_add(1);
+        let mut b = *j.cursor().as_bytes();
+        b[8] = b[8].wrapping_add(1);
+        let c = Cursor::from_bytes(b);
         assert_eq!(j.since(&c), None, "a line number not reached yet");
     }
 

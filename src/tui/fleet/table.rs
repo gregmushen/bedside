@@ -145,7 +145,7 @@ pub(super) fn energy_of(info: &super::Info, interval_s: u32, r: &proto::RFrame, 
     let (mut j, mut cov) = (0.0, 0.0);
     for i in 0..r.nb as usize {
         let Some(wl) = plan.eval(|k| r.series[k].avg(i)) else { continue };
-        let n = r.series.iter().filter_map(|s| s.b.get(i)).map(|b| b.n).max().unwrap_or(0);
+        let n = r.series.iter().filter_map(|s| s.buckets.get(i)).map(|b| b.n).max().unwrap_or(0);
         if n <= 0 || !wl.w.is_finite() {
             continue;
         }
@@ -1385,16 +1385,11 @@ mod tests {
     /// in every bucket (each with `n` samples), and the tag.
     fn energy_answer(start: i64, step: u32, nb: usize, w: f64, n: i32) -> proto::RFrame {
         let bk = proto::Bucket { n, min: 0, avg: (w * 10.0) as i32, max: 0 };
-        proto::RFrame {
-            start,
-            step,
-            nb: nb as u32,
-            tier: "15m".into(),
-            series: vec![
-                proto::RSeries { name: "p.pkg".into(), scale: 10, b: vec![bk; nb] },
-                proto::RSeries { name: format!("{TAG}{start}"), scale: 1, b: vec![proto::Bucket { n: 0, min: 0, avg: 0, max: 0 }; nb] },
-            ],
-        }
+        let series = vec![
+            proto::RSeries::new("p.pkg", 10, vec![bk; nb]),
+            proto::RSeries::new(format!("{TAG}{start}"), 1, vec![proto::Bucket { n: 0, min: 0, avg: 0, max: 0 }; nb]),
+        ];
+        proto::RFrame::new(start, step, nb as u32, "15m", series)
     }
 
     #[test]

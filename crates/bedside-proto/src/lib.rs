@@ -40,6 +40,18 @@
 //! here". This crate's own version follows bedside's: it is released with
 //! each bedside version, and its API may change between minor versions
 //! until 1.0. docs/PROTOCOL.md, "Versions", has the details.
+//!
+//! # Compatibility of the types
+//!
+//! The decoded answers (such as [`events::Event`], [`alerts::Alert`],
+//! [`listening::Listener`], [`RFrame`]) and the request structs that may
+//! grow ([`Subscribe`], [`usage::AgentsRequest`]) are `#[non_exhaustive]`:
+//! a later version may add fields and variants without breaking a build.
+//! Match their enums with a `_` arm, and build them with their
+//! constructors (`new`) or from `Default`, setting the fields. The wire's
+//! fixed values ([`Bucket`], [`LiveTime`]) and the encoder's inputs
+//! ([`QueryResult`], [`Agg`]) are plain structs. [`changes::Cursor`] is
+//! opaque.
 #![warn(missing_docs)]
 
 pub mod alerts;
@@ -54,6 +66,11 @@ pub mod query;
 pub mod series;
 pub mod storage;
 pub mod usage;
+
+/// The README's example, compiled as a doctest.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -288,6 +305,14 @@ fn write_result_head(b: &mut Vec<u8>, res: &QueryResult) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TooLarge;
 
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(err::TOO_LARGE)
+    }
+}
+
+impl std::error::Error for TooLarge {}
+
 /// Answer a query (`c`, `k`): a `C` frame. Each series is str16 name (the
 /// request's raw bytes when given, so a name that is not UTF-8 is echoed
 /// back), u32 scale (0 goes out as 1), u32 len, then `len` bytes: for each
@@ -341,7 +366,9 @@ pub fn encode_history(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>)
 
 /// One bucket of a history answer. Values are stored integers (real value
 /// = value / the series' scale); all three are [`NONE`] where `n` is 0.
-#[derive(Clone, Copy, Debug)]
+/// The wire format's fixed four numbers: [`RSeries::bucket`] reads one
+/// in real units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Bucket {
     /// raw samples in the bucket
     pub n: i32,
@@ -363,28 +390,35 @@ impl Bucket {
     }
 }
 
-/// One series of a history answer.
-#[derive(Debug)]
+/// One series of a history answer. Later versions may add fields: build
+/// one with [`RSeries::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RSeries {
     /// the series name (docs/PROTOCOL.md, "Series")
     pub name: String,
     /// stored = real × scale
     pub scale: u32,
-    /// `nb` buckets
-    pub b: Vec<Bucket>,
+    /// the answer's `nb` buckets, stored integers
+    pub buckets: Vec<Bucket>,
 }
 
 impl RSeries {
+    /// A series of these buckets (stored integers; real = stored / `scale`).
+    pub fn new(name: impl Into<String>, scale: u32, buckets: Vec<Bucket>) -> RSeries {
+        RSeries { name: name.into(), scale, buckets }
+    }
+
     /// Real value of bucket i's average, if it has data.
     pub fn avg(&self, i: usize) -> Option<f64> {
-        let bk = self.b.get(i)?;
+        let bk = self.buckets.get(i)?;
         if bk.n <= 0 { None } else { Some(bk.avg as f64 / self.scale.max(1) as f64) }
     }
 
     /// Bucket i in real units (each value divided by the scale), if it has
     /// data: how many samples, their smallest, mean and largest value.
     pub fn bucket(&self, i: usize) -> Option<BucketStats> {
-        let bk = self.b.get(i)?;
+        let bk = self.buckets.get(i)?;
         if bk.n <= 0 {
             return None;
         }
@@ -443,8 +477,10 @@ pub fn unix_secs(t: SystemTime) -> i64 {
     }
 }
 
-/// A decoded history answer (`C`).
-#[derive(Debug)]
+/// A decoded history answer (`C`). Later versions may add fields: build
+/// one with [`RFrame::new`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct RFrame {
     /// start of the first bucket, Unix seconds
     pub start: i64,
@@ -459,6 +495,13 @@ pub struct RFrame {
 }
 
 impl RFrame {
+    /// An answer of `nb` buckets of `step` seconds from `start` (Unix
+    /// seconds), from storage tier `tier`; each series should hold `nb`
+    /// buckets.
+    pub fn new(start: i64, step: u32, nb: u32, tier: impl Into<String>, series: Vec<RSeries>) -> RFrame {
+        RFrame { start, step, nb, tier: tier.into(), series }
+    }
+
     /// The series named `name`.
     pub fn find(&self, name: &str) -> Option<&RSeries> {
         self.series.iter().find(|s| s.name == name)
@@ -506,7 +549,7 @@ impl RFrame {
         let series = res
             .series
             .iter()
-            .map(|s| RSeries { name: s.name.clone(), scale: if s.scale == 0 { 1 } else { s.scale }, b: s.aggs.iter().map(Bucket::of).collect() })
+            .map(|s| RSeries { name: s.name.clone(), scale: if s.scale == 0 { 1 } else { s.scale }, buckets: s.aggs.iter().map(Bucket::of).collect() })
             .collect();
         RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
     }
@@ -563,7 +606,7 @@ pub fn decode_history(payload: &[u8]) -> Result<RFrame, Corrupt> {
         if br.rest() != 0 {
             return Err(Corrupt);
         }
-        series.push(RSeries { name, scale, b });
+        series.push(RSeries { name, scale, buckets: b });
     }
     Ok(RFrame { start, step, nb, tier, series })
 }
@@ -609,7 +652,9 @@ pub fn decode_jobs(payload: &[u8]) -> Result<(i64, u8), Corrupt> {
 // ---------------------------------------------------------------- live samples
 
 /// A decoded `D` frame: the series of the `L` frames that follow it.
+/// Later versions may add fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Directory {
     /// changes whenever the directory does (it only grows while a daemon runs)
     pub generation: u32,
@@ -644,7 +689,7 @@ pub const SUBSCRIBE_EVENTS: u8 = 1;
 /// ```
 /// use bedside_proto::{SUBSCRIBE_EVENTS, Subscribe};
 ///
-/// let s = Subscribe { flags: SUBSCRIBE_EVENTS };
+/// let s = Subscribe::new(SUBSCRIBE_EVENTS);
 /// let mut b = Vec::new();
 /// s.encode(&mut b);
 /// assert_eq!(b, [2, 0, 0, 0, b's', 1]);
@@ -655,13 +700,22 @@ pub const SUBSCRIBE_EVENTS: u8 = 1;
 /// assert_eq!(Subscribe::decode(&[]).unwrap(), Subscribe::default());
 /// assert!(Subscribe::decode(&[2]).is_err() && Subscribe::decode(&[1, 0]).is_err());
 /// ```
+///
+/// Later versions may add fields: build one with [`Subscribe::new`] or
+/// [`Subscribe::default`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Subscribe {
     /// `SUBSCRIBE_*` flags
     pub flags: u8,
 }
 
 impl Subscribe {
+    /// A request with these `SUBSCRIBE_*` flags (0: live samples only).
+    pub fn new(flags: u8) -> Subscribe {
+        Subscribe { flags }
+    }
+
     /// The `s` frame.
     pub fn encode(&self, b: &mut Vec<u8>) {
         let at = begin(b, req::SUBSCRIBE);
@@ -793,9 +847,9 @@ pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
 /// from the socket or the TCP port, so extreme times must not overflow, and
 /// the answer must fit in one frame rather than allocate without bound.
 /// The CLI applies the same rule when it reads the data files itself.
-pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
+pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), QueryError> {
     if !sane_time(start) || !sane_time(stop) || stop <= start {
-        return Err("BadRange");
+        return Err(QueryError::BadRange);
     }
     let span = (stop - start) as u64;
     let step = step.max(1) as u64;
@@ -803,7 +857,7 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     // refuse an answer of more than MAX_BUCKETS
     let nb = span.div_ceil(step);
     if nb > MAX_BUCKETS {
-        return Err("BadRange");
+        return Err(QueryError::BadRange);
     }
     // the answer reckoned at 16 bytes a bucket (packed buckets take a few
     // each): type, start, step, nb, tier, count, then per series its name,
@@ -813,10 +867,39 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
         size += 2 + nm.as_ref().len() as u64 + 4 + nb * 16;
     }
     if size > MAX_FRAME as u64 {
-        return Err("TooLarge");
+        return Err(QueryError::TooLarge);
     }
     Ok(())
 }
+
+/// Why [`check_query`] refused a query: what the daemon answers it with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum QueryError {
+    /// `end <= start`, a time outside ±[`SANE_TIME`], or over
+    /// [`MAX_BUCKETS`] buckets ([`err::BAD_RANGE`])
+    BadRange,
+    /// the answer could exceed [`MAX_FRAME`] ([`err::TOO_LARGE`])
+    TooLarge,
+}
+
+impl QueryError {
+    /// The error name a daemon sends for it in an `E` frame ([`err`]).
+    pub fn name(self) -> &'static str {
+        match self {
+            QueryError::BadRange => err::BAD_RANGE,
+            QueryError::TooLarge => err::TOO_LARGE,
+        }
+    }
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::error::Error for QueryError {}
 
 #[cfg(test)]
 mod tests {
@@ -898,7 +981,7 @@ mod tests {
     type Plain = Vec<(String, u32, Vec<(i32, i32, i32, i32)>)>;
 
     fn buckets(f: &RFrame) -> Plain {
-        f.series.iter().map(|s| (s.name.clone(), s.scale, s.b.iter().map(|b| (b.n, b.min, b.avg, b.max)).collect())).collect()
+        f.series.iter().map(|s| (s.name.clone(), s.scale, s.buckets.iter().map(|b| (b.n, b.min, b.avg, b.max)).collect())).collect()
     }
 
     fn plain(res: &QueryResult) -> Plain {
@@ -927,7 +1010,7 @@ mod tests {
         let f = decode_history(&c[5..]).unwrap();
         assert_eq!((f.start, f.step, f.nb, f.tier.as_str()), (1000, 10, 20, "raw"));
         assert_eq!(buckets(&f), plain(&res));
-        assert_eq!(f.find("cpu").unwrap().b[2].avg, 7);
+        assert_eq!(f.find("cpu").unwrap().buckets[2].avg, 7);
     }
 
     /// An answer that would pass the frame limit is refused, not cut:
@@ -1008,7 +1091,7 @@ mod tests {
         assert!(check_query(0, nb as i64, 1, &names).is_ok());
         let ok = decode_history(&frame(5, nb)).unwrap();
         assert_eq!(ok.series.len(), 5);
-        assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
+        assert!(ok.series.iter().all(|s| s.buckets.len() == nb as usize && s.buckets.iter().all(|b| b.n == 0)));
         // no series and a bucket count of 4e9 (23 bytes from a hostile
         // daemon): clients loop over 0..nb, so it must not decode
         assert!(decode_history(&frame(0, u32::MAX)).is_err());
@@ -1052,7 +1135,7 @@ mod tests {
             if let Ok(f) = decode_history(&p) {
                 decoded += 1;
                 assert!(f.nb as u64 <= MAX_BUCKETS);
-                assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                assert!(f.series.iter().all(|s| s.buckets.len() == f.nb as usize));
                 assert!(f.series.len() as u64 * f.nb as u64 <= MAX_FRAME as u64 / 16);
             }
         }

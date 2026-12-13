@@ -167,11 +167,6 @@
 //! directories bedside is installed in on the `PATH`, which a
 //! non-interactive shell does not have.
 //!
-//! # Tests
-//!
-//! The `testing` feature adds `testing::FakeDaemon`: a client connected
-//! to a fake daemon that a test drives frame by frame.
-//!
 //! # Layers
 //!
 //! [`Client`] covers the common requests on a blocking connection. Under
@@ -191,7 +186,28 @@
 //! which side to upgrade. Within a protocol version a daemon only adds
 //! (info keys, series, fields of text and JSON answers), and this crate
 //! ignores what it does not know (docs/PROTOCOL.md, "Versions").
+//!
+//! # Features
+//!
+//! - `remote` (on by default): TCP connections to other hosts
+//!   (`host[:port]`, [`Addr::Tcp`]) and tokens, with the encrypted session
+//!   a token sets up ([`secure`]). Without it the crate reaches the local
+//!   daemon and a command such as `ssh HOST bedside connect --stdio`
+//!   only, and depends on `libc` (Unix) and `bedside-proto` alone.
+//! - `testing`: [`testing::FakeDaemon`], a fake daemon on a socket pair
+//!   for the tests of programs that use this crate.
+//!
+//! # Compatibility of the types
+//!
+//! The answers' types (such as [`Event`], [`Job`], [`Listener`],
+//! [`Process`], [`RFrame`]) and the error enums are `#[non_exhaustive]`:
+//! a later version may add fields and variants without breaking a build.
+//! Match them with a `_` arm, and build the few a program makes itself
+//! with their constructors (`new`) or from `Default`, setting the fields.
+//! Opaque values such as [`Cursor`] keep their bytes private; store one as
+//! its text ([`Cursor::to_hex`], [`str::parse`]).
 #![warn(missing_docs)]
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod addr;
 pub mod auth;
@@ -207,8 +223,14 @@ pub mod view;
 #[cfg(windows)]
 mod win;
 
+/// The README's examples, compiled as doctests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
 pub use addr::Addr;
 pub use bedside_proto as proto;
+pub use bedside_proto::alerts::{Alert, Alerts};
 pub use bedside_proto::changes::{Changes, Cursor};
 pub use bedside_proto::events::{AgentDetails, AgentSession, Event, EventKind, Job};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
@@ -244,7 +266,7 @@ pub const MAX_EVENTS: usize = 4096;
 
 /// The frame of a history request, checked as [`Client::history`] says.
 fn history_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<u8>, ConnError> {
-    proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
+    proto::check_query(start, end, step, names).map_err(ServerError::from)?;
     if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
         return Err(ServerError::TooLarge.into());
     }
@@ -737,7 +759,7 @@ impl Client {
     /// # }
     /// ```
     pub fn subscribe_events(self) -> Result<Subscription, ConnError> {
-        self.subscribe_with(proto::Subscribe { flags: proto::SUBSCRIBE_EVENTS })
+        self.subscribe_with(proto::Subscribe::new(proto::SUBSCRIBE_EVENTS))
     }
 
     /// Subscribe with the request `sub` ([`Client::subscribe`],
@@ -879,7 +901,7 @@ impl Subscription {
             }
         }
         if lost > 0 {
-            self.events.push_back(Event { t_ms, kind: EventKind::Resync { dropped: lost } });
+            self.events.push_back(Event::new(t_ms, EventKind::Resync { dropped: lost }));
         }
         self.events.extend(new);
     }
@@ -1436,7 +1458,9 @@ mod tests {
     }
 
     fn job(lease: &str) -> EventKind {
-        EventKind::JobStarted(Job { lease: lease.into(), ..Job::default() })
+        let mut j = Job::default();
+        j.lease = lease.into();
+        EventKind::JobStarted(j)
     }
 
     /// `subscribe_events` asks for events; they come between the samples

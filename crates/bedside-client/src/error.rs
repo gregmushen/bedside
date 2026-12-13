@@ -344,6 +344,13 @@ impl fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
+impl From<bedside_proto::QueryError> for ServerError {
+    /// The error a daemon would answer the query with.
+    fn from(e: bedside_proto::QueryError) -> ServerError {
+        ServerError::from_name(e.name())
+    }
+}
+
 /// Why authentication failed. It displays as a message for the user;
 /// [`AuthError::Key`] says the token could not be used, and the
 /// [`KeyError`], its source, says why.

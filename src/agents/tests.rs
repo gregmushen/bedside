@@ -1602,12 +1602,7 @@ fn an_older_store_converts_once_from_the_logs() {
     let cfg = crate::config::Config { data_dir: st.data.clone(), ..Default::default() };
     assert!(backfill::logical_state(&cfg, &dir, true).is_err(), "backfill leaves it to the daemon");
     // without a daemon its rows are read as they are: approximate days
-    let req = crate::proto::usage::AgentsRequest {
-        since: now - 30 * 86400,
-        by: crate::proto::usage::BY_KIND,
-        ranges: vec![(now - 30 * 86400, now)],
-        ..Default::default()
-    };
+    let req = crate::proto::usage::AgentsRequest::new(now - 30 * 86400, 0, 0).with_ranges(crate::proto::usage::BY_KIND, vec![(now - 30 * 86400, now)]);
     let js = offline_answer(&st.data, now, &req);
     assert!(js.contains("\"approx\":true") && js.contains("\"kind\":\"pi\"") && js.contains("\"day\""), "{js}");
     drop(tr);
@@ -2691,7 +2686,7 @@ fn the_journal_replays_and_survives_crashes() {
     append(&cl, &claude_line(t + 86410, "late", 2));
     tr.pass(t + 86410);
     tr.save(t + 86410);
-    let js = offline_answer(&st.data, t + 86410, &crate::proto::usage::AgentsRequest { since: t - 86400, ..Default::default() });
+    let js = offline_answer(&st.data, t + 86410, &crate::proto::usage::AgentsRequest::new(t - 86400, 0, 0));
     let days = json::parse(&js).unwrap();
     let out: f64 = days.get("days").and_then(json::Value::as_arr).unwrap().iter().filter_map(|d| d.num_of("out")).sum();
     // (the state, journal and days files: from the local day of `since`)

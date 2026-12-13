@@ -409,7 +409,7 @@ fn probe(sub: &mut bedside_client::Subscription, floor: i64, to: i64, p: &mut Pu
     let start = floor.div_euclid(86400) * 86400;
     let f = sub.history_with_timeout(start, to, 86400, &PROBE, Some(REQ_TIMEOUT)).map_err(|e| why(&e))?;
     p.requests += 1;
-    let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.b.get(i).is_some_and(|b| b.n > 0)));
+    let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)));
     Ok(first.map(|i| (start + i as i64 * 86400).max(floor).div_euclid(900) * 900))
 }
 
@@ -436,7 +436,7 @@ fn pull_span(
     for batch in names.chunks(per) {
         let f = sub.history_with_timeout(from, to, tier.interval, batch, Some(REQ_TIMEOUT)).map_err(|e| why(&e))?;
         p.requests += 1;
-        p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.b.len() as u64).sum::<u64>();
+        p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.buckets.len() as u64).sum::<u64>();
         // a 1-minute pull answered from the host's 15-minute tier (older
         // than its own 1-minute retention) would put a quarter hour into
         // one minute: the 15-minute pull has it
@@ -445,8 +445,11 @@ fn pull_span(
             _ => f.tier != "job",
         };
         if ok && f.step == tier.interval && f.start == from {
-            let pulled: Vec<store::Pulled> =
-                f.series.iter().map(|s| store::Pulled { name: s.name.as_str(), scale: s.scale, first, b: &s.b[..s.b.len().min(nb as usize)] }).collect();
+            let pulled: Vec<store::Pulled> = f
+                .series
+                .iter()
+                .map(|s| store::Pulled { name: s.name.as_str(), scale: s.scale, first, b: &s.buckets[..s.buckets.len().min(nb as usize)] })
+                .collect();
             p.buckets += pulled.iter().map(|x| x.b.iter().filter(|b| b.n > 0).count() as u64).sum::<u64>();
             store::merge_pulled(scratch, dir, tier, cstart, &pulled).map_err(|e| format!("{}: {e}", dir.display()))?;
         }

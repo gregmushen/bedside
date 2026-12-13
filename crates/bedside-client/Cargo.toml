@@ -34,9 +34,10 @@ snow = { workspace = true, optional = true }
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
-# docs.rs shows testing::FakeDaemon too
+# docs.rs shows testing::FakeDaemon too, and which items need a feature
 [package.metadata.docs.rs]
 features = ["testing"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [[example]]
 name = "remote_viewer"

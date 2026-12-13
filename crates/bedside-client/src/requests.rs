@@ -109,7 +109,7 @@ impl AgentsRequest {
     /// The request as the frame carries it ([`proto::usage::AgentsRequest`]).
     pub fn request(&self) -> proto::usage::AgentsRequest {
         let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
-        proto::usage::AgentsRequest { since: self.since, flags: self.flags, days, by: self.by, ranges: self.ranges.clone() }
+        proto::usage::AgentsRequest::new(self.since, self.flags, days).with_ranges(self.by, self.ranges.clone())
     }
 
     /// The request frame.
@@ -434,12 +434,7 @@ mod tests {
         assert_eq!(AgentsRequest::new().frame(), b);
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
-        let q = proto::usage::AgentsRequest {
-            since: 1_800_000_000,
-            flags: proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED,
-            days: 90,
-            ..Default::default()
-        };
+        let q = proto::usage::AgentsRequest::new(1_800_000_000, proto::AGENTS_NO_DETAILS | proto::AGENTS_PERIODS | proto::AGENTS_SKIP_CACHED, 90);
         assert_eq!(r.request(), q);
         assert_eq!(proto::usage::decode(&r.frame()[5..]).unwrap(), q);
         let r = AgentsRequest::new().skip_input().skip_output();
@@ -531,7 +526,7 @@ mod tests {
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         let mut ans = Changes::default();
         ans.t = 1_800_000_000;
-        ans.cursor.0[0] = 1;
+        ans.cursor = proto::changes::Cursor::from_bytes([1; proto::changes::CURSOR_LEN]);
         ans.history_from = Some(1_799_990_000);
         ans.history_oldest = [Some(1_799_000_000), None, None];
         let mut text = String::new();
@@ -544,7 +539,7 @@ mod tests {
         assert_eq!(d.request().unwrap().0, proto::req::SUBSCRIBE);
         d.frame(resp::CHANGES, text.as_bytes()).unwrap();
         assert_eq!(s.changes(&ans.cursor).unwrap().cursor, ans.cursor);
-        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.0.to_vec()));
+        assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.as_bytes().to_vec()));
     }
 
     #[test]

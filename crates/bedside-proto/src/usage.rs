@@ -16,7 +16,7 @@
 //! ```
 //! use bedside_proto::usage::{self, AgentsRequest};
 //!
-//! let r = AgentsRequest { by: usage::BY_KIND, ranges: vec![(1_800_000_000, 1_800_086_400)], ..Default::default() };
+//! let r = AgentsRequest::new(0, 0, 0).with_ranges(usage::BY_KIND, vec![(1_800_000_000, 1_800_086_400)]);
 //! let mut b = Vec::new();
 //! usage::encode(&mut b, &r);
 //! assert_eq!(usage::decode(&b[5..]).unwrap(), r);
@@ -38,8 +38,12 @@ pub const MAX_RANGES: usize = 4096;
 /// a daemon answers `E` `Corrupt` to more.
 pub const MAX_SPAN: i64 = 2 * MAX_RANGES as i64 * 86400;
 
-/// A `g` request.
+/// A `g` request as the frame carries it. Later versions may add fields:
+/// build one with [`AgentsRequest::new`] (or from
+/// [`AgentsRequest::default`], setting the fields), or use bedside-client's
+/// `AgentsRequest` builder.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AgentsRequest {
     /// per-day rows (`days`) from the daemon's local day of this time on
     /// (0: none)
@@ -53,6 +57,22 @@ pub struct AgentsRequest {
     /// `[from, to)` UTC instants to sum the usage over, at most
     /// [`MAX_RANGES`] (none: no `ranges` in the answer)
     pub ranges: Vec<(i64, i64)>,
+}
+
+impl AgentsRequest {
+    /// Per-day rows from `since` (0: none), `flags` (`AGENTS_*`) and, with
+    /// `AGENTS_PERIODS`, a period of the last `days` days (0: none); no
+    /// ranges.
+    pub fn new(since: i64, flags: u8, days: u16) -> AgentsRequest {
+        AgentsRequest { since, flags, days, ..AgentsRequest::default() }
+    }
+
+    /// The same with `ranges`, their rows by `by` ([`BY_KIND`] or [`BY_KEY`]).
+    pub fn with_ranges(mut self, by: u8, ranges: Vec<(i64, i64)>) -> AgentsRequest {
+        self.by = by;
+        self.ranges = ranges;
+        self
+    }
 }
 
 /// The `g` frame of `r` (at most [`MAX_RANGES`] of its ranges).

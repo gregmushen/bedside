@@ -283,7 +283,7 @@ pub type Row = (i64, Vec<Option<f64>>);
 pub fn rows_of(f: &RFrame) -> Vec<Row> {
     let mut out = Vec::new();
     for i in 0..f.nb as usize {
-        if !f.series.iter().any(|s| s.b.get(i).is_some_and(|b| b.n > 0)) {
+        if !f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)) {
             continue;
         }
         let vals: Vec<Option<f64>> = f.series.iter().map(|s| s.avg(i)).collect();
@@ -313,7 +313,7 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Vec<R
     if rows.len() < n {
         let from = end - LOOK_BACK;
         let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
-        let has = |i: usize| f.series[0].b[i].n > 0;
+        let has = |i: usize| f.series[0].buckets[i].n > 0;
         if let Some(i) = (0..f.nb as usize).rev().find(|&i| has(i)) {
             let last = f.start + (i as i64 + 1) * 60;
             // no point looking back past the first minute with data

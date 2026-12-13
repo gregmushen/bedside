@@ -96,7 +96,7 @@ pub fn frames(data: &[u8]) {
             }
             resp::COMPACT => {
                 if let Ok(f) = proto::decode_history(p) {
-                    assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                    assert!(f.series.iter().all(|s| s.buckets.len() == f.nb as usize));
                     for i in 0..f.nb as usize {
                         let at = f.at(i);
                         for s in &f.series {
@@ -159,7 +159,7 @@ pub fn frames(data: &[u8]) {
             let mut c = bedside_client::Client::from_conn(cn);
             c.set_timeout(t);
             if let Ok(f) = c.history(BASE, BASE + 3600, 60, &["cpu", "mem.used"]) {
-                assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                assert!(f.series.iter().all(|s| s.buckets.len() == f.nb as usize));
             }
         }
         2 => {
@@ -248,7 +248,7 @@ pub fn query(data: &[u8]) {
             assert_eq!((f.start, f.step, f.nb, f.series.len()), (want.start, want.step, want.nb, want.series.len()));
             for (got, want) in f.series.iter().zip(&want.series) {
                 assert_eq!(got.name, want.name);
-                for (x, y) in got.b.iter().zip(&want.b) {
+                for (x, y) in got.buckets.iter().zip(&want.buckets) {
                     assert_eq!((x.n, x.min, x.avg, x.max), (y.n, y.min, y.avg, y.max), "series {}", got.name);
                 }
             }
@@ -772,28 +772,23 @@ mod seeds {
             l.pid = Some(9);
             l.name = "mdns".into();
             l.args = Some("mdns -v".into());
-            let a = AgentSession {
-                id: 2,
-                kind: "codex".into(),
-                state: "idle".into(),
-                pid: 77,
-                details: Some(AgentDetails { session: "s-1".into(), cwd: "/w".into(), ..AgentDetails::default() }),
-                ..AgentSession::default()
-            };
-            let al = proto::alerts::Alert {
-                rule: "busy".into(),
-                subject: "cpu".into(),
-                since: BASE,
-                value: Some(99.5),
-                msg: "cpu 99.5 > 90".into(),
-                ..Default::default()
-            };
+            let mut details = AgentDetails::default();
+            (details.session, details.cwd) = ("s-1".into(), "/w".into());
+            let mut a = AgentSession::default();
+            (a.id, a.kind, a.state, a.pid, a.details) = (2, "codex".into(), "idle".into(), 77, Some(details));
+            let mut no_details = a.clone();
+            no_details.details = None;
+            let mut al = proto::alerts::Alert::default();
+            (al.rule, al.subject, al.since, al.value) = ("busy".into(), "cpu".into(), BASE, Some(99.5));
+            al.msg = "cpu 99.5 > 90".into();
+            let mut job = Job::default();
+            (job.lease, job.label, job.start, job.end) = ("L3".into(), "test".into(), BASE, Some(BASE + 60));
             let mut text = String::new();
             proto::events::write_header(&mut text, BASE * 1000 + 250);
             for k in [
-                EventKind::AgentStarted(a.clone()),
-                EventKind::AgentWaiting(AgentSession { details: None, ..a }),
-                EventKind::JobEnded(Job { lease: "L3".into(), label: "test".into(), start: BASE, end: Some(BASE + 60), ..Job::default() }),
+                EventKind::AgentStarted(a),
+                EventKind::AgentWaiting(no_details),
+                EventKind::JobEnded(job),
                 EventKind::ListenerOpened(l),
                 EventKind::AlertFired(al),
                 EventKind::Resync { dropped: 3 },
@@ -837,7 +832,7 @@ mod seeds {
     fn changes_answer() -> Vec<u8> {
         let mut c = proto::changes::Changes::default();
         c.t = BASE;
-        c.cursor.0[0] = 1;
+        c.cursor = proto::changes::Cursor::from_bytes([1; proto::changes::CURSOR_LEN]);
         c.history_from = Some(BASE - 3600);
         c.history_oldest = [Some(BASE - 86400), Some(BASE - 30 * 86400), None];
         c.agents = Some(proto::changes::Span::new(Some(BASE - 7200), Some(BASE - 90 * 86400)));
@@ -857,7 +852,7 @@ mod seeds {
         drop(j);
         let file = std::fs::read(&path).expect("journal");
         let mut y = Vec::new();
-        proto::changes::encode_request(&mut y, &proto::changes::Cursor([7; proto::changes::CURSOR_LEN]));
+        proto::changes::encode_request(&mut y, &proto::changes::Cursor::from_bytes([7; proto::changes::CURSOR_LEN]));
         vec![
             file.clone(),
             b"bedside changes 1\nid 00000000000000ff\nbase 9000\nfloor h 1796000000\nfloor j 1\nh 1796724000\na 1796720000\n".to_vec(),

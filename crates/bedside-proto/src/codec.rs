@@ -105,12 +105,10 @@ impl Put for Vec<u8> {
 // ---------------------------------------------------------------- reading
 
 /// Bounds-checked reader over a byte slice.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Reader<'a> {
-    /// The bytes read.
-    pub data: &'a [u8],
-    /// The offset of the next byte to read.
-    pub pos: usize,
+    data: &'a [u8],
+    pos: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -118,6 +116,11 @@ impl<'a> Reader<'a> {
     #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Reader { data, pos: 0 }
+    }
+    /// The offset of the next byte to read (bytes read so far).
+    #[inline]
+    pub fn pos(&self) -> usize {
+        self.pos
     }
     /// Bytes left to read.
     #[inline]

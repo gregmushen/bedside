@@ -64,7 +64,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let ranged = !live && view.zone().is_some();
     let mut text = if ranged {
         use crate::proto::usage;
-        let req = usage::AgentsRequest { flags, by: usage::BY_KEY, ranges: crate::agentzone::day_ranges(&zone, since_t, sys::now()), ..Default::default() };
+        let req = usage::AgentsRequest::new(0, flags, 0).with_ranges(usage::BY_KEY, crate::agentzone::day_ranges(&zone, since_t, sys::now()));
         src.agents_request(&req)?
     } else {
         src.agents_json(if live { 0 } else { since_t }, flags)?

@@ -127,9 +127,8 @@ for it, this crate `MAX_EVENTS`); it then asks for the state again.
 
 `Client::listening()` (and `Subscription::listening()`) lists the host's
 listening TCP and UDP sockets with the process holding each (pid, name,
-parent, and the command line over the local socket), .
-`listening_report()` gives the
-same list with whether the daemon could look into every process
+parent, and the command line over the local socket).
+`listening_report()` gives the same list with whether the daemon could look into every process
 (`Listening::complete`); `listening_report_with_timeout()` waits as long
 as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
 adds those environment variables of each process (`Listener::env`), for
@@ -263,6 +262,15 @@ which a client ignores until it knows them
 ([docs/PROTOCOL.md, "Versions"](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#versions)).
 A subscriber that sees the directory grow (a new GPU or filesystem) asks
 for the info again (`Subscription::info()`) to learn its names.
+
+So that a later version can add to an answer without breaking a build,
+the types of the answers (`Event`, `AgentSession`, `Job`, `Alert`,
+`Listener`, `Process`, `RFrame`, `Changes`, ...) and the error enums are
+`#[non_exhaustive]`: match their enums with a `_` arm, and build the few
+a program makes itself (in its tests, say) with their `new` or from
+`Default`, setting the fields. The change cursor (`Cursor`) is opaque:
+store it as its text (`cursor.to_string()`, read back with `parse()`) or
+its bytes (`as_bytes()`, `Cursor::from_bytes`).
 
 ## License
 

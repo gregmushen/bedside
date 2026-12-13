@@ -31,7 +31,7 @@ history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
 `decode_live` reads an `L` frame: the values and the sample's time to
 the millisecond (`LiveTime`). The requests with a payload have encoders
-that write every field: `encode_query`, `encode_jobs`, `AgentsQuery`,
+that write every field: `encode_query`, `encode_jobs`, `Subscribe`, `usage::AgentsRequest`,
 `procs::encode_request_pids`, `listening::encode_request`.
 The text answers have parsers and writers too: `alerts` (`w` → `W`:
 `alerts::parse`, `alerts::write_line`), `listening` (`t` → `T`, the
@@ -57,6 +57,14 @@ client stops at a challenge of another version (docs/PROTOCOL.md,
 "Versions"). Within a protocol version daemons only add (info keys,
 series, fields of text and JSON answers): a client ignores what it does
 not know.
+
+The decoded answers (`events::Event`, `alerts::Alert`,
+`listening::Listener`, `RFrame`, ...) and the requests that may grow
+(`Subscribe`, `usage::AgentsRequest`) are `#[non_exhaustive]`, so that a
+later version can add fields and variants without breaking a build:
+build them with their `new` or from `Default`, setting the fields. The
+wire's fixed values (`Bucket`, `LiveTime`) are plain structs, and
+`changes::Cursor` is opaque (`from_bytes`, `as_bytes`, or its text).
 
 ## License
 

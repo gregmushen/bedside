@@ -25,8 +25,14 @@
 //! ```
 //! use bedside_proto::alerts::{self, Alert, State};
 //!
-//! let a = Alert { state: State::Active, rule: "hot".into(), subject: "t.cpu".into(), since: 1_800_000_000,
-//!                 value: Some(91.0), limit: Some(90.0), op: ">".into(), msg: "t.cpu 91 > 90 for 5m".into(), ..Alert::default() };
+//! let mut a = Alert::default();
+//! a.state = State::Active;
+//! a.rule = "hot".into();
+//! a.subject = "t.cpu".into();
+//! a.since = 1_800_000_000;
+//! (a.value, a.limit) = (Some(91.0), Some(90.0));
+//! a.op = ">".into();
+//! a.msg = "t.cpu 91 > 90 for 5m".into();
 //! let mut text = String::from("t=1800000300\n");
 //! alerts::write_line(&mut text, &a);
 //! let got = alerts::parse(text.as_bytes());
@@ -37,8 +43,9 @@
 
 use std::fmt::Write as _;
 
-/// Whether an alert holds now.
+/// Whether an alert holds now. Later versions may add states.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum State {
     /// its condition holds (or has not yet held its clear condition long enough)
     #[default]
@@ -57,8 +64,10 @@ impl State {
     }
 }
 
-/// One alert.
+/// One alert. Later versions may add fields: build one from
+/// [`Alert::default`] and set the fields.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Alert {
     /// active or cleared
     pub state: State,
@@ -84,8 +93,9 @@ pub struct Alert {
     pub notified: bool,
 }
 
-/// A parsed `W` answer.
+/// A parsed `W` answer. Later versions may add fields.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
 pub struct Alerts {
     /// the daemon's time when it answered (0 when not sent)
     pub t: i64,

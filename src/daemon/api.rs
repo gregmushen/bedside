@@ -389,7 +389,7 @@ impl Daemon<'_> {
                     let len = r.u16le().map_err(|_| "Corrupt")? as usize;
                     raw.push(r.take(len).map_err(|_| "Corrupt")?);
                 }
-                check_query(start, stop, step, &raw)?;
+                check_query(start, stop, step, &raw).map_err(proto::QueryError::name)?;
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
                 if r.rest() != 0 {
                     return Err("Corrupt");
@@ -798,7 +798,7 @@ mod tests {
         let a_old = Some(crate::agents::bucket_of(now - 90 * 86400));
         assert_eq!(first.agents, Some(proto::changes::Span::new(a_old, a_old)));
         assert_eq!(first.jobs, Some(proto::changes::Span::new(None, None)));
-        assert!(decode_request(&first.cursor.0).is_ok());
+        assert!(decode_request(first.cursor.as_bytes()).is_ok());
         // a sample, a job that ends, usage of two hours ago read late
         let vals = vec![1; d.reg.count()];
         d.db.append(&mut d.reg, now, &vals).unwrap();
@@ -814,8 +814,9 @@ mod tests {
         let fourth = ask(&mut d, &mut c, &third.cursor);
         assert!(fourth.agents.unwrap().from.unwrap() >= now - 1, "{fourth:?}");
         // a cursor of another daemon
-        let mut alien = third.cursor;
-        alien.0[1] ^= 1;
+        let mut alien = *third.cursor.as_bytes();
+        alien[1] ^= 1;
+        let alien = Cursor::from_bytes(alien);
         assert!(ask(&mut d, &mut c, &alien).full);
         let (ty, p) = roundtrip(&mut d, 0, &mut c, &frame(req::CHANGES, &[0; 39]));
         assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]));
@@ -1016,7 +1017,7 @@ mod tests {
                 let ranges: Vec<(i64, i64)> = (0..4096).map(|k| (b + k * 900, b + (k + 1) * 900)).take_while(|r| r.0 < now).collect();
                 b = ranges.last().unwrap().1;
                 let mut f = Vec::new();
-                proto::usage::encode(&mut f, &proto::usage::AgentsRequest { by: proto::usage::BY_KEY, ranges, ..Default::default() });
+                proto::usage::encode(&mut f, &proto::usage::AgentsRequest::new(0, 0, 0).with_ranges(proto::usage::BY_KEY, ranges));
                 let (ty, p) = ask(d, c, t, &f);
                 assert_eq!(ty, resp::AGENTS, "{}", String::from_utf8_lossy(&p));
             }
@@ -1111,7 +1112,7 @@ mod tests {
         assert_eq!((r.nb, r.series.len()), (k.nb, k.series.len()));
         for (a, b) in r.series.iter().zip(&k.series) {
             assert_eq!((&a.name, a.scale), (&b.name, b.scale));
-            assert!(a.b.iter().zip(&b.b).all(|(x, y)| (x.n, x.min, x.avg, x.max) == (y.n, y.min, y.avg, y.max)));
+            assert!(a.buckets.iter().zip(&b.buckets).all(|(x, y)| (x.n, x.min, x.avg, x.max) == (y.n, y.min, y.avg, y.max)));
         }
         let mut long = b.clone();
         long[0] += 1;
@@ -1144,18 +1145,18 @@ mod tests {
     fn check_query_rejects_extreme_or_oversized_ranges() {
         let names = ["cpu", "mem.used"];
         assert!(check_query(1_800_000_000, 1_800_003_600, 1, &names).is_ok());
-        assert_eq!(check_query(i64::MIN, i64::MAX, 1, &names), Err("BadRange"));
-        assert_eq!(check_query(i64::MIN, 0, u32::MAX, &names), Err("BadRange"));
-        assert_eq!(check_query(0, i64::MAX, u32::MAX, &names), Err("BadRange"));
-        assert_eq!(check_query(5, 5, 1, &names), Err("BadRange"));
-        assert_eq!(check_query(0, 200_001, 1, &names), Err("BadRange"));
+        assert_eq!(check_query(i64::MIN, i64::MAX, 1, &names), Err(proto::QueryError::BadRange));
+        assert_eq!(check_query(i64::MIN, 0, u32::MAX, &names), Err(proto::QueryError::BadRange));
+        assert_eq!(check_query(0, i64::MAX, u32::MAX, &names), Err(proto::QueryError::BadRange));
+        assert_eq!(check_query(5, 5, 1, &names), Err(proto::QueryError::BadRange));
+        assert_eq!(check_query(0, 200_001, 1, &names), Err(proto::QueryError::BadRange));
         assert!(check_query(0, 200_000, 1, &names[..1]).is_ok());
         // the limit is on the rounded-up bucket count the answer holds
         assert!(check_query(0, 400_000, 2, &names[..1]).is_ok());
-        assert_eq!(check_query(0, 400_001, 2, &names[..1]), Err("BadRange"));
+        assert_eq!(check_query(0, 400_001, 2, &names[..1]), Err(proto::QueryError::BadRange));
         assert_eq!(crate::store::QueryResult::new(&["cpu"], 0, 400_001, 2, "raw").nb as u64, proto::MAX_BUCKETS + 1);
         let many = ["x"; 80];
-        assert_eq!(check_query(0, 200_000, 1, &many), Err("TooLarge"));
+        assert_eq!(check_query(0, 200_000, 1, &many), Err(proto::QueryError::TooLarge));
         assert!(check_query(0, 3600, 1, &many).is_ok());
     }
 
@@ -1947,7 +1948,7 @@ mod tests {
 
     fn subscribe_frame(flags: u8) -> Vec<u8> {
         let mut b = Vec::new();
-        proto::Subscribe { flags }.encode(&mut b);
+        proto::Subscribe::new(flags).encode(&mut b);
         b
     }
 
@@ -1955,51 +1956,40 @@ mod tests {
     /// a session's id, place and title, a command line, a waiting
     /// session's alert.
     fn every_kind() -> Vec<EventKind> {
-        let session = AgentSession {
-            id: 1,
-            kind: "claude".into(),
-            state: "working".into(),
-            pid: 4242,
-            model: "opus".into(),
-            start: 100,
-            last: 160,
-            details: Some(AgentDetails {
-                session: "5e55-secret-id".into(),
-                cwd: "/home/me/secret-project".into(),
-                repo: "/home/me/secret-project".into(),
-                branch: "secret-branch".into(),
-                title: "secret title".into(),
-                ..AgentDetails::default()
-            }),
+        let mut details = AgentDetails::default();
+        details.session = "5e55-secret-id".into();
+        details.cwd = "/home/me/secret-project".into();
+        details.repo = "/home/me/secret-project".into();
+        details.branch = "secret-branch".into();
+        details.title = "secret title".into();
+        let mut session = AgentSession::default();
+        (session.id, session.kind, session.state, session.pid) = (1, "claude".into(), "working".into(), 4242);
+        (session.model, session.start, session.last) = ("opus".into(), 100, 160);
+        session.details = Some(details);
+        let in_state = |state: &str| {
+            let mut s = session.clone();
+            s.state = state.into();
+            s
         };
         let mut l = proto::listening::Listener::new(proto::listening::Proto::Tcp, "127.0.0.1".parse().unwrap(), 8080);
         l.pid = Some(77);
         l.name = "srv".into();
         l.args = Some("srv --password secret-arg".into());
-        let alert = proto::alerts::Alert {
-            rule: "wait".into(),
-            subject: "agents.claude.5e55-sec".into(),
-            since: 150,
-            value: Some(120.0),
-            msg: "claude session in secret-project (secret title) waiting for input for 2m".into(),
-            ..Default::default()
-        };
-        let job = Job {
-            lease: "L9".into(),
-            label: "secret-label".into(),
-            unit: "secret-unit.service".into(),
-            agent: "secret-agent".into(),
-            repo: "/home/me/secret-repo".into(),
-            start: 100,
-            ..Job::default()
-        };
+        let mut alert = proto::alerts::Alert::default();
+        (alert.rule, alert.subject, alert.since, alert.value) = ("wait".into(), "agents.claude.5e55-sec".into(), 150, Some(120.0));
+        alert.msg = "claude session in secret-project (secret title) waiting for input for 2m".into();
+        let mut job = Job::default();
+        (job.lease, job.label, job.unit) = ("L9".into(), "secret-label".into(), "secret-unit.service".into());
+        (job.agent, job.repo, job.start) = ("secret-agent".into(), "/home/me/secret-repo".into(), 100);
+        let mut ended = job.clone();
+        ended.end = Some(200);
         let mut v = vec![
             EventKind::AgentStarted(session.clone()),
-            EventKind::AgentWaiting(AgentSession { state: "idle".into(), ..session.clone() }),
+            EventKind::AgentWaiting(in_state("idle")),
             EventKind::AgentWorking(session.clone()),
-            EventKind::AgentEnded(AgentSession { state: "recent".into(), ..session }),
-            EventKind::JobStarted(job.clone()),
-            EventKind::JobEnded(Job { end: Some(200), ..job }),
+            EventKind::AgentEnded(in_state("recent")),
+            EventKind::JobStarted(job),
+            EventKind::JobEnded(ended),
             EventKind::ListenerOpened(l.clone()),
             EventKind::ListenerClosed(l),
         ];
@@ -2007,7 +1997,9 @@ mod tests {
         // a place in one)
         if cfg!(feature = "alerts") {
             v.push(EventKind::AlertFired(alert.clone()));
-            v.push(EventKind::AlertCleared(proto::alerts::Alert { state: proto::alerts::State::Cleared, until: Some(170), ..alert }));
+            let mut cleared = alert;
+            (cleared.state, cleared.until) = (proto::alerts::State::Cleared, Some(170));
+            v.push(EventKind::AlertCleared(cleared));
         }
         v
     }
@@ -2211,7 +2203,13 @@ mod tests {
         let mut c = attach(&mut d);
         roundtrip(&mut d, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
         let big = |i: usize| -> Vec<EventKind> {
-            (0..16).map(|k| EventKind::JobStarted(Job { lease: format!("L{i}.{k}"), label: "x".repeat(1000), ..Job::default() })).collect()
+            (0..16)
+                .map(|k| {
+                    let mut j = Job::default();
+                    (j.lease, j.label) = (format!("L{i}.{k}"), "x".repeat(1000));
+                    EventKind::JobStarted(j)
+                })
+                .collect()
         };
         // ~16 KB a pass; nothing read: the output passes HOLD_OUT, then
         // the queue its bound
