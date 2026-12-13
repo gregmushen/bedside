@@ -2879,3 +2879,40 @@ fn a_cost_taken_back_from_earlier_buckets_reaches_the_journal() {
     assert_eq!(take_back_cost(&mut usage, 900, "m", "/r", 3.0), Some(0));
     assert_eq!(take_back_cost(&mut usage, 900, "x", "/r", 3.0), None);
 }
+
+/// The daemon's `G` answer read by bedside-proto's parser holds every
+/// member: written back by the crate's writer, it is the same JSON (live
+/// sessions with details and subagents, today, periods, days and ranges).
+#[test]
+fn the_crates_types_hold_the_whole_agents_answer() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(
+        &cl,
+        &(claude_line(local_at(1, 12, 0), "1", 20)
+            + &claude_line(now, "2", 30)
+            + r#"{"type":"ai-title","aiTitle":"Made-up title","sessionId":"sess-a"}"#
+            + "\n"),
+    );
+    let sub = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a/subagents/agent-x.jsonl");
+    append(&sub, &claude_line(now, "9", 11).replace("\"isSidechain\":false", "\"isSidechain\":true"));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let day = now - now.rem_euclid(86400);
+    for details in [true, false] {
+        for by in [crate::proto::usage::BY_KIND, crate::proto::usage::BY_KEY] {
+            let req = crate::proto::usage::AgentsRequest::new(now - 3 * 86400, crate::proto::AGENTS_PERIODS, 9)
+                .with_ranges(by, vec![(day, day + 86400), (day - 86400, day)]);
+            let mut o = String::new();
+            tr.write_answer(&mut o, now, details, &[], &req);
+            let a = crate::proto::agents::parse(o.as_bytes()).unwrap();
+            assert!(!a.live.is_empty() && !a.today.is_empty() && a.periods.len() == 5 && !a.days.is_empty() && a.ranges.len() == 2, "{o}");
+            assert_eq!(a.live[0].title.as_deref(), details.then_some("Made-up title"));
+            assert!(a.scan.is_some(), "{o}");
+            let mut back = String::new();
+            crate::proto::agents::write(&mut back, &a);
+            assert!(json::same_json(&json::parse(&o).unwrap(), &json::parse(&back).unwrap()), "daemon: {o}\ncrate: {back}");
+        }
+    }
+}

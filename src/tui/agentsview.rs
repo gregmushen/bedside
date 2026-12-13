@@ -14,8 +14,8 @@ use super::anon::Kind;
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
-use crate::json::{self, Value};
 use crate::proto::Conn;
+use crate::proto::agents::{Agents, Session, Tokens, Usage};
 use crate::sys;
 use crate::textfmt::{age, count, money, repo_label, short_model};
 use std::fmt::Write as _;
@@ -168,8 +168,8 @@ pub struct View {
     pub sort: Sort,
     /// sessions scrolled past (arrows, PgUp/PgDn, wheel)
     pub scroll: ListScroll,
-    /// Last answer as received (the per-host cache keeps a copy).
-    pub raw: Vec<u8>,
+    /// The last answer, in the zone shown (the per-host cache keeps it).
+    pub answer: Option<Agents>,
     pub cached_at: i64,
 }
 
@@ -191,21 +191,18 @@ impl View {
 
     /// `days`: the custom period (`agent_days`).
     pub fn on_agents(&mut self, payload: &[u8], days: u16) {
-        // ranges summed for the zone shown: as periods
-        let local = crate::agentzone::localize(payload, &crate::agentzone::view());
-        let payload = local.as_deref().unwrap_or(payload);
-        self.raw.clear();
-        self.raw.extend_from_slice(payload);
+        // an answer that does not parse: the last one stays
+        let Some(a) = parse_answer(payload) else { return };
         self.cached_at = 0;
-        self.parse(payload);
+        self.show(&a);
+        self.answer = Some(a);
         self.pick_custom(days);
     }
 
-    pub fn restore(&mut self, payload: &[u8], saved: i64) {
-        self.raw.clear();
-        self.raw.extend_from_slice(payload);
-        self.parse(payload);
-        self.cached_at = if self.have { saved } else { 0 };
+    pub fn restore(&mut self, a: Agents, saved: i64) {
+        self.show(&a);
+        self.answer = Some(a);
+        self.cached_at = saved;
     }
 
     pub fn reset(&mut self) {
@@ -267,26 +264,23 @@ impl View {
         self.rows.sort_by(|a, b| key(b).total_cmp(&key(a)).then(b.last.cmp(&a.last)));
     }
 
-    fn parse(&mut self, payload: &[u8]) {
-        let Some(v) = parse_obj(payload) else { return };
+    fn show(&mut self, a: &Agents) {
         self.clear_data();
         self.fleet = false;
-        self.add(&v, "");
+        self.add(a, "");
         self.have = true;
         self.sort_rows();
     }
 
-    /// The fleet view: every host's last answer (label, payload), merged.
-    /// Nothing to show until one of them parses.
-    pub fn set_fleet(&mut self, answers: &[(String, &[u8])], days: u16) {
+    /// The fleet view: every host's last answer (label, answer), merged.
+    /// Nothing to show until one came.
+    pub fn set_fleet(&mut self, answers: &[(String, &Agents)], days: u16) {
         self.clear_data();
         self.fleet = true;
         self.cached_at = 0;
-        for (host, p) in answers {
-            if let Some(v) = parse_obj(p) {
-                self.add(&v, host);
-                self.hosts += 1;
-            }
+        for (host, a) in answers {
+            self.add(a, host);
+            self.hosts += 1;
         }
         self.have = self.hosts > 0;
         self.sort_rows();
@@ -309,72 +303,66 @@ impl View {
     /// with what is there), its limits (the higher use wins: hosts signed in
     /// to the same account report the same limit) and its tokens/min line
     /// (summed, aligned on the newest minute).
-    fn add(&mut self, v: &Value, host: &str) {
-        let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
-        let now = v.num_of("t").unwrap_or(0.0) as i64;
+    fn add(&mut self, a: &Agents, host: &str) {
+        let now = a.t;
         self.now = self.now.max(now);
         // the live sessions' models without a price (absent from older daemons)
-        let unpriced: Vec<&str> = arr("unpriced").iter().filter_map(Value::as_str).collect();
-        let no_price = |o: &Value| {
-            let m = o.str_of("model");
-            (o.num_of("cost").is_none() && unpriced.contains(&m)).then(|| m.to_string())
-        };
-        self.rows.extend(arr("live").iter().take(MAX_ROWS).map(|o| Row {
+        let no_price = |o: &Session| (o.cost.is_none() && a.unpriced.contains(&o.model)).then(|| o.model.clone());
+        let text = |t: &Option<String>| t.clone().unwrap_or_default();
+        self.rows.extend(a.live.iter().take(MAX_ROWS).map(|o| Row {
             host: host.into(),
             now,
-            kind: o.str_of("kind").into(),
-            state: o.str_of("state").into(),
-            repo: repo_label(o.str_of("repo"), o.str_of("worktree")),
-            repo_path: o.str_of("repo").into(),
-            worktree: o.str_of("worktree").into(),
-            session: o.str_of("session").into(),
-            title: o.str_of("title").into(),
-            model: short_model(o.str_of("model")).into(),
-            start: o.num_of("start").unwrap_or(0.0) as i64,
-            last: o.num_of("last").unwrap_or(0.0) as i64,
-            cpu: o.num_of("cpu"),
-            rss: o.num_of("rss"),
-            tok_min: o.num_of("tok_min").unwrap_or(0.0),
-            inp: fresh_in(o),
-            cached: o.num_of("cache_r").unwrap_or(0.0),
-            out: o.num_of("out").unwrap_or(0.0),
-            tok: o.num_of("tok").unwrap_or(0.0),
-            cost: o.num_of("cost"),
+            kind: o.kind.clone(),
+            state: o.state.name().into(),
+            repo: repo_label(o.repo.as_deref().unwrap_or(""), o.worktree.as_deref().unwrap_or("")),
+            repo_path: text(&o.repo),
+            worktree: text(&o.worktree),
+            session: text(&o.session),
+            title: text(&o.title),
+            model: short_model(&o.model).into(),
+            start: o.start,
+            last: o.last,
+            cpu: o.cpu,
+            rss: o.rss.map(|m| m as f64),
+            tok_min: o.tok_min,
+            inp: fresh_in(&o.tokens),
+            cached: o.tokens.cache_read as f64,
+            out: o.tokens.output as f64,
+            tok: o.tokens.total as f64,
+            cost: o.cost,
             unpriced: no_price(o),
-            subs: o.num_of("subagents").unwrap_or(0.0),
-            subs_active: o.num_of("subs_active").unwrap_or(0.0),
-            spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
-            jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-            jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
-            jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
+            subs: o.subagents as f64,
+            subs_active: o.subs_active as f64,
+            spark: o.spark.iter().map(|&x| x as f64).collect(),
+            jobs: o.jobs.clone(),
+            jobs_cpu_h: o.jobs_cpu_h.unwrap_or(0.0),
+            jobs_mem_peak: o.jobs_mem_peak.unwrap_or(0) as f64,
         }));
-        merge_kinds(&mut self.today, arr("today"));
-        let oldest = v.str_of("oldest");
-        if !oldest.is_empty() && (self.oldest.is_empty() || oldest < self.oldest.as_str()) {
+        merge_kinds(&mut self.today, &a.today);
+        if let Some(oldest) = a.oldest.as_deref().filter(|o| !o.is_empty())
+            && (self.oldest.is_empty() || oldest < self.oldest.as_str())
+        {
             self.oldest = oldest.to_string();
         }
         // newer daemons: today, yesterday, 7d, 30d (summed per name)
-        for p in arr("periods") {
-            let name = p.str_of("name");
-            let kinds = p.get("kinds").and_then(Value::as_arr).unwrap_or(&[]);
-            match self.periods.iter_mut().find(|(n, _)| n == name) {
-                Some((_, list)) => merge_kinds(list, kinds),
+        for p in &a.periods {
+            match self.periods.iter_mut().find(|(n, _)| *n == p.name) {
+                Some((_, list)) => merge_kinds(list, &p.kinds),
                 None => {
                     let mut list = Vec::new();
-                    merge_kinds(&mut list, kinds);
-                    self.periods.push((name.to_string(), list));
+                    merge_kinds(&mut list, &p.kinds);
+                    self.periods.push((p.name.clone(), list));
                 }
             }
         }
-        for o in arr("limits") {
-            let name = format!("{} {}", o.str_of("kind"), o.str_of("name"));
-            let pct = o.num_of("used_pct").unwrap_or(0.0);
+        for o in &a.limits {
+            let name = format!("{} {}", o.kind, o.name);
             match self.limits.iter_mut().find(|(n, _)| *n == name) {
-                Some(l) => l.1 = l.1.max(pct),
-                None => self.limits.push((name, pct)),
+                Some(l) => l.1 = l.1.max(o.used_pct),
+                None => self.limits.push((name, o.used_pct)),
             }
         }
-        let sp: Vec<f64> = arr("spark").iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+        let sp: Vec<f64> = a.spark.iter().map(|&x| x as f64).collect();
         if sp.len() > self.spark.len() {
             let pad = sp.len() - self.spark.len();
             self.spark.splice(0..0, std::iter::repeat_n(0.0, pad));
@@ -768,19 +756,19 @@ fn shown_labels(cx: &Ctx, r: &Row) -> (String, String) {
 }
 
 /// Add each `{kind, tok, in, ...}` row to the entry of its kind.
-fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
+fn merge_kinds(list: &mut Vec<Today>, rows: &[Usage]) {
     for o in rows {
         let t = Today {
-            kind: o.str_of("kind").into(),
-            tok: o.num_of("tok").unwrap_or(0.0),
-            inp: fresh_in(o),
-            cached: o.num_of("cache_r").unwrap_or(0.0),
-            out: o.num_of("out").unwrap_or(0.0),
-            cost: o.num_of("cost"),
-            sessions: o.num_of("sessions").unwrap_or(0.0),
-            reqs: o.num_of("reqs"),
-            active_min: o.num_of("active_min"),
-            unpriced: o.get("unpriced").and_then(Value::as_arr).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            kind: o.kind.clone(),
+            tok: o.tokens.total as f64,
+            inp: fresh_in(&o.tokens),
+            cached: o.tokens.cache_read as f64,
+            out: o.tokens.output as f64,
+            cost: o.cost,
+            sessions: o.sessions as f64,
+            reqs: o.reqs.map(|r| r as f64),
+            active_min: o.active_min,
+            unpriced: o.unpriced.clone(),
         };
         match list.iter_mut().find(|x| x.kind == t.kind) {
             Some(x) => {
@@ -831,8 +819,8 @@ fn totals_extras(t: &Today) -> Vec<SBuf<32>> {
 
 /// Input tokens not read from the cache: fresh input and cache writes
 /// (`tok` = this + `cache_r` + `out`).
-fn fresh_in(o: &Value) -> f64 {
-    o.num_of("in").unwrap_or(0.0) + o.num_of("cache_w").unwrap_or(0.0)
+fn fresh_in(t: &Tokens) -> f64 {
+    (t.input + t.cache_write) as f64
 }
 
 /// " last 90 days " (with " · kept from <day>" when the hosts keep less
@@ -856,9 +844,12 @@ fn period_title(name: &str, oldest: &str, now: i64) -> String {
     }
 }
 
-fn parse_obj(payload: &[u8]) -> Option<Value> {
-    let v = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
-    matches!(v, Value::Obj(_)).then_some(v)
+/// An agents answer, with ranges summed for the zone shown as periods
+/// (`agentzone::localize`); None when it is not one.
+pub fn parse_answer(payload: &[u8]) -> Option<Agents> {
+    let mut a = crate::proto::agents::parse(payload).ok()?;
+    crate::agentzone::localize(&mut a, &crate::agentzone::view());
+    Some(a)
 }
 
 #[cfg(test)]
@@ -871,6 +862,16 @@ mod tests {
       "today":[{"kind":"claude","in":1,"out":2,"cache_r":3,"cache_w":4,"reason":0,"tok":10,"cost":0.5,"reqs":1,"sessions":1,"active_min":1}],
       "limits":[{"kind":"codex","name":"5h","used_pct":91.0,"resets_at":0,"ts":0}],
       "spark":[0,0,5,10,20,40,80,160,320,640],"days":[]}"#;
+
+    impl View {
+        /// `set_fleet` of answers as they came (one that does not parse
+        /// is left out, as the fleet drops it)
+        fn set_fleet_raw(&mut self, answers: &[(String, &[u8])], days: u16) {
+            let parsed: Vec<(String, Agents)> = answers.iter().filter_map(|(h, p)| Some((h.clone(), parse_answer(p)?))).collect();
+            let refs: Vec<(String, &Agents)> = parsed.iter().map(|(h, a)| (h.clone(), a)).collect();
+            self.set_fleet(&refs, days);
+        }
+    }
 
     fn row(s: &Screen, y: usize) -> String {
         s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
@@ -977,7 +978,7 @@ mod tests {
         let other: &[u8] = br#"{"t":1796724000,"live":[],"unpriced":[],
           "today":[{"kind":"codex","tok":1,"cost":null,"sessions":0,"unpriced":["gpt-z","gpt-x"]}],"limits":[],"spark":[]}"#;
         let mut f = View::default();
-        f.set_fleet(&[("mac".into(), ans), ("old".into(), old.as_bytes()), ("gpu".into(), other)], 0);
+        f.set_fleet_raw(&[("mac".into(), ans), ("old".into(), old.as_bytes()), ("gpu".into(), other)], 0);
         let codex = f.today.iter().find(|t| t.kind == "codex").unwrap();
         assert_eq!(codex.unpriced, ["gpt-x", "gpt-y", "gpt-z"]);
         assert_eq!(f.rows.iter().filter(|r| r.unpriced.is_some()).count(), 1, "only the new host's row");
@@ -1021,7 +1022,7 @@ mod tests {
           "limits":[{"kind":"codex","name":"5h","used_pct":40.0}],
           "spark":[1,2,3]}"#;
         let mut v = View::default();
-        v.set_fleet(&[("mac".into(), ANSWER), ("gpu-box".into(), other), ("dead".into(), b"not json")], 0);
+        v.set_fleet_raw(&[("mac".into(), ANSWER), ("gpu-box".into(), other), ("dead".into(), b"not json")], 0);
         assert_eq!((v.rows.len(), v.hosts), (3, 2));
         assert_eq!(v.today.len(), 1);
         let t = &v.today[0];
@@ -1071,7 +1072,7 @@ mod tests {
         }
         // nothing answered: loading; nobody tracks agents: says so
         let mut e = View::default();
-        e.set_fleet(&[], 0);
+        e.set_fleet_raw(&[], 0);
         s.clear();
         e.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("loading"));
@@ -1104,7 +1105,7 @@ mod tests {
         assert!(draw(&v, &mut s).contains(" today "), "wraps");
         // fleet: periods summed by name across hosts
         let mut f = View::default();
-        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)], 0);
+        f.set_fleet_raw(&[("a".into(), ans), ("b".into(), ans)], 0);
         f.period = 3;
         assert!(draw(&f, &mut s).contains("60.0k"));
         // an older daemon: today only, d does nothing harmful
@@ -1173,13 +1174,13 @@ mod tests {
         assert!(all.contains("4 sessions") && !all.contains("reqs"), "{all}");
         // fleet: summed across hosts
         let mut f = View::default();
-        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)], 0);
+        f.set_fleet_raw(&[("a".into(), ans), ("b".into(), ans)], 0);
         s.resize(140, 12);
         assert!(draw(&f, &mut s).contains("8 sessions  16.4k reqs · 64h active"));
         // with a host whose daemon does not send them: unknown, not a partial sum
         let old = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":5,"sessions":1}],
           "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5,"sessions":1}]}],"limits":[],"spark":[]}"#;
-        f.set_fleet(&[("a".into(), ans), ("old".into(), old)], 0);
+        f.set_fleet_raw(&[("a".into(), ans), ("old".into(), old)], 0);
         let all = draw(&f, &mut s);
         assert!(all.contains("5 sessions") && !all.contains("reqs") && !all.contains("active"), "{all}");
     }

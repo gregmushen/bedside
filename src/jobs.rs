@@ -42,11 +42,11 @@ pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no sta
 
 /// Why `bedside jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
 /// not installed (the answer's `agent_coord` is false), or no jobs.
-pub fn no_jobs_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static str {
+pub fn no_jobs_note(v: &crate::proto::jobs::Jobs, jobs_info: Option<&str>) -> &'static str {
     if jobs_info == Some("0") {
         return MSG_OFF;
     }
-    if matches!(v.get("agent_coord"), Some(crate::json::Value::Bool(false))) {
+    if !v.agent_coord {
         return MSG_NO_AGENT_COORD;
     }
     "no agent-coord jobs in this period"
@@ -2666,6 +2666,15 @@ mod tests {
             assert!(full.contains("wt-7") && full.contains("me/secret") && full.contains("secret-label"), "{full}");
             for secret in ["wt-7", "me/secret", "secret", "build", "\\\""] {
                 assert!(!safe.contains(secret), "{secret}: {safe}");
+            }
+            // bedside-proto's types hold every member: written back by
+            // its writer, the answer is the same JSON
+            for text in [&full, &safe] {
+                let typed = crate::proto::jobs::parse(text.as_bytes()).unwrap();
+                assert_eq!((typed.live.len(), typed.groups.is_some()), (1, groups), "{text}");
+                let mut back = String::new();
+                crate::proto::jobs::write(&mut back, &typed);
+                assert!(crate::json::same_json(&crate::json::parse(text).unwrap(), &crate::json::parse(&back).unwrap()), "daemon: {text}\ncrate: {back}");
             }
             let v = crate::json::parse(&safe).unwrap();
             let jobs: Vec<&crate::json::Value> = ["live", "done"].iter().filter_map(|k| v.get(k)?.as_arr()).flatten().collect();

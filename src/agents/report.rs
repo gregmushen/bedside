@@ -2,6 +2,7 @@
 //! model or day (`--by`), and `--live`: the running sessions.
 use crate::config::Config;
 use crate::json::{self, Value};
+use crate::proto::agents::Usage;
 use crate::report::{Source, parse_since_in, write_out};
 use crate::sys;
 use std::collections::BTreeMap;
@@ -21,17 +22,18 @@ struct Row {
     approx: bool,
 }
 
-fn add(r: &mut Row, o: &Value) {
-    for (i, k) in ["in", "out", "cache_r", "cache_w", "reason"].iter().enumerate() {
-        r.tok[i] += o.num_of(k).unwrap_or(0.0);
+fn add(r: &mut Row, o: &Usage) {
+    let t = &o.tokens;
+    for (i, n) in [t.input, t.output, t.cache_read, t.cache_write, t.reasoning].into_iter().enumerate() {
+        r.tok[i] += n as f64;
     }
-    if let Some(c) = o.num_of("cost") {
+    if let Some(c) = o.cost {
         r.cost = Some(r.cost.unwrap_or(0.0) + c);
     }
-    r.sessions += o.num_of("sessions").unwrap_or(0.0);
-    r.active_min += o.num_of("active_min").unwrap_or(0.0);
-    r.reqs += o.num_of("reqs").unwrap_or(0.0);
-    r.approx |= matches!(o.get("approx"), Some(Value::Bool(true)));
+    r.sessions += o.sessions as f64;
+    r.active_min += o.active_min.unwrap_or(0.0);
+    r.reqs += o.reqs.unwrap_or(0) as f64;
+    r.approx |= o.approx;
 }
 
 fn row_line(o: &mut String, key: &str, r: &Row) {
@@ -89,14 +91,13 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     if as_json {
         return write_out(&(text + "\n"));
     }
-    let v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
-    let now = v.num_of("t").unwrap_or(sys::now() as f64) as i64;
-    let details = matches!(v.get("details"), Some(Value::Bool(true))) && privacy == 0;
-    let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
+    let v = crate::proto::agents::parse(text.as_bytes()).map_err(io::Error::from)?;
+    let now = if v.t != 0 { v.t } else { sys::now() };
+    let details = v.details && privacy == 0;
     let mut o = String::new();
     if live {
         let _ = writeln!(o, "{}  ·  live agent sessions\n", if privacy >= 1 { "host" } else { src.label.as_str() });
-        let rows = arr("live");
+        let rows = &v.live;
         if rows.is_empty() {
             o.push_str("no agent sessions in the last 15 minutes\n");
             return write_out(&o);
@@ -107,23 +108,22 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             "kind", "state", "repo", "model", "age", "cpu%", "rss", "tok/min", "tokens", "cost", "pid"
         );
         for r in rows {
-            let repo = if details { repo_label(r.str_of("repo"), r.str_of("worktree")) } else { "-".into() };
-            let start = r.num_of("start").unwrap_or(0.0) as i64;
-            let pid = r.num_of("pid").unwrap_or(0.0) as i64;
+            let repo = if details { repo_label(r.repo.as_deref().unwrap_or(""), r.worktree.as_deref().unwrap_or("")) } else { "-".into() };
+            let start = r.start;
             let _ = writeln!(
                 o,
                 "{:<8} {:<8} {:<28} {:<16} {:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>7}",
-                r.str_of("kind"),
-                r.str_of("state"),
+                r.kind,
+                r.state.name(),
                 sys::ucut(&repo, 28),
-                sys::ucut(short_model(r.str_of("model")), 16),
+                sys::ucut(short_model(&r.model), 16),
                 if start > 0 { age(now - start).to_string() } else { "-".into() },
-                r.num_of("cpu").map_or("-".into(), |c| format!("{:.0}", c)),
-                r.num_of("rss").map_or("-".into(), |m| crate::textfmt::human(m, "").to_string()),
-                count(r.num_of("tok_min").unwrap_or(0.0)),
-                count(r.num_of("tok").unwrap_or(0.0)),
-                money(r.num_of("cost")),
-                if pid > 0 { pid.to_string() } else { "-".into() }
+                r.cpu.map_or("-".into(), |c| format!("{:.0}", c)),
+                r.rss.map_or("-".into(), |m| crate::textfmt::human(m as f64, "").to_string()),
+                count(r.tok_min),
+                count(r.tokens.total as f64),
+                money(r.cost),
+                r.pid.map_or("-".into(), |p| p.to_string())
             );
         }
         return write_out(&o);
@@ -133,7 +133,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         crate::elog!("--by takes kind, repo, model or day");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
-    let offline = matches!(v.get("offline"), Some(Value::Bool(true)));
+    let offline = v.offline;
     let shown = match &view {
         crate::agentzone::View::Zone(crate::tz::Zone::Local) => String::new(),
         _ => format!(" ({})", zone.label()),
@@ -145,23 +145,23 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         crate::report::fmt_in(&zone, since_t),
         if offline { " (agents' files, no daemon)" } else { "" }
     );
-    if matches!(v.get("rebuilding"), Some(Value::Bool(true))) {
+    if v.rebuilding {
         o.push_str("(the daemon is converting an older version's totals and reading the agents' logs again: these totals still grow)\n\n");
     }
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row::default();
-    for d in arr("days") {
+    for d in &v.days {
         let key = match by {
             "repo" => {
                 if details {
-                    repo_label(d.str_of("repo"), "")
+                    repo_label(d.repo.as_deref().unwrap_or(""), "")
                 } else {
                     "(hidden)".into()
                 }
             }
-            "model" => d.str_of("model").to_string(),
-            "day" => d.str_of("day").to_string(),
-            _ => d.str_of("kind").to_string(),
+            "model" => d.model.clone().unwrap_or_default(),
+            "day" => d.day.clone().unwrap_or_default(),
+            _ => d.kind.clone(),
         };
         add(groups.entry(key).or_default(), d);
         add(&mut total, d);
@@ -192,25 +192,24 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         }
         o.push_str("\n* cost: as the agent logged it (Pi, Grok Build; Copilot AI credits at copilot_usd_per_credit), else estimated from list prices (bedside prices); models without a price: -\n");
     }
-    let lims = arr("limits");
+    let lims = &v.limits;
     if !lims.is_empty() {
         o.push_str("\nplan limits: ");
         for (i, l) in lims.iter().enumerate() {
             if i > 0 {
                 o.push_str(" · ");
             }
-            let _ = write!(o, "{} {} {:.0}%", l.str_of("kind"), l.str_of("name"), l.num_of("used_pct").unwrap_or(0.0));
-            let r = l.num_of("resets_at").unwrap_or(0.0) as i64;
+            let _ = write!(o, "{} {} {:.0}%", l.kind, l.name, l.used_pct);
+            let r = l.resets_at;
             if r > now {
                 let _ = write!(o, " (resets {})", sys::fmt_local(r));
             }
         }
         o.push('\n');
     }
-    let live_rows = arr("live");
-    if !live_rows.is_empty() {
-        let working = live_rows.iter().filter(|r| r.str_of("state") == "working").count();
-        let _ = writeln!(o, "\nlive: {} sessions, {working} working (bedside agents --live)", live_rows.len());
+    if !v.live.is_empty() {
+        let working = v.working().count();
+        let _ = writeln!(o, "\nlive: {} sessions, {working} working (bedside agents --live)", v.live.len());
     }
     write_out(&o)
 }

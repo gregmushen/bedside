@@ -1140,7 +1140,8 @@ bucket of its first response that day), so `sessions` summed over another
 zone's day can differ by a session from that zone's own count.
 
 `bedside_proto::usage` (crates/bedside-proto) is the request's encoder
-and decoder.
+and decoder; `bedside_proto::agents` reads the `G` answer into types
+(and `bedside_proto::jobs` the `J` answer).
 
 ## Info keys
 

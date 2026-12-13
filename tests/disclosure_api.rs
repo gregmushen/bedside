@@ -181,11 +181,10 @@ impl Setup {
         let ps = c.processes(SortKey::Mem, proto::procs::MAX_ROWS).unwrap_or_else(|e| panic!("{via:?}: processes: {e:?}\n{}", log()));
         let p_args = ps.iter().any(|p| p.args.as_ref().is_some_and(|a| !a.is_empty()));
         assert_eq!(p_args, args, "{via:?}: `p` and `t` agree");
-        // `"details":true` in the answer to `g` (no sessions in this home)
+        // `details` in the answer to `g` (no sessions in this home)
         let agents = cfg!(feature = "agents").then(|| {
             let g = c.agents(&AgentsRequest::new()).unwrap_or_else(|e| panic!("{via:?}: agents: {e:?}\n{}", log()));
-            assert!(g.contains("\"details\":"), "{g}");
-            g.contains("\"details\":true")
+            g.details
         });
         (args, env, agents)
     }

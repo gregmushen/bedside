@@ -51,7 +51,8 @@ pub enum Sub {
 /// One host's last answer for a sub-view.
 #[derive(Default)]
 struct SubAnswer {
-    raw: Vec<u8>,
+    /// the agents answer, in the zone shown (the jobs' are in `jobs_feed`)
+    ans: Option<crate::proto::agents::Agents>,
     req_ns: u64,
     at_ns: u64,
 }
@@ -1014,7 +1015,7 @@ impl Fleet {
             }
             for a in [&mut h.agents, &mut h.jobs] {
                 if a.at_ns != 0 && now.saturating_sub(a.at_ns) > stale {
-                    a.raw.clear();
+                    a.ans = None;
                     a.at_ns = 0;
                     self.sub_dirty = true;
                 }
@@ -1104,8 +1105,8 @@ impl Fleet {
         }
         self.sub_privacy = privacy;
         if self.sub == Sub::Agents {
-            let answers: Vec<(String, &[u8])> =
-                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label(privacy).into_owned(), h.agents.raw.as_slice())).collect();
+            let answers: Vec<(String, &crate::proto::agents::Agents)> =
+                self.hosts.iter().filter(|h| !h.dup).filter_map(|h| Some((h.label(privacy).into_owned(), h.agents.ans.as_ref()?))).collect();
             self.agents.set_fleet(&answers, o.agent_days);
         } else {
             let feeds: Vec<super::jobsview::FleetFeed> = self
@@ -1192,9 +1193,8 @@ pub(crate) mod table;
 
 // ---------------------------------------------------------------- frames
 
-fn keep_answer(a: &mut SubAnswer, p: &[u8]) {
-    a.raw.clear();
-    a.raw.extend_from_slice(p);
+fn keep_answer(a: &mut SubAnswer, ans: crate::proto::agents::Agents) {
+    a.ans = Some(ans);
     a.at_ns = sys::mono_ns().max(1);
 }
 
@@ -1282,9 +1282,12 @@ fn drain(h: &mut FHost) {
             resp::PROCS => h.on_top(&p),
             resp::AGENTS => {
                 h.pending &= !table::PEND_AGENTS;
-                // ranges summed for the zone shown: as periods
-                let local = crate::agentzone::localize(&p, &crate::agentzone::view());
-                keep_answer(&mut h.agents, local.as_deref().unwrap_or(&p));
+                // ranges summed for the zone shown: as periods; an answer
+                // that does not parse is none
+                match super::agentsview::parse_answer(&p) {
+                    Some(a) => keep_answer(&mut h.agents, a),
+                    None => h.agents.ans = None,
+                }
             }
             resp::JOBS => {
                 h.pending &= !table::PEND_JOBS;
@@ -2674,7 +2677,7 @@ mod tests {
             // Linux: the comm only; the command line was in a home directory
             h.on_top(b"sort=cpu\nkeys=cpu\n\n7\tu\t99.0\t1\t0\t0\t-\t-\t1\tzqtool\t/home/u/zqproj/zqtool --x\n");
             assert!(h.top_home && h.top_name == "zqtool", "{}", h.top_name);
-            h.agents.raw = agents.to_vec();
+            h.agents.ans = crate::tui::agentsview::parse_answer(agents);
             h.agents.at_ns = sys::mono_ns();
             h.jobs_feed.merge(jobs.as_bytes(), now);
             h.jobs.at_ns = sys::mono_ns();

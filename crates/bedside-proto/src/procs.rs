@@ -381,9 +381,136 @@ pub fn parse(payload: &[u8]) -> Result<Processes, Corrupt> {
     Ok(p)
 }
 
+/// Write `p` as a `P` answer, as a daemon writes it (for a test double of
+/// a daemon): the header, a blank line, one row per process. Tabs and
+/// line breaks in texts become spaces; a rate's fraction is kept to the
+/// daemon's precision (CPU and GPU 0.1, watts 0.001, CPU time 0.01 s,
+/// bytes whole).
+pub fn write(out: &mut String, p: &Processes) {
+    use std::fmt::Write as _;
+    let keys: Vec<&str> = p.keys.iter().map(|k| k.name()).collect();
+    let _ = write!(
+        out,
+        "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n",
+        p.sort.name(),
+        keys.join(","),
+        if p.energy_estimated { "est" } else { "measured" },
+        p.procs,
+        p.unreadable,
+        p.window.as_secs_f64(),
+        p.interval.as_secs()
+    );
+    if !p.energy_span.is_zero() {
+        let _ = writeln!(out, "e12span={}", p.energy_span.as_secs());
+    }
+    if p.by_pid {
+        let _ = writeln!(out, "pids={}", p.processes.len());
+    }
+    out.push('\n');
+    let text = |out: &mut String, s: &str| out.extend(s.chars().map(|c| if matches!(c, '\t' | '\n' | '\r') { ' ' } else { c }));
+    let num = |out: &mut String, v: Option<f64>, prec: usize| match v {
+        Some(x) if x.is_finite() => {
+            let _ = write!(out, "{x:.prec$}");
+        }
+        _ => out.push('-'),
+    };
+    let int = |out: &mut String, v: Option<u64>| match v {
+        Some(x) => {
+            let _ = write!(out, "{x}");
+        }
+        None => out.push('-'),
+    };
+    for r in &p.processes {
+        let _ = write!(out, "{}\t", r.pid);
+        if r.user.is_empty() {
+            out.push('-');
+        } else {
+            text(out, &r.user);
+        }
+        out.push('\t');
+        num(out, r.cpu, 1);
+        out.push('\t');
+        int(out, r.mem);
+        for v in [r.read_rate, r.write_rate, r.rx_rate, r.tx_rate] {
+            out.push('\t');
+            num(out, v, 0);
+        }
+        out.push('\t');
+        num(out, r.watts, 3);
+        out.push('\t');
+        text(out, &r.name);
+        out.push('\t');
+        text(out, r.args.as_deref().unwrap_or(""));
+        let _ = write!(out, "\t{}\t{}\t{}\t", r.ppid.unwrap_or(0), r.state.unwrap_or('-'), r.threads.unwrap_or(0));
+        num(out, r.cpu_time.map(|d| d.as_secs_f64()), 2);
+        for v in [r.read_total, r.write_total, r.rx_total, r.tx_total] {
+            out.push('\t');
+            int(out, v);
+        }
+        out.push('\t');
+        num(out, r.gpu, 1);
+        out.push('\t');
+        num(out, r.energy_12h, 0);
+        out.push('\t');
+        if r.sleep.is_empty() {
+            out.push('-');
+        } else {
+            text(out, &r.sleep.join(","));
+        }
+        out.push('\t');
+        int(out, r.start.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).filter(|&ms| ms > 0));
+        out.push('\t');
+        int(out, r.pgid.map(u64::from));
+        out.push('\t');
+        int(out, r.tpgid.map(u64::from));
+        out.push('\n');
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_what_it_reads() {
+        let a = Process::default()
+            .with_pid(7)
+            .with_user("root")
+            .with_name("srv")
+            .with_args("srv -p 80")
+            .with_ppid(1)
+            .with_state('R')
+            .with_threads(4)
+            .with_cpu(12.5)
+            .with_mem(2048)
+            .with_read_rate(10.0)
+            .with_watts(1.25)
+            .with_cpu_time(Duration::from_millis(3500))
+            .with_read_total(100)
+            .with_gpu(5.5)
+            .with_energy_12h(60.0)
+            .with_sleep(["sys".to_string(), "disp".to_string()])
+            .with_start(SystemTime::UNIX_EPOCH + Duration::from_millis(1_797_000_000_123))
+            .with_pgid(7)
+            .with_tpgid(9);
+        let p = Processes::default()
+            .with_sort(SortKey::Mem)
+            .with_keys([SortKey::Cpu, SortKey::Mem])
+            .with_energy_estimated(true)
+            .with_procs(400)
+            .with_unreadable(2)
+            .with_window(Duration::from_secs(2))
+            .with_interval(Duration::from_secs(4))
+            .with_energy_span(Duration::from_secs(3600))
+            .with_by_pid(true)
+            .with_processes([a, Process::default().with_pid(8).with_name("tab\there")]);
+        let mut text = String::new();
+        write(&mut text, &p);
+        let mut got = parse(text.as_bytes()).unwrap();
+        assert_eq!(got.processes[1].name, "tab here");
+        got.processes[1].name = "tab\there".into();
+        assert_eq!(got, p, "{text}");
+    }
 
     #[test]
     fn keys_round_trip() {

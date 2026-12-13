@@ -347,7 +347,7 @@ pub fn jobs_no_agent_coord_msg() -> &'static str {
 }
 
 /// Why `bedside jobs` lists nothing (`jobs::no_jobs_note`).
-pub fn jobs_empty_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static str {
+pub fn jobs_empty_note(v: &crate::proto::jobs::Jobs, jobs_info: Option<&str>) -> &'static str {
     #[cfg(feature = "jobs")]
     {
         crate::jobs::no_jobs_note(v, jobs_info)
