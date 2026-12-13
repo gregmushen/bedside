@@ -1837,11 +1837,21 @@ mod tests {
         };
         // ~16 KB a pass; nothing read: the output passes HOLD_OUT, then
         // the queue its bound
-        let passes = (HOLD_OUT + QUEUE_BYTES) / 16_000 + 8;
-        for i in 0..passes {
-            d.deliver(&big(i));
+        // (the socket's own buffer takes some first: more on Linux)
+        let mut passes = 0;
+        while d.clients[0].events.as_ref().unwrap().waiting().2 == 0 {
+            assert!(passes < 4000, "the queue never overflowed");
+            d.deliver(&big(passes));
             d.clients[0].flush();
+            passes += 1;
         }
+        // and a few more after it
+        for _ in 0..8 {
+            d.deliver(&big(passes));
+            d.clients[0].flush();
+            passes += 1;
+        }
+        assert!(passes > (HOLD_OUT + QUEUE_BYTES) / 16_500, "overflowed after {passes} passes");
         let (n, _, dropped) = d.clients[0].events.as_ref().unwrap().waiting();
         assert!(dropped > 0, "the queue overflowed");
         assert!(d.clients[0].pending() < HOLD_OUT + 32_000, "events stopped at the hold: {}", d.clients[0].pending());
