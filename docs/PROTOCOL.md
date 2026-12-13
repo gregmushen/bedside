@@ -516,8 +516,10 @@ below) the subject is `agents.<kind>` and the message "claude session
 waiting for input for 2m". A finished job's message ends with the
 agent-coord agent that held it ("job train finished after 1h (L7); it
 used the GPU; leased by wt-3"); such a client gets the message without
-"; leased by …" (the label stays); a job message the daemon cannot take
-apart is sent as "job LEASE finished". A history file from before
+"; leased by …", and with the job's generic label in place of its own
+("job 3 finished after 1h (L7); it used the GPU", as in `j`, below):
+the message is written anew from the lease and the run time, so nothing
+of the label or the agent comes through, whatever they hold. A history file from before
 protocol 4 ("job train finished after 1h (L7, wt-3)") is rewritten in
 this form once when the daemon starts; the old file stays as
 `alerts.pre-v4` in the data directory.
@@ -567,7 +569,7 @@ newlines (control characters become spaces; a text value is at most
 | `agent.working` | a running session starts working (`idle` → `working`, as `g` tells them apart) | as `agent.started` |
 | `agent.waiting` | a running session waits for input (`working` → `idle`) | as `agent.started` |
 | `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
-| `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, as for `j` |
+| `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, and the label and unit as `j` gives them |
 | `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end) |
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr`, `port`, `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
@@ -599,8 +601,9 @@ ev=alert.fired	state=active	rule=disk_full	subject=fs.root.free%	since=180000000
 **Privacy.** Each connection gets what its answers would carry, by the
 same `[api]` settings and its session (local, a token's encrypted
 session, or TCP with `auth = "off"`): a session's `details` and its
-fields, and a job's `agent` and `repo`, where `agent_details` allows, as
-for `g` and `j` (a job's label stays); a listening process's
+fields, and a job's `agent`, `repo`, `label` and a service's `unit` name,
+where `agent_details` allows, as for `g` and `j` (else empty, "job N"
+with the number `j` and `w` give it, and empty); a listening process's
 `args` where `proc_args` allows, as for `t` (environment variables are
 never sent with events); a waiting session's alert with
 `subject=agents.<kind>` and no place or title in `msg` where
@@ -993,10 +996,24 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 A numeric field the host cannot measure is `null` (macOS: the pressure and
 GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
-A job's agent-coord agent (`as`) and repository (`repo`), in `live` and
-`done` alike, are agent details: a client that `[api] agent_details`
-keeps them from (as for `g`, below) gets both empty. The `label` is
-always sent.
+A job's agent-coord agent (`as`), repository (`repo`) and label
+(`label`), in `live` and `done` alike, are agent details: a client that
+`[api] agent_details` keeps them from (as for `g`, below) gets `as` and
+`repo` empty and the label "job N" (the safe view). The daemon numbers
+the jobs in the order it first shows them in a safe view, from 1, keyed
+by the lease id (a job without one: its unit), so the same job has the
+same number in every answer, event and alert while the daemon runs (a
+restart numbers them anew); the number says nothing of the real label,
+not its length or any part of it. `unit` stays when it is an
+agent-coord scope (`agent-coord-L7-1234.scope`: the lease and its
+process id) or a macOS process tree (`pid-1234`); a service's own name
+(`agent-coord run --unit NAME`, a launchd label) is sent empty. `locks`
+(the agent-coord locks held, such as `gpu`) and every figure stay. The
+lease id is sent as it is: agent-coord numbers its leases one after
+another, so it tells how many leases that agent-coord has granted, and
+nothing of the work. With `groups`, the safe view has one group,
+`all jobs`, of every finished job in the window (which jobs shared a
+label is the label's to tell).
 
 ### `G` object (coding agents)
 

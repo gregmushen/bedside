@@ -415,7 +415,10 @@ footer shows it.
   them. CPU, memory, tokens, cost, energy and durations stay visible.
   To keep its labels the same between answers, the TUI asks the daemon
   for the agents' details at every level (the daemon's
-  `[api] agent_details` still decides whether it sends them).
+  `[api] agent_details` still decides whether it sends them). A daemon
+  that withholds them names its jobs `job N` itself; at level 0 they
+  show as sent, at level 1 they get the TUI's own numbers like any
+  label, and its one group of totals, `all jobs`, shows as it is.
 - **Level 2** also hides CPU and GPU models, network interface names,
   disk and volume names (`disk1`, `vol1`), every program name
   (`process 3`, one number per name) and sensor labels (`cpu 2`); the

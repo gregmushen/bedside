@@ -426,13 +426,15 @@ fn jobs_done_events() {
             ("done", "jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1"),
         ]
     );
-    // the safe view: the label stays, the agent does not
+    // the safe view: "job N" for the label, and no agent
     let (mut full, mut safe) = (String::new(), String::new());
     e.write_answer(&mut full, t0, true);
     e.write_answer(&mut safe, t0, false);
     assert!(full.contains("leased by a1") && full.contains("job train finished after 1h (L1); it used the GPU"), "{full}");
-    assert!(!safe.contains("a1") && safe.contains("msg=job train finished after 1h (L1); it used the GPU\n"), "{safe}");
-    assert!(safe.contains("msg=job L2 finished after 1h\n"), "{safe}");
+    let (l1, l2) = (crate::links::job_label("L1"), crate::links::job_label("L2"));
+    assert!(!safe.contains("a1") && !safe.contains("train"), "{safe}");
+    assert!(safe.contains(&format!("msg={l1} finished after 1h (L1); it used the GPU\n")), "{safe}");
+    assert!(safe.contains(&format!("msg={l2} finished after 1h (L2)\n")), "{safe}");
     let h = &e.history[0];
     assert_eq!((h.state, h.since, h.until, h.value, h.notified), (State::Cleared, t0, Some(t0 + 3600), Some(3600.0), true));
     assert_eq!(e.sent.len(), 3);
@@ -597,8 +599,9 @@ fn old_job_messages_are_migrated_once() {
     assert_eq!((a1.since, a1.until, a1.value, a1.notified), (1796710000, Some(1796713600), Some(3600.0), true));
     let mut safe = String::new();
     e.write_answer(&mut safe, 1796714000, false);
-    assert!(!safe.contains("agenty") && safe.contains("msg=job L2 finished after 58m20s\n"), "{safe}");
-    assert!(safe.contains("msg=job train finished after 1h (L1); it used the GPU\n"), "{safe}");
+    let (l1, l2) = (crate::links::job_label("L1"), crate::links::job_label("L2"));
+    assert!(!safe.contains("agenty") && safe.contains(&format!("msg={l2} finished after 58m20s (L2)\n")), "{safe}");
+    assert!(!safe.contains("train") && safe.contains(&format!("msg={l1} finished after 1h (L1); it used the GPU\n")), "{safe}");
     // a job message only: another rule's text is its own
     assert_eq!(safe.matches("agentx").count(), 1, "{safe}");
     drop(e);
@@ -626,30 +629,42 @@ fn no_migration_without_the_backup() {
     assert!(!dir.0.join("alerts.pre-v4").exists());
     let mut safe = String::new();
     e.write_answer(&mut safe, 1796714000, false);
-    assert!(!safe.contains("agenty") && safe.contains("msg=job L2 finished after 58m20s\n"), "{safe}");
+    let l2 = crate::links::job_label("L2");
+    assert!(!safe.contains("agenty") && safe.contains(&format!("msg={l2} finished after 58m20s (L2)\n")), "{safe}");
 }
 
-/// Job messages without agent details: the current and the old form lose
-/// the agent; one that cannot be taken apart is withheld but for the lease.
+/// Job messages without agent details: written anew from the lease, the
+/// run time and whether it used the GPU, in the current form and the old
+/// one; nothing of the label or the agent stays, and one that cannot be
+/// taken apart does not tell the GPU.
 #[test]
 fn job_messages_without_details() {
-    let cut = |subject: &str, msg: &str| without_details(&Alert { subject: subject.into(), msg: msg.into(), ..Alert::default() }).map(|a| a.msg);
-    for (subject, msg, want) in [
-        ("jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1", "job train finished after 1h (L1); it used the GPU"),
-        ("jobs.L1", "job train finished after 1h (L1, a1); it used the GPU", "job train finished after 1h (L1); it used the GPU"),
-        ("jobs.L1", "job train finished after 1h (L1, a1)", "job train finished after 1h (L1)"),
-        ("jobs.L2", "job L2 finished after 5m (a1)", "job L2 finished after 5m"),
-        ("jobs.L2", "job L2 finished after 5m (a1); it used the GPU", "job L2 finished after 5m; it used the GPU"),
-        ("jobs.L2", "job L2 finished after 5m", "job L2 finished after 5m"),
-        ("jobs.L3", "job x finished after 5m (y) finished after 1h (L3, a1)", "job x finished after 5m (y) finished after 1h (L3)"),
-        // a label that ends like a message: either reading fits, so withheld
-        ("jobs.L1", "job x finished after 5m (L1, draft) finished after 1h (L1)", "job L1 finished"),
-        ("jobs.L1", "job x finished after 5m (L1, draft) finished after 1h (L1, a1)", "job L1 finished"),
+    let cut = |subject: &str, msg: &str, value: Option<f64>| {
+        without_details(&Alert { subject: subject.into(), msg: msg.into(), value, ..Alert::default() }).map(|a| a.msg)
+    };
+    let name = |l: &str| crate::links::job_label(l);
+    let (l1, l2, l3, l4) = (name("L1"), name("L2"), name("L3"), name("L4"));
+    for (subject, msg, value, want) in [
+        ("jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1", Some(3600.0), format!("{l1} finished after 1h (L1); it used the GPU")),
+        ("jobs.L1", "job train finished after 1h (L1, a1); it used the GPU", Some(3600.0), format!("{l1} finished after 1h (L1); it used the GPU")),
+        ("jobs.L1", "job train finished after 1h (L1, a1)", Some(3600.0), format!("{l1} finished after 1h (L1)")),
+        ("jobs.L2", "job L2 finished after 5m (a1)", Some(300.0), format!("{l2} finished after 5m (L2)")),
+        ("jobs.L2", "job L2 finished after 5m (a1); it used the GPU", Some(300.0), format!("{l2} finished after 5m (L2); it used the GPU")),
+        ("jobs.L2", "job L2 finished after 5m", Some(300.0), format!("{l2} finished after 5m (L2)")),
+        ("jobs.L3", "job x finished after 5m (y) finished after 1h (L3, a1)", Some(3600.0), format!("{l3} finished after 1h (L3)")),
+        // a label that ends like a message: either reading fits
+        ("jobs.L1", "job x finished after 5m (L1, draft) finished after 1h (L1)", Some(3600.0), format!("{l1} finished after 1h (L1)")),
+        ("jobs.L1", "job x; it used the GPU finished after 1h (L1, a1)", Some(3600.0), format!("{l1} finished after 1h (L1)")),
         // a label that is not the lease, with one name in parentheses: not ours
-        ("jobs.L4", "job train finished after 1h (a1)", "job L4 finished"),
-        ("jobs.L4", "job train done (a1)", "job L4 finished"),
+        ("jobs.L4", "job train finished after 1h (a1)", Some(3600.0), format!("{l4} finished after 1h (L4)")),
+        ("jobs.L4", "job train done (a1)", None, format!("{l4} finished (L4)")),
     ] {
-        assert_eq!(cut(subject, msg).as_deref(), Some(want), "{msg}");
+        let got = cut(subject, msg, value).unwrap();
+        assert_eq!(got, want, "{msg}");
+        for secret in ["train", "a1", "draft", "x ", "(y)"] {
+            assert!(!got.contains(secret), "{got}");
+        }
     }
-    assert_eq!(cut("jobs.count", "jobs.count 6 > 5"), None);
+    assert_ne!(l1, l2);
+    assert_eq!(cut("jobs.count", "jobs.count 6 > 5", None), None);
 }

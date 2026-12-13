@@ -381,9 +381,9 @@ pub struct Tracker {
     files: Files,
     /// summaries of the jobs that ended in the last 25 h
     recent: Recent,
-    /// the last per-label totals answered: (since, computed at, JSON);
-    /// reused for a minute by requests for about the same window
-    groups_cache: Option<(i64, i64, String)>,
+    /// the last per-label totals answered: (since, computed at, details,
+    /// JSON); reused for a minute by requests for about the same window
+    groups_cache: Option<(i64, i64, bool, String)>,
     #[cfg(target_os = "linux")]
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
@@ -1109,9 +1109,32 @@ impl Tracker {
 
     /// Same as `write_json`, tagging live jobs matched to an agent session.
     /// Without `details` (`[api] agent_details`) every job's agent-coord
-    /// agent (`as`) and repository (`repo`) are empty.
+    /// agent (`as`) and repository (`repo`) are empty, its label is "job
+    /// N" and a service's unit name is empty (`common_json`).
     pub fn write_json_with_agents(&self, out: &mut String, since: i64, agents: &[AgentLink], details: bool) {
         let now = sys::now();
+        // the finished jobs first: in the safe view they are numbered
+        // ("job N") before the live ones, oldest first
+        let mut done = String::new();
+        if since > 0 {
+            if details {
+                // from memory; only a request reaching back past 25 h reads the files
+                if !self.recent.write(since, &mut done) {
+                    append_summaries(&self.files.dir, since, &mut done);
+                }
+            } else {
+                let mut first = true;
+                let mut put = |line: &str| {
+                    if !std::mem::take(&mut first) {
+                        done.push(',');
+                    }
+                    safe_summary(line, &mut done);
+                };
+                if !self.recent.each(since, &mut put) {
+                    for_each_summary(&self.files.dir, since, |_, line| put(line));
+                }
+            }
+        }
         out.push_str("{\"live\":[");
         for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
             if i > 0 {
@@ -1121,18 +1144,7 @@ impl Tracker {
             live_json_with_agent(out, j, now, al, details);
         }
         out.push_str("],\"done\":[");
-        // from memory; only a request reaching back past 25 h reads the files
-        if since > 0 {
-            let mut done = String::new();
-            if !self.recent.write(since, &mut done) {
-                append_summaries(&self.files.dir, since, &mut done);
-            }
-            if details {
-                out.push_str(&done);
-            } else {
-                withhold_agent(&done, out);
-            }
-        }
+        out.push_str(&done);
         // agent-coord is optional: say whether its state file exists
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
         out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
@@ -1153,13 +1165,13 @@ impl Tracker {
             live_json_with_agent(out, j, now, al, details);
         }
         let _ = write!(out, "],\"from\":{since}");
-        let fresh = matches!(&self.groups_cache, Some((s, at, _)) if (s - since).abs() < 300 && now - at < 60);
+        let fresh = matches!(&self.groups_cache, Some((s, at, d, _)) if (s - since).abs() < 300 && now - at < 60 && *d == details);
         if !fresh {
             let mut g = String::new();
-            groups_json(&self.files.dir, since, &mut g);
-            self.groups_cache = Some((since, now, g));
+            groups_json(&self.files.dir, since, details, &mut g);
+            self.groups_cache = Some((since, now, details, g));
         }
-        if let Some((_, _, g)) = &self.groups_cache {
+        if let Some((_, _, _, g)) = &self.groups_cache {
             out.push_str(g);
         }
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
@@ -1801,15 +1813,21 @@ fn cores_p95(j: &Job) -> f64 {
     j.cores_max
 }
 
-/// `details`: the agent-coord agent (`as`) and repository (`repo`), else
-/// both empty.
+/// `details`: the agent-coord agent (`as`) and repository (`repo`), and
+/// the real label and unit; else the first two empty, the label "job N"
+/// and a unit that names a service empty (`links::job_label`,
+/// `links::job_unit_safe`).
 fn common_json(b: &mut String, j: &Job, now: i64, details: bool) {
     b.push_str("{\"v\":1,\"lease\":");
     json::write_str(b, &j.lease.id);
     b.push_str(",\"unit\":");
-    json::write_str(b, &j.unit);
+    json::write_str(b, if details { &j.unit } else { crate::links::job_unit_safe(&j.unit) });
     b.push_str(",\"label\":");
-    json::write_str(b, &j.lease.label);
+    if details {
+        json::write_str(b, &j.lease.label);
+    } else {
+        json::write_str(b, &crate::links::job_label(if j.lease.id.is_empty() { &j.unit } else { &j.lease.id }));
+    }
     b.push_str(",\"as\":");
     json::write_str(b, if details { &j.lease.agent } else { "" });
     b.push_str(",\"repo\":");
@@ -2058,42 +2076,55 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
     });
 }
 
-/// Finished jobs' summaries (`common_json` objects, comma-separated) with
-/// the values of `as` and `repo` emptied. A quote outside a JSON string is
-/// never escaped, so `,"as":"` matches only the key itself, and the first
-/// one is the summary's own (its nested objects come later).
-fn withhold_agent(summaries: &str, out: &mut String) {
-    let mut rest = summaries;
-    while !rest.is_empty() {
-        let mut cut = None;
-        for key in [",\"as\":\"", ",\"repo\":\""] {
-            if let Some(at) = rest.find(key).map(|i| i + key.len())
-                && cut.is_none_or(|c: usize| at < c)
-            {
-                cut = Some(at);
-            }
-        }
-        let Some(at) = cut else {
-            out.push_str(rest);
-            return;
-        };
-        out.push_str(&rest[..at]);
-        // skip the string's contents up to its closing quote
-        let s = &rest.as_bytes()[at..];
-        let mut i = 0;
-        while i < s.len() && s[i] != b'"' {
-            i += if s[i] == b'\\' { 2 } else { 1 };
-        }
-        rest = &rest[(at + i).min(rest.len())..];
+/// The span of the first string value of `key` in a summary line. A
+/// quote outside a JSON string is never escaped, so `,"key":"` matches
+/// only the key itself, and the first one is the summary's own (its nested
+/// objects come later).
+fn str_field(line: &str, key: &str) -> Option<(usize, usize)> {
+    let pat = format!(",\"{key}\":\"");
+    let at = line.find(&pat)? + pat.len();
+    let s = &line.as_bytes()[at..];
+    let mut i = 0;
+    while i < s.len() && s[i] != b'"' {
+        i += if s[i] == b'\\' { 2 } else { 1 };
     }
+    Some((at, (at + i).min(line.len())))
+}
+
+/// A finished job's summary (a `common_json` object) as the safe view
+/// sends it, as `common_json` without `details` writes it: `as` and
+/// `repo` empty, the label "job N" and a service's unit empty.
+fn safe_summary(line: &str, out: &mut String) {
+    let get = |k| str_field(line, k).map_or("", |(a, b)| &line[a..b]);
+    let (lease, unit) = (get("lease"), get("unit"));
+    let label = crate::links::job_label(if lease.is_empty() { unit } else { lease });
+    let mut cuts: Vec<((usize, usize), &str)> = Vec::with_capacity(4);
+    for (k, v) in [("unit", crate::links::job_unit_safe(unit)), ("label", label.as_str()), ("as", ""), ("repo", "")] {
+        if let Some(span) = str_field(line, k) {
+            cuts.push((span, v));
+        }
+    }
+    cuts.sort_by_key(|c| c.0.0);
+    let mut pos = 0;
+    for ((a, b), v) in cuts {
+        if a < pos {
+            continue;
+        }
+        out.push_str(&line[pos..a]);
+        // the values put in need no escapes
+        out.push_str(v);
+        pos = b;
+    }
+    out.push_str(&line[pos..]);
 }
 
 /// Most labels a `groups` answer lists (the most energy first).
 const MAX_GROUPS: usize = 200;
 
 /// `,"groups":[...]` (and `,"oldest":T`): the finished jobs that ended at
-/// or after `since`, summed by label.
-fn groups_json(dir: &Path, since: i64, out: &mut String) {
+/// or after `since`, summed by label; without `details`, all of them in one
+/// group, `links::ALL_JOBS` (which jobs shared a label is the label's to tell).
+fn groups_json(dir: &Path, since: i64, details: bool, out: &mut String) {
     #[derive(Default)]
     struct G {
         jobs: u64,
@@ -2113,7 +2144,14 @@ fn groups_json(dir: &Path, since: i64, out: &mut String) {
         let Ok(v) = crate::json::parse(line) else { return };
         let n = |k: &str| v.num_of(k).unwrap_or(0.0);
         let label = v.str_of("label");
-        let g = by.entry(if label.is_empty() { v.str_of("unit").to_string() } else { label.to_string() }).or_default();
+        let key = if !details {
+            crate::links::ALL_JOBS.to_string()
+        } else if label.is_empty() {
+            v.str_of("unit").to_string()
+        } else {
+            label.to_string()
+        };
+        let g = by.entry(key).or_default();
         let wall = n("wall");
         g.jobs += 1;
         g.wall += wall;
@@ -2261,16 +2299,24 @@ impl Recent {
     /// Append the summaries that ended at or after `since` (comma-separated);
     /// false, writing nothing, when `since` reaches back past what is held.
     fn write(&self, since: i64, out: &mut String) -> bool {
+        let mut first = true;
+        self.each(since, &mut |l| {
+            if !std::mem::take(&mut first) {
+                out.push(',');
+            }
+            out.push_str(l);
+        })
+    }
+
+    /// Call `f` with each summary that ended at or after `since`, oldest
+    /// first; false, calling nothing, when `since` reaches back past what
+    /// is held.
+    fn each(&self, since: i64, f: &mut dyn FnMut(&str)) -> bool {
         if since < self.floor {
             return false;
         }
-        let mut first = true;
         for (_, l) in self.lines.iter().filter(|(e, _)| *e >= since) {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str(l);
+            f(l);
         }
         true
     }
@@ -2455,23 +2501,42 @@ mod tests {
     }
 
     /// The safe view (`[api] agent_details`): a job's agent-coord agent
-    /// and repository are empty, live and finished; its label stays.
+    /// and repository are empty, live and finished; its label is "job N",
+    /// the same for the same lease in every answer; a service's unit name
+    /// is withheld; the numbers stay; the groups are one.
     #[test]
-    fn agent_and_repo_are_withheld_without_details() {
+    fn agent_repo_and_label_are_withheld_without_details() {
         let tmp = TmpDir::new("jobsdetails");
         let mut cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
         crate::config::finish(&mut cfg);
         let mut t = Tracker::new(&cfg).unwrap();
         let now = sys::now();
-        let lease = |id: &str| Lease { id: id.into(), label: "build \"as\":\"x".into(), agent: "wt-7".into(), repo: "me/secret".into(), ..Default::default() };
-        let done = Job::new(lease("L1"), "agent-coord-L1-1.scope", now - 100);
-        let mut line = String::new();
-        summary_json(&mut line, &done, now - 10);
-        t.recent.push(now - 10, line.clone());
-        t.recent.push(now - 5, line);
-        let mut live = Job::new(lease("L2"), "agent-coord-L2-1.scope", now - 50);
+        let lease = |id: &str| Lease {
+            id: id.into(),
+            label: "build \"as\":\"x secret-label".into(),
+            agent: "wt-7".into(),
+            repo: "me/secret".into(),
+            cores: 4.0,
+            ..Default::default()
+        };
+        let done = Job::new(lease("L9001"), "agent-coord-L9001-1.scope", now - 100);
+        let named = Job::new(lease("L9003"), "secret-build.service", now - 100);
+        // in memory (`j`) and in the month file (the groups)
+        let mut file = String::new();
+        for (j, end) in [(&done, now - 10), (&done, now - 5), (&named, now - 4)] {
+            let mut line = String::new();
+            summary_json(&mut line, j, end);
+            file.push_str(&line);
+            file.push('\n');
+            t.recent.push(end, line);
+        }
+        std::fs::create_dir_all(&t.files.dir).unwrap();
+        std::fs::write(t.files.dir.join(format!("{}.jsonl", month_name(now - 4))), file).unwrap();
+        let mut live = Job::new(lease("L9002"), "pid-4242", now - 50);
         live.alive = true;
         t.jobs.push(live);
+        let (n1, n2, n3) = (crate::links::job_label("L9001"), crate::links::job_label("L9002"), crate::links::job_label("L9003"));
+        assert!(n1 != n2 && n2 != n3 && n1 != n3);
         for groups in [false, true] {
             let (mut full, mut safe) = (String::new(), String::new());
             if groups {
@@ -2481,18 +2546,36 @@ mod tests {
                 t.write_json_with_agents(&mut full, now - 3600, &[], true);
                 t.write_json_with_agents(&mut safe, now - 3600, &[], false);
             }
-            assert!(full.contains("wt-7") && full.contains("me/secret"), "{full}");
-            assert!(!safe.contains("wt-7") && !safe.contains("me/secret"), "{safe}");
+            assert!(full.contains("wt-7") && full.contains("me/secret") && full.contains("secret-label"), "{full}");
+            for secret in ["wt-7", "me/secret", "secret", "build", "\\\""] {
+                assert!(!safe.contains(secret), "{secret}: {safe}");
+            }
             let v = crate::json::parse(&safe).unwrap();
             let jobs: Vec<&crate::json::Value> = ["live", "done"].iter().filter_map(|k| v.get(k)?.as_arr()).flatten().collect();
-            assert_eq!(jobs.len(), if groups { 1 } else { 3 }, "{safe}");
+            assert_eq!(jobs.len(), if groups { 1 } else { 4 }, "{safe}");
             for j in jobs {
-                assert_eq!((j.str_of("label"), j.str_of("as"), j.str_of("repo")), ("build \"as\":\"x", "", ""));
+                let want = match j.str_of("lease") {
+                    "L9001" => (n1.as_str(), "agent-coord-L9001-1.scope"),
+                    "L9002" => (n2.as_str(), "pid-4242"),
+                    _ => (n3.as_str(), ""),
+                };
+                assert_eq!((j.str_of("label"), j.str_of("unit"), j.str_of("as"), j.str_of("repo")), (want.0, want.1, "", ""), "{safe}");
+                assert_eq!(j.num_of("res_cores"), Some(4.0), "the numbers stay");
+            }
+            if groups {
+                let g = v.get("groups").and_then(|g| g.as_arr()).unwrap();
+                assert_eq!(g.len(), 1, "{safe}");
+                assert_eq!((g[0].str_of("label"), g[0].num_of("jobs")), (crate::links::ALL_JOBS, Some(3.0)));
             }
         }
         let mut out = String::new();
-        withhold_agent(r#"{"as":"a\\","repo":"r\"x","k":1},{"label":"l","as":"","repo":"r"}"#, &mut out);
-        assert_eq!(out, r#"{"as":"a\\","repo":"","k":1},{"label":"l","as":"","repo":""}"#, "a leading key is not a summary's");
+        safe_summary(r#"{"v":1,"lease":"L9009","unit":"x.service","label":"a\\","as":"a\\","repo":"r\"x","k":{"label":"inner"}}"#, &mut out);
+        let n9 = crate::links::job_label("L9009");
+        assert_eq!(
+            out,
+            format!(r#"{{"v":1,"lease":"L9009","unit":"","label":"{n9}","as":"","repo":"","k":{{"label":"inner"}}}}"#),
+            "only the summary's own keys"
+        );
     }
 
     /// Totals by label: summed per label (the most energy first), the
@@ -2515,7 +2598,7 @@ mod tests {
         .join("\n");
         std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body).unwrap();
         let mut out = String::new();
-        groups_json(&dir.0, now - 7 * 86400, &mut out);
+        groups_json(&dir.0, now - 7 * 86400, true, &mut out);
         let v = crate::json::parse(&format!("{{\"x\":0{out}}}")).unwrap();
         let g = v.get("groups").and_then(crate::json::Value::as_arr).unwrap();
         assert_eq!(g.len(), 2, "{out}");
@@ -2525,7 +2608,7 @@ mod tests {
         assert_eq!(v.num_of("oldest"), None, "the files reach back far enough");
         // a year asked, the files keep from the oldest job on
         let mut out = String::new();
-        groups_json(&dir.0, now - 365 * 86400, &mut out);
+        groups_json(&dir.0, now - 365 * 86400, true, &mut out);
         assert!(out.contains(&format!(r#""oldest":{}"#, now - 40 * 86400)), "{out}");
     }
 

@@ -1984,8 +1984,15 @@ mod tests {
             msg: "claude session in secret-project (secret title) waiting for input for 2m".into(),
             ..Default::default()
         };
-        let job =
-            Job { lease: "L9".into(), label: "build".into(), agent: "secret-agent".into(), repo: "/home/me/secret-repo".into(), start: 100, ..Job::default() };
+        let job = Job {
+            lease: "L9".into(),
+            label: "secret-label".into(),
+            unit: "secret-unit.service".into(),
+            agent: "secret-agent".into(),
+            repo: "/home/me/secret-repo".into(),
+            start: 100,
+            ..Job::default()
+        };
         let mut v = vec![
             EventKind::AgentStarted(session.clone()),
             EventKind::AgentWaiting(AgentSession { state: "idle".into(), ..session.clone() }),
@@ -2051,7 +2058,10 @@ mod tests {
     #[cfg(feature = "net")]
     #[test]
     fn events_follow_each_connections_view() {
-        let secrets = ["5e55-secret-id", "secret-project", "secret-branch", "secret title", "secret-arg", "5e55-sec", "secret-agent", "secret-repo"];
+        let secrets = [
+            "5e55-secret-id", "secret-project", "secret-branch", "secret title", "secret-arg", "5e55-sec", "secret-agent", "secret-repo", "secret-label",
+            "secret-unit",
+        ];
         let kinds = every_kind();
         let check = |text: &str, open: bool, what: &str| {
             let got = ev::parse(text.as_bytes());
@@ -2061,8 +2071,10 @@ mod tests {
             }
             // without details the session is still told apart by its id
             assert!(text.contains("ev=agent.started\tid=1\tkind=claude\tstate=working\tpid=4242"), "{what}: {text}");
-            // a job keeps its label
-            assert!(text.contains("ev=job.started\tlease=L9\tlabel=build\t"), "{what}: {text}");
+            // a job's label: its own, or "job N" (the same in every view
+            // without details)
+            let label = if open { "secret-label".to_string() } else { crate::links::job_label("L9") };
+            assert!(text.contains(&format!("ev=job.started\tlease=L9\tlabel={label}\t")), "{what}: {text}");
             if !open && cfg!(feature = "alerts") {
                 assert!(text.contains("subject=agents.claude\t") && text.contains("msg=claude session waiting for input for 2m"), "{what}: {text}");
             }

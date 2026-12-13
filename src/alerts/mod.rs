@@ -941,8 +941,9 @@ pub fn for_client(a: &Alert, details: bool) -> Option<Alert> {
 const JOB_AGENT: &str = "; leased by ";
 
 /// An alert without agent details (`[api] agent_details`): a `jobs.done`
-/// alert without the agent-coord agent that held the job (its label
-/// stays); an `agents.waiting` alert with subject `agents.KIND`, and "KIND
+/// alert without the agent-coord agent that held the job, and with the
+/// job's safe-view label ("job 3 finished after 1h (L7)",
+/// `links::job_label`) in place of its own; an `agents.waiting` alert with subject `agents.KIND`, and "KIND
 /// session waiting for input for 5m" in place of the place and title
 /// (cleared: and of the subject). None: not such an alert (one of a rule
 /// since removed is told by its subject and message).
@@ -950,8 +951,29 @@ fn without_details(a: &Alert) -> Option<Alert> {
     if let Some(lease) = a.subject.strip_prefix("jobs.")
         && a.msg.starts_with("job ")
     {
-        // one we cannot take apart may hold an agent anywhere: withheld
-        let msg = split_job_msg(lease, &a.msg).map_or_else(|| format!("job {lease} finished"), |(m, _)| m);
+        // written anew from the run time and the lease: nothing of the
+        // label or the agent comes through (one we cannot take apart may
+        // hold them anywhere; whether it used the GPU: not told then)
+        let head = split_job_msg(lease, &a.msg).map(|(m, _)| m);
+        let gpu = head.as_ref().is_some_and(|m| m.ends_with(JOB_GPU));
+        // the run time as the message says it (older ones to the second),
+        // else from the alert's value
+        let span = head
+            .as_deref()
+            .map(|m| m.strip_suffix(JOB_GPU).unwrap_or(m))
+            .map(|m| m.strip_suffix(&format!(" ({lease})")).unwrap_or(m))
+            .and_then(|m| m.rsplit_once(" finished after ").map(|(_, s)| s.to_string()))
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b"smhd".contains(&b)))
+            .or_else(|| a.value.filter(|v| v.is_finite() && *v >= 0.0).map(|v| crate::textfmt::span(v as i64)));
+        let mut msg = crate::links::job_label(lease);
+        msg.push_str(" finished");
+        if let Some(span) = span {
+            let _ = write!(msg, " after {span}");
+        }
+        let _ = write!(msg, " ({lease})");
+        if gpu {
+            msg.push_str(JOB_GPU);
+        }
         return Some(Alert { msg, ..a.clone() });
     }
     let mut parts = a.subject.split('.');

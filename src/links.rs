@@ -108,3 +108,74 @@ pub fn agents_for_jobs(agents: Option<&mut crate::features::AgentsTracker>, jobs
 pub fn jobs_for_agents(jobs: Option<&crate::features::JobsTracker>) -> Vec<JobLink> {
     jobs.map(|j| j.live_links()).unwrap_or_default()
 }
+
+/// The one group of a `j` answer with `JOBS_GROUPS` in the safe view
+/// (`[api] agent_details` withheld): the finished jobs are not told apart
+/// by label there.
+pub const ALL_JOBS: &str = "all jobs";
+
+/// Most jobs numbered one after another (`job_label`); past it a job's
+/// number comes from a keyed hash, so that the map stays bounded.
+const JOB_NAMES_MAX: usize = 100_000;
+
+/// A job's label in the safe view (`[api] agent_details` withheld): "job
+/// N", for the job's lease id (`key`; its unit for a job without one). The
+/// same lease keeps its number while the daemon runs, in every answer,
+/// event and alert; numbers go up in the order the daemon first shows the
+/// jobs, so nothing of the real label (not its length, not a prefix) is in
+/// it. Past `JOB_NAMES_MAX` jobs, a keyed hash (as for agent session ids)
+/// numbers the rest from there on.
+pub fn job_label(key: &str) -> String {
+    use std::collections::HashMap;
+    use std::hash::BuildHasher;
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<(HashMap<String, u64>, std::collections::hash_map::RandomState)>> = OnceLock::new();
+    let m = NAMES.get_or_init(|| Mutex::new((HashMap::new(), std::collections::hash_map::RandomState::new())));
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    let (names, key_state) = &mut *g;
+    let n = match names.get(key) {
+        Some(&n) => n,
+        None if names.len() < JOB_NAMES_MAX => {
+            let n = names.len() as u64 + 1;
+            names.insert(key.to_string(), n);
+            n
+        }
+        None => JOB_NAMES_MAX as u64 + 1 + key_state.hash_one(key) % (1 << 40),
+    };
+    format!("job {n}")
+}
+
+/// A job's unit in the safe view: an agent-coord scope
+/// (`agent-coord-L7-2.scope`) or a macOS process tree (`pid-123`) names
+/// nothing but the lease and a number, and stays; a service's own name
+/// (`agent-coord run --unit NAME`, a launchd label) is withheld (empty).
+pub fn job_unit_safe(unit: &str) -> &str {
+    let scope = unit
+        .strip_prefix("agent-coord-L")
+        .and_then(|r| r.strip_suffix(".scope"))
+        .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit() || b == b'-'));
+    let tree = unit.strip_prefix("pid-").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    if scope || tree { unit } else { "" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_labels_are_numbered_and_stable() {
+        let a = job_label("links-test-L1");
+        let b = job_label("links-test-L2");
+        assert_ne!(a, b);
+        assert_eq!(job_label("links-test-L1"), a, "the same lease: the same name");
+        for s in [&a, &b] {
+            let n = s.strip_prefix("job ").unwrap();
+            assert!(n.parse::<u64>().unwrap() > 0, "{s}");
+        }
+        assert_eq!(job_unit_safe("agent-coord-L7-9.scope"), "agent-coord-L7-9.scope");
+        assert_eq!(job_unit_safe("pid-123"), "pid-123");
+        for named in ["project-build.service", "org.example.build", "agent-coord-Lx.scope", "pid-", "agent-coord-L.scope", "pid-12a"] {
+            assert_eq!(job_unit_safe(named), "", "{named}");
+        }
+    }
+}

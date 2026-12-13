@@ -953,7 +953,14 @@ impl View {
                 break;
             }
             *shown += 1;
-            let name = if g.label.is_empty() { std::borrow::Cow::Borrowed("-") } else { cx.work(Kind::Job, &g.label) };
+            // a safe-view daemon's one group names no work: as it is
+            let name = if g.label.is_empty() {
+                std::borrow::Cow::Borrowed("-")
+            } else if g.label == crate::links::ALL_JOBS {
+                std::borrow::Cow::Borrowed(crate::links::ALL_JOBS)
+            } else {
+                cx.work(Kind::Job, &g.label)
+            };
             s.text(0, *y, &name, Style::PLAIN, name_w);
             let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
             let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, cx.human(g.vram_peak, "")) } else { sf!(48, "") };
@@ -1336,6 +1343,47 @@ mod tests {
         f.set_fleet(&[("mac".into(), &a), ("gpu-box".into(), &b)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())], 0);
         let all = draw(&f);
         assert!(all.contains("gpu-box") && all.contains("€0.1000") && all.contains(" 30 jobs "), "{all}");
+    }
+
+    /// A remote daemon's safe view (`[api] agent_details` withheld): its
+    /// "job N" labels show as they are at privacy 0, and at privacy 1 get
+    /// the TUI's own "job N" (never "job job 3"); its one group, "all
+    /// jobs", shows as it is either way.
+    #[test]
+    fn generic_labels_from_a_safe_view_daemon() {
+        let now = sys::now();
+        let jobs = format!(
+            r#"{{"live":[{{"lease":"L7","unit":"","label":"job 3","as":"","repo":"","now":{{"w":5}}}}],
+               "done":[{{"lease":"L5","unit":"agent-coord-L5-9.scope","label":"job 1","as":"","repo":"","end":{},"wall":60}}],"agent_coord":true}}"#,
+            now - 100
+        );
+        let groups = format!(
+            r#"{{"live":[],"from":{},"groups":[{{"label":"all jobs","jobs":4,"wall_s":600,"used_core_h":1,"res_core_h":2,"cores_p95_max":2,"mem_peak":0,"vram_peak":0,"gpu_h":0,"wh":20}}],"groups_more":0,"agent_coord":true}}"#,
+            now - 7 * DAY
+        );
+        let anon = super::super::anon::Anon::new();
+        let draw = |v: &View, privacy: u8| {
+            let cx = Ctx { privacy, anon: &anon, ..Ctx::DEFAULT };
+            let mut s = Screen::default();
+            s.resize(140, 14);
+            v.draw(&cx, &mut s, "box", true, Some(true), None, "$", false);
+            (0..s.h).map(|y| s.back[y * 140..(y + 1) * 140].iter().map(|c| c.ch).collect::<String>() + "\n").collect::<String>()
+        };
+        let mut v = View::default();
+        v.on_jobs(jobs.as_bytes());
+        let open = draw(&v, 0);
+        assert!(open.contains("job 3") && open.contains("job 1"), "{open}");
+        let hidden = draw(&v, 1);
+        assert!(!hidden.contains("job job") && hidden.contains("job 1") && hidden.contains("job 2"), "{hidden}");
+        let mut v = View::default();
+        v.on_jobs(b"{\"live\":[],\"done\":[],\"agent_coord\":true}");
+        assert!(v.on_key(b'd', 0));
+        v.groups_supported = true;
+        v.on_jobs(groups.as_bytes());
+        for privacy in [0, 1] {
+            let all = draw(&v, privacy);
+            assert!(all.contains("all jobs") && !all.contains("job job"), "{privacy}: {all}");
+        }
     }
 
     #[test]
