@@ -280,9 +280,28 @@ mod alerts_off {
         pub fn write_answer(&self, _out: &mut String, _now: i64, _details: bool) {
             match *self {}
         }
+        pub fn active_alerts(&self) -> Vec<crate::proto::alerts::Alert> {
+            match *self {}
+        }
+        pub fn cleared(&self) -> std::iter::Empty<&crate::proto::alerts::Alert> {
+            match *self {}
+        }
         pub fn shutdown(&mut self) {
             match *self {}
         }
+    }
+}
+
+/// An alert as a client gets it (`alerts::for_client`): None, `a` as it is.
+pub fn alert_for_client(a: &crate::proto::alerts::Alert, details: bool) -> Option<crate::proto::alerts::Alert> {
+    #[cfg(feature = "alerts")]
+    {
+        crate::alerts::for_client(a, details)
+    }
+    #[cfg(not(feature = "alerts"))]
+    {
+        let _ = (a, details);
+        None
     }
 }
 
@@ -375,6 +394,9 @@ mod off {
             match *self {}
         }
         pub fn waiting(&mut self, _now: i64) -> Vec<crate::links::AgentWaiting> {
+            match *self {}
+        }
+        pub fn sessions(&mut self, _now: i64) -> Vec<crate::links::AgentSnap> {
             match *self {}
         }
         pub fn match_jobs(&mut self, _now: i64, _jobs: &[crate::links::JobLink], _details: bool) -> Vec<crate::links::AgentLink> {

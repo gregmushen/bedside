@@ -807,6 +807,16 @@ impl Engine {
         v
     }
 
+    /// The active alerts, newest first, for the daemon's events.
+    pub fn active_alerts(&self) -> Vec<Alert> {
+        self.active()
+    }
+
+    /// The cleared alerts kept, newest first, for the daemon's events.
+    pub fn cleared(&self) -> impl Iterator<Item = &Alert> {
+        self.history.iter()
+    }
+
     /// The `W` answer: the time, the active alerts, the cleared ones.
     /// Without `details` (`[api] agent_details` keeps them from this
     /// client) a waiting session's id, place and title, and the agent that
@@ -818,23 +828,9 @@ impl Engine {
 
     fn write_list(&self, out: &mut String, details: bool) {
         for a in self.active().iter().chain(self.history.iter()) {
-            let redacted;
-            let a = match (details, without_details(a)) {
-                (false, Some(r)) => {
-                    redacted = r;
-                    &redacted
-                }
-                _ => a,
-            };
-            if a.rule.len() + a.subject.len() + a.msg.len() > 3 * MAX_TEXT {
-                let mut b = a.clone();
-                for s in [&mut b.rule, &mut b.subject, &mut b.msg] {
-                    let n = sys::str_prefix(s, MAX_TEXT).len();
-                    s.truncate(n);
-                }
-                wire::write_line(out, &b);
-            } else {
-                wire::write_line(out, a);
+            match for_client(a, details) {
+                Some(b) => wire::write_line(out, &b),
+                None => wire::write_line(out, a),
             }
         }
     }
@@ -921,6 +917,23 @@ fn waiting_subject(w: &AgentWaiting) -> String {
 
 /// What follows a waiting session's description in its messages.
 const WAITING_FOR: &str = " waiting for input for ";
+
+/// `a` as a client gets it: without a waiting session's id, place and
+/// title, or a finished job's agent, unless it gets `details`, and its texts cut to `MAX_TEXT`. None:
+/// `a` as it is.
+pub fn for_client(a: &Alert, details: bool) -> Option<Alert> {
+    let mut b = if details { None } else { without_details(a) };
+    let c = b.as_ref().unwrap_or(a);
+    if c.rule.len() + c.subject.len() + c.msg.len() > 3 * MAX_TEXT {
+        let mut c = c.clone();
+        for s in [&mut c.rule, &mut c.subject, &mut c.msg] {
+            let n = sys::str_prefix(s, MAX_TEXT).len();
+            s.truncate(n);
+        }
+        b = Some(c);
+    }
+    b
+}
 
 /// What comes before the agent-coord agent that held a job, at the end of
 /// a `jobs.done` message.

@@ -1345,8 +1345,26 @@ fn link_sessions_to_jobs_and_session_spark() {
     tr.procs =
         vec![procs::Agent { kind: Some(Kind::Claude), pid: 500, start: 1, cwd: "/w/wt-a".into(), cpu_ns: 0, rss: 1024, nprocs: 2, pids: vec![500, 501] }];
     let jobs = vec![
-        crate::links::JobLink { lease: "L10".into(), label: "build".into(), agent: "other".into(), repo: "".into(), pid: 501, cpu_h: 0.25, mem_peak: 2 << 30 },
-        crate::links::JobLink { lease: "L11".into(), label: "test".into(), agent: "wt-a".into(), repo: "".into(), pid: 0, cpu_h: 0.5, mem_peak: 1 << 30 },
+        crate::links::JobLink {
+            lease: "L10".into(),
+            label: "build".into(),
+            agent: "other".into(),
+            repo: "".into(),
+            pid: 501,
+            cpu_h: 0.25,
+            mem_peak: 2 << 30,
+            ..Default::default()
+        },
+        crate::links::JobLink {
+            lease: "L11".into(),
+            label: "test".into(),
+            agent: "wt-a".into(),
+            repo: "".into(),
+            pid: 0,
+            cpu_h: 0.5,
+            mem_peak: 1 << 30,
+            ..Default::default()
+        },
         crate::links::JobLink {
             lease: "L99".into(),
             label: "unrelated".into(),
@@ -1355,6 +1373,7 @@ fn link_sessions_to_jobs_and_session_spark() {
             pid: 999,
             cpu_h: 1.0,
             mem_peak: 1 << 30,
+            ..Default::default()
         },
     ];
     let mut out = String::new();

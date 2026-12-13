@@ -111,6 +111,18 @@
 //! # }
 //! ```
 //!
+//! # Events
+//!
+//! [`Client::subscribe_events`] subscribes with events: the daemon pushes
+//! what changes on the host (agent sessions starting, working, waiting
+//! and ending; jobs starting and ending; sockets starting and stopping to
+//! listen; alerts firing and clearing) between the samples.
+//! [`Subscription::events`] takes those that have arrived,
+//! [`Subscription::next_event`] waits for the next; samples arriving
+//! meanwhile are held for [`Subscription::next`]. A client that stops
+//! reading loses events to one [`EventKind::Resync`], after which it asks
+//! for the state again.
+//!
 //! # Timeouts and cancelling
 //!
 //! Timeouts are `Option<Duration>`; None waits for as long as it takes.
@@ -197,6 +209,7 @@ mod win;
 
 pub use addr::Addr;
 pub use bedside_proto as proto;
+pub use bedside_proto::events::{AgentDetails, AgentSession, Event, EventKind, Job};
 pub use bedside_proto::info::{Filesystem, Gpu, GpuVendor, Info};
 pub use bedside_proto::listening::{EnvStatus, Listener, Listening, Proto};
 pub use bedside_proto::procs::{Process, Processes, SortKey};
@@ -223,6 +236,11 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// kept). At one sample a second that is 17 minutes of samples.
 pub const MAX_HELD: usize = 1024;
 
+/// Most events a [`Subscription`] keeps until [`Subscription::events`] or
+/// [`Subscription::next_event`] takes them; past it they are dropped for
+/// one [`EventKind::Resync`], as the daemon does with its own queue.
+pub const MAX_EVENTS: usize = 4096;
+
 /// The frame of a history request, checked as [`Client::history`] says.
 fn history_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<u8>, ConnError> {
     proto::check_query(start, end, step, names).map_err(ServerError::from_name)?;
@@ -248,10 +266,15 @@ pub(crate) fn decode_listening(p: &[u8]) -> Result<Listening, ConnError> {
 /// one answer, in order, so a late one is recognised by its place).
 #[derive(Default)]
 struct Pending {
-    /// live frames (`L`, `D`), oldest first; read before the connection's
+    /// live frames (`L`, `D`, `Y`), oldest first; read before the connection's
     held: VecDeque<(u8, Vec<u8>)>,
     /// the `L` frames in `held`
     held_live: usize,
+    /// the `Y` frames in `held`
+    held_events: usize,
+    /// events in `Y` frames dropped from `held` (past [`MAX_HELD`]): owed
+    /// as one [`EventKind::Resync`]
+    events_lost: u64,
     /// answers still to come for requests that timed out: skipped
     stale: usize,
     /// a hello was sent and the daemon's challenge is still to come (a
@@ -272,16 +295,43 @@ impl Pending {
             }
             self.held_live += 1;
         }
+        if ty == resp::EVENTS {
+            if self.held_events >= MAX_HELD
+                && let Some(i) = self.held.iter().position(|(t, _)| *t == resp::EVENTS)
+                && let Some((_, f)) = self.held.remove(i)
+            {
+                self.events_lost += proto::events::parse(&f).len() as u64;
+                self.held_events -= 1;
+            }
+            self.held_events += 1;
+        }
         self.held.push_back((ty, p));
     }
 
     /// The oldest held frame.
     fn pop(&mut self) -> Option<(u8, Vec<u8>)> {
         let f = self.held.pop_front()?;
-        if f.0 == resp::LIVE {
-            self.held_live -= 1;
+        match f.0 {
+            resp::LIVE => self.held_live -= 1,
+            resp::EVENTS => self.held_events -= 1,
+            _ => {}
         }
         Some(f)
+    }
+
+    /// Take the held `Y` frames, oldest first; the samples stay held.
+    fn take_events(&mut self) -> Vec<Vec<u8>> {
+        if self.held_events == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.held_events);
+        let mut rest = VecDeque::with_capacity(self.held.len());
+        for (ty, p) in self.held.drain(..) {
+            if ty == resp::EVENTS { out.push(p) } else { rest.push_back((ty, p)) }
+        }
+        self.held = rest;
+        self.held_events = 0;
+        out
     }
 
     /// Wait for the answer to the request just sent: the first frame that
@@ -307,7 +357,7 @@ impl Pending {
                 }
                 match ty {
                     resp::DIRECTORY if directory => return Ok((ty, p)),
-                    resp::LIVE | resp::DIRECTORY => self.hold(ty, p),
+                    resp::LIVE | resp::DIRECTORY | resp::EVENTS => self.hold(ty, p),
                     _ if self.stale > 0 => self.stale -= 1,
                     resp::ERR => return Err(ConnError::from_err_frame(&p)),
                     _ if want.contains(&ty) => return Ok((ty, p)),
@@ -316,7 +366,9 @@ impl Pending {
             }
             // this request's answer is arriving: more of it renews the
             // deadline (a sample or an abandoned answer arriving does not)
-            let answer = |t: u8| !self.hello && if directory { t == resp::DIRECTORY } else { t != resp::LIVE && t != resp::DIRECTORY && self.stale == 0 };
+            let answer = |t: u8| {
+                !self.hello && if directory { t == resp::DIRECTORY } else { t != resp::LIVE && t != resp::DIRECTORY && t != resp::EVENTS && self.stale == 0 }
+            };
             if conn.partial_type().is_some_and(answer) && conn.buffered() > seen {
                 seen = conn.buffered();
                 until = deadline(timeout);
@@ -611,9 +663,47 @@ impl Client {
     /// waits long enough for a daemon that samples less often than the
     /// timeout. (With the usual interval of a second, that changes
     /// nothing.)
-    pub fn subscribe(mut self) -> Result<Subscription, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::encode_subscribe(&mut b);
+    pub fn subscribe(self) -> Result<Subscription, ConnError> {
+        self.subscribe_with(proto::Subscribe::default())
+    }
+
+    /// [`Client::subscribe`], and events too: the daemon tells of agent
+    /// sessions starting, working, waiting and ending, jobs starting and
+    /// ending, sockets starting and stopping to listen, and alerts firing
+    /// and clearing, as they happen ([`Subscription::events`],
+    /// [`Subscription::next_event`]). It says what changes from now on:
+    /// ask for the state as it is (agents, jobs, [`Subscription::listening`],
+    /// alerts) after subscribing, and apply the events to it. An event may
+    /// repeat what an answer already showed. What a connection is told
+    /// follows the daemon's `[api]` disclosure settings, as for the
+    /// answers: without agent details a session is known by its
+    /// [`AgentSession::id`] only, without `proc_args` a listening process
+    /// comes without its command line.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::EventKind;
+    /// let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe_events()?;
+    /// loop {
+    ///     let e = live.next_event(None)?;
+    ///     match e.kind {
+    ///         EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
+    ///         EventKind::JobEnded(j) => println!("job {} ({}) ended", j.lease, j.label),
+    ///         EventKind::Resync { .. } => { /* ask for the state again */ }
+    ///         _ => {}
+    ///     }
+    /// }
+    /// # }
+    /// ```
+    pub fn subscribe_events(self) -> Result<Subscription, ConnError> {
+        self.subscribe_with(proto::Subscribe { flags: proto::SUBSCRIBE_EVENTS })
+    }
+
+    /// Subscribe with the request `sub` ([`Client::subscribe`],
+    /// [`Client::subscribe_events`]).
+    pub fn subscribe_with(mut self, sub: proto::Subscribe) -> Result<Subscription, ConnError> {
+        let mut b = Vec::with_capacity(6);
+        sub.encode(&mut b);
         self.conn.send_req(&b)?;
         // late answers of requests that timed out are skipped on the way
         let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
@@ -630,6 +720,7 @@ impl Client {
             buf: p,
             pend: self.pend,
             interval: self.interval,
+            events: VecDeque::new(),
         };
         s.set_directory()?;
         Ok(s)
@@ -689,6 +780,8 @@ pub struct Subscription {
     pend: Pending,
     /// the sampling interval, from the last info read
     interval: Option<Duration>,
+    /// events not yet taken, oldest first (at most [`MAX_EVENTS`])
+    events: VecDeque<Event>,
 }
 
 impl Subscription {
@@ -716,6 +809,11 @@ impl Subscription {
                         break;
                     }
                 }
+                resp::EVENTS => {
+                    let p = std::mem::take(&mut self.buf);
+                    self.keep_events(&p);
+                    self.buf = p;
+                }
                 // the late answer of a request that timed out
                 _ if self.pend.stale > 0 => self.pend.stale -= 1,
                 resp::ERR => return Err(ConnError::from_err_frame(&self.buf)),
@@ -723,6 +821,100 @@ impl Subscription {
             }
         }
         Ok(got)
+    }
+
+    /// Keep the events of a `Y` payload; past [`MAX_EVENTS`] those waiting
+    /// are dropped for one [`EventKind::Resync`].
+    fn keep_events(&mut self, payload: &[u8]) {
+        let mut new = proto::events::parse(payload);
+        let t_ms = new.first().map_or(0, |e| e.t_ms);
+        let mut lost = std::mem::take(&mut self.pend.events_lost);
+        if self.events.len() + new.len() + usize::from(lost > 0) > MAX_EVENTS {
+            for e in self.events.drain(..).chain(new.drain(..)) {
+                lost += match e.kind {
+                    EventKind::Resync { dropped } => dropped,
+                    _ => 1,
+                };
+            }
+        }
+        if lost > 0 {
+            self.events.push_back(Event { t_ms, kind: EventKind::Resync { dropped: lost } });
+        }
+        self.events.extend(new);
+    }
+
+    /// Read what has arrived without waiting: events are kept, samples
+    /// held for [`Subscription::next`] and the others. Ok(false): the
+    /// connection ended.
+    fn pull_events(&mut self) -> Result<bool, ConnError> {
+        for f in self.pend.take_events() {
+            self.keep_events(&f);
+        }
+        loop {
+            while let Some((ty, p)) = self.conn.poll_frame()? {
+                match ty {
+                    resp::EVENTS => self.keep_events(&p),
+                    resp::LIVE | resp::DIRECTORY => self.pend.hold(ty, p),
+                    _ if self.pend.stale > 0 => self.pend.stale -= 1,
+                    resp::ERR => return Err(ConnError::from_err_frame(&p)),
+                    _ => {}
+                }
+            }
+            match self.conn.fill(Some(Duration::ZERO))? {
+                Fill::Ready => {}
+                Fill::WouldBlock => return Ok(true),
+                Fill::Eof => return Ok(false),
+            }
+        }
+    }
+
+    /// Take the events that have arrived ([`Client::subscribe_events`]),
+    /// oldest first, without waiting; samples that arrived with them stay
+    /// for [`Subscription::next`] and the others. Empty when none has (and
+    /// always on a subscription without events). A connection that ended
+    /// gives the events it sent first, then [`ConnError::Closed`].
+    ///
+    /// The daemon keeps at most 1024 events for a subscriber that does not
+    /// read them; past that, and past [`MAX_EVENTS`] here, they are
+    /// dropped for one [`EventKind::Resync`]: ask for the state again.
+    pub fn events(&mut self) -> Result<Vec<Event>, ConnError> {
+        let open = self.pull_events()?;
+        if !open && self.events.is_empty() {
+            return Err(self.conn.eof_error());
+        }
+        Ok(self.events.drain(..).collect())
+    }
+
+    /// The next event ([`Client::subscribe_events`]), waiting up to
+    /// `timeout` for it (None: no limit; a deadline for the whole wait):
+    /// [`ConnError::Timeout`] if none comes. Samples that arrive meanwhile
+    /// are held, as during a request.
+    pub fn next_event(&mut self, timeout: Option<Duration>) -> Result<Event, ConnError> {
+        let until = timeout.and_then(|t| Instant::now().checked_add(t));
+        loop {
+            let open = self.pull_events()?;
+            if let Some(e) = self.events.pop_front() {
+                return Ok(e);
+            }
+            if !open {
+                return Err(self.conn.eof_error());
+            }
+            let wait = match until {
+                Some(u) => {
+                    let left = u.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(ConnError::Timeout);
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            match self.conn.fill(wait)? {
+                Fill::Ready => {}
+                Fill::Eof => {}
+                Fill::WouldBlock => return Err(ConnError::Timeout),
+            }
+        }
     }
 
     /// The next frame into `buf`: a held one first, else one the
@@ -1190,13 +1382,120 @@ mod tests {
         (c.subscribe().unwrap(), d)
     }
 
+    /// A `Y` frame of `kinds` at `t_ms`.
+    fn events_frame(out: &mut Vec<u8>, t_ms: i64, kinds: &[EventKind]) {
+        let mut text = String::new();
+        proto::events::write_header(&mut text, t_ms);
+        for k in kinds {
+            proto::events::write_line(&mut text, k);
+        }
+        let at = proto::begin(out, resp::EVENTS);
+        out.extend_from_slice(text.as_bytes());
+        proto::end(out, at);
+    }
+
+    fn job(lease: &str) -> EventKind {
+        EventKind::JobStarted(Job { lease: lease.into(), ..Job::default() })
+    }
+
+    /// `subscribe_events` asks for events; they come between the samples
+    /// and are taken apart from them: `next` skips none of the samples and
+    /// `events` none of the events, in whichever order they are called.
+    #[test]
+    fn events_come_between_the_samples() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let c = Client::from_conn(Conn::new(Stream::Local(b)));
+        let mut d = Stream::Local(a);
+        let mut out = Vec::new();
+        directory(&mut out, &[("cpu", 10)]);
+        d.write_all(&out).unwrap();
+        let mut s = c.subscribe_events().unwrap();
+        let mut sent = [0u8; 6];
+        std::io::Read::read_exact(&mut d, &mut sent).unwrap();
+        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, proto::SUBSCRIBE_EVENTS]);
+        assert!(s.events().unwrap().is_empty());
+        let mut out = Vec::new();
+        live(&mut out, 100, &[10]);
+        events_frame(&mut out, 100_500, &[job("L1"), job("L2")]);
+        live(&mut out, 101, &[20]);
+        events_frame(&mut out, 101_500, &[job("L3")]);
+        d.write_all(&out).unwrap();
+        // a sample first: the events after it are kept
+        assert_eq!(s.next().unwrap().time(), 100);
+        assert_eq!(s.next().unwrap().time(), 101);
+        let got = s.events().unwrap();
+        let leases: Vec<(i64, &str)> = got
+            .iter()
+            .map(|e| match &e.kind {
+                EventKind::JobStarted(j) => (e.t_ms, j.lease.as_str()),
+                _ => (0, ""),
+            })
+            .collect();
+        assert_eq!(leases, [(100_500, "L1"), (100_500, "L2"), (101_500, "L3")]);
+        // events first: the samples are held for next
+        let mut out = Vec::new();
+        live(&mut out, 102, &[30]);
+        events_frame(&mut out, 102_500, &[job("L4")]);
+        live(&mut out, 103, &[40]);
+        d.write_all(&out).unwrap();
+        let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease == "L4"));
+        assert_eq!(s.next().unwrap().time(), 102);
+        assert_eq!(s.next().unwrap().time(), 103);
+        assert!(matches!(s.next_event(Some(Duration::from_millis(20))), Err(ConnError::Timeout)));
+        // events that come while a request waits are kept for later
+        let mut out = Vec::new();
+        events_frame(&mut out, 104_000, &[job("L5")]);
+        text_answer(&mut out, resp::INFO, b"host=h\n");
+        d.write_all(&out).unwrap();
+        assert_eq!(s.info().unwrap().host(), Some("h"));
+        assert_eq!(s.events().unwrap().len(), 1);
+        // the connection ends: the events it sent, then Closed
+        let mut out = Vec::new();
+        events_frame(&mut out, 105_000, &[job("L6")]);
+        d.write_all(&out).unwrap();
+        drop(d);
+        assert_eq!(s.events().unwrap().len(), 1);
+        assert!(s.events().unwrap_err().is_closed());
+    }
+
+    /// Events nobody takes are kept up to MAX_EVENTS; past that they are
+    /// dropped for one resync that counts them, and the newer ones follow.
+    #[test]
+    fn events_not_taken_end_in_one_resync() {
+        let (mut s, mut d) = subscribed();
+        let per = 100;
+        let frames = MAX_EVENTS / per + 2;
+        let kinds: Vec<EventKind> = (0..per).map(|i| job(&format!("L{i}"))).collect();
+        let mut out = Vec::new();
+        for f in 0..frames {
+            events_frame(&mut out, f as i64, &kinds);
+        }
+        // more than a socket buffer: written while the client reads
+        let w = std::thread::spawn(move || {
+            d.write_all(&out).unwrap();
+            d
+        });
+        // reading for samples keeps the events, which nobody takes
+        while !w.is_finished() {
+            assert!(s.latest().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _d = w.join().unwrap();
+        let got = s.events().unwrap();
+        let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
+        assert!(got.len() <= MAX_EVENTS);
+        assert_eq!(dropped as usize + got.len() - 1, frames * per);
+        assert!(got[1..].iter().all(|e| matches!(e.kind, EventKind::JobStarted(_))));
+    }
+
     /// Samples of one second have distinct times, to the millisecond.
     #[test]
     fn sample_times_to_the_millisecond() {
         let (mut s, mut d) = subscribed();
-        let mut sent = [0u8; 5];
+        let mut sent = [0u8; 6];
         std::io::Read::read_exact(&mut d, &mut sent).unwrap();
-        assert_eq!(sent, [1, 0, 0, 0, req::SUBSCRIBE]);
+        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, 0]);
         let mut out = Vec::new();
         for ms in [0, 250, 500, 750] {
             proto::encode_live(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
@@ -1569,7 +1868,7 @@ mod tests {
         d.write_all(&out).unwrap();
         assert!(matches!(s.info(), Err(ConnError::Corrupt { .. })));
         let mut b = Vec::new();
-        proto::simple(&mut b, req::SUBSCRIBE);
+        proto::encode_subscribe(&mut b);
         assert!(matches!(s.request(&b, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
         let mut b = Vec::new();
         proto::simple(&mut b, req::INFO);
@@ -1696,10 +1995,10 @@ mod tests {
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
-            // the subscribe (5 bytes), then the info request (5)
-            let mut sent = [0u8; 10];
+            // the subscribe (6 bytes), then the info request (5)
+            let mut sent = [0u8; 11];
             std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
-            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
+            assert_eq!((sent[4], sent[10]), (req::SUBSCRIBE, req::INFO));
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();
@@ -1720,7 +2019,7 @@ mod tests {
         let _keep = a;
         let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
         let mut f = Vec::new();
-        proto::simple(&mut f, req::SUBSCRIBE);
+        proto::encode_subscribe(&mut f);
         proto::simple(&mut f, req::INFO);
         assert!(matches!(c.request(&f, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
     }

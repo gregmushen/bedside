@@ -16,6 +16,10 @@ pub struct JobLink {
     pub pid: i32,
     pub cpu_h: f64,
     pub mem_peak: u64,
+    /// when the job started (Unix seconds) and its unit, for the daemon's
+    /// job events
+    pub start: i64,
+    pub unit: String,
 }
 
 /// Agent session matched to a live job lease (for `req::JOBS` JSON).
@@ -49,6 +53,26 @@ pub struct AgentWaiting {
     pub since: i64,
     /// where it runs: the repository (and worktree), or the directory
     pub place: String,
+    pub title: String,
+}
+
+/// A coding-agent session as the agents answer lists it, for the daemon's
+/// events (`AgentsTracker::sessions`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AgentSnap {
+    pub kind: &'static str,
+    /// the session id (empty: a process without a log)
+    pub session: String,
+    pub pid: i32,
+    /// `working`, `idle` or `recent`, as in the agents answer
+    pub state: &'static str,
+    pub model: String,
+    pub start: i64,
+    pub last: i64,
+    pub cwd: String,
+    pub repo: String,
+    pub worktree: String,
+    pub branch: String,
     pub title: String,
 }
 

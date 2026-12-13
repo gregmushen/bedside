@@ -58,7 +58,7 @@ impl<'a> Source<'a> {
             Ok(mut cn) => {
                 let mut b = Vec::new();
                 proto::simple(&mut b, proto::req::INFO);
-                proto::simple(&mut b, proto::req::SUBSCRIBE);
+                proto::encode_subscribe(&mut b);
                 cn.send(&b)?;
                 let info = String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?).into_owned();
                 let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;

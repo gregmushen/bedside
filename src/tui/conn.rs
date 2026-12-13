@@ -212,7 +212,7 @@ impl<'c> State<'c> {
         self.local = None;
         let mut b = Vec::with_capacity(16);
         proto::simple(&mut b, proto::req::INFO);
-        proto::simple(&mut b, proto::req::SUBSCRIBE);
+        proto::encode_subscribe(&mut b);
         let _ = cn.send(&b);
         self.conn = Some(cn);
         self.status.clear();

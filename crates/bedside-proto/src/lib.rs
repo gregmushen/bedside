@@ -19,7 +19,7 @@
 //! // ask for the daemon's info and subscribe to live samples
 //! let mut out = Vec::new();
 //! proto::simple(&mut out, req::INFO);
-//! proto::simple(&mut out, req::SUBSCRIBE);
+//! proto::encode_subscribe(&mut out);
 //! // a history query: CPU and memory over an hour, 60 s buckets
 //! proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
 //! assert_eq!(&out[..5], &[1, 0, 0, 0, b'i']);
@@ -45,6 +45,7 @@
 pub mod alerts;
 pub mod auth;
 pub mod codec;
+pub mod events;
 pub mod info;
 pub mod listening;
 pub mod procs;
@@ -94,8 +95,8 @@ pub fn sane_time(t: i64) -> bool {
 pub mod req {
     /// no payload: the daemon's info (answer `I`)
     pub const INFO: u8 = b'i';
-    /// no payload: live samples (answer `D`, then `L` every sample; see
-    /// [`crate::encode_subscribe`])
+    /// u8 flags: live samples (answer `D`, then `L` every sample, and `Y`
+    /// events with [`crate::SUBSCRIBE_EVENTS`]; see [`crate::Subscribe`])
     pub const SUBSCRIBE: u8 = b's';
     /// history (answer `C`; see [`crate::encode_query`])
     pub const QUERY: u8 = b'c';
@@ -180,6 +181,9 @@ pub mod resp {
     pub const LISTENING: u8 = b'T';
     /// text: storage facts (see [`crate::storage`])
     pub const STORAGE: u8 = b'V';
+    /// text: events, on a subscription that asked for them
+    /// ([`crate::SUBSCRIBE_EVENTS`], [`crate::events`]); not an answer
+    pub const EVENTS: u8 = b'Y';
 }
 
 /// The error names a daemon sends in an `E` frame (text) instead of the
@@ -619,15 +623,64 @@ pub fn decode_directory(payload: &[u8]) -> Result<Directory, Corrupt> {
     Ok(Directory { generation, series })
 }
 
-/// A subscribe frame (`s`, no payload).
+/// [`Subscribe`] flag: interleave event frames (`Y`, [`crate::events`])
+/// with the live samples.
+pub const SUBSCRIBE_EVENTS: u8 = 1;
+
+/// A subscribe request (`s`) as the frame carries it: u8 flags
+/// ([`SUBSCRIBE_EVENTS`]; the other bits are reserved and must be 0). Every
+/// field is always there; a payload of another length, or with a reserved
+/// bit set, is `E` `Corrupt`.
+///
+/// ```
+/// use bedside_proto::{SUBSCRIBE_EVENTS, Subscribe};
+///
+/// let s = Subscribe { flags: SUBSCRIBE_EVENTS };
+/// let mut b = Vec::new();
+/// s.encode(&mut b);
+/// assert_eq!(b, [2, 0, 0, 0, b's', 1]);
+/// assert_eq!(Subscribe::decode(&b[5..]).unwrap(), s);
+/// assert!(Subscribe::decode(&[]).is_err() && Subscribe::decode(&[2]).is_err());
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Subscribe {
+    /// `SUBSCRIBE_*` flags
+    pub flags: u8,
+}
+
+impl Subscribe {
+    /// The `s` frame.
+    pub fn encode(&self, b: &mut Vec<u8>) {
+        let at = begin(b, req::SUBSCRIBE);
+        b.push(self.flags);
+        end(b, at);
+    }
+
+    /// Read an `s` payload (after the type byte): Corrupt when it is not
+    /// exactly the fields above, or sets a reserved bit.
+    pub fn decode(payload: &[u8]) -> Result<Subscribe, Corrupt> {
+        match payload {
+            [flags] if flags & !SUBSCRIBE_EVENTS == 0 => Ok(Subscribe { flags: *flags }),
+            _ => Err(Corrupt),
+        }
+    }
+
+    /// Whether it asks for event frames.
+    pub fn events(&self) -> bool {
+        self.flags & SUBSCRIBE_EVENTS != 0
+    }
+}
+
+/// A subscribe frame (`s`) for live samples only ([`Subscribe`] with no
+/// flags).
 ///
 /// ```
 /// let mut b = Vec::new();
 /// bedside_proto::encode_subscribe(&mut b);
-/// assert_eq!(b, [1, 0, 0, 0, b's']);
+/// assert_eq!(b, [2, 0, 0, 0, b's', 0]);
 /// ```
 pub fn encode_subscribe(b: &mut Vec<u8>) {
-    simple(b, req::SUBSCRIBE);
+    Subscribe::default().encode(b);
 }
 
 /// When a live sample was taken ([`decode_live`]): Unix time to the
@@ -812,7 +865,7 @@ mod tests {
         assert_eq!(hex(&e), "130000004cfa505c18a301000002007b00000000080000");
         let mut s = Vec::new();
         encode_subscribe(&mut s);
-        assert_eq!(s, [1, 0, 0, 0, b's']);
+        assert_eq!(s, [2, 0, 0, 0, b's', 0]);
         l[8] = 200;
         assert!(decode_live(&l, &mut v).is_err());
     }
