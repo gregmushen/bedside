@@ -208,9 +208,9 @@ impl<'c> State<'c> {
             }
             return;
         }
-        // no further back than the history goes (its oldest data, else the
-        // longest retention): beyond it there is never data
-        let oldest = self.history_reach();
+        // no further back than the window's start reaching the oldest data
+        // (else the longest retention): further back there is never data
+        let oldest = (self.history_reach() - self.mode.span()).max(0);
         self.offset = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
         self.z_dirty = true;
     }

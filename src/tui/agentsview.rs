@@ -806,11 +806,11 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
     }
 }
 
+/// A sum of counts some rows may lack (an older daemon in the fleet):
+/// unknown unless every row has it, so a partial sum is never shown as
+/// the whole.
 fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
-    match (a, b) {
-        (None, None) => None,
-        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-    }
+    Some(a? + b?)
 }
 
 /// "8.2k reqs", "32h active" (or "45m active") of a totals row.
@@ -1176,5 +1176,11 @@ mod tests {
         f.set_fleet(&[("a".into(), ans), ("b".into(), ans)], 0);
         s.resize(140, 12);
         assert!(draw(&f, &mut s).contains("8 sessions  16.4k reqs · 64h active"));
+        // with a host whose daemon does not send them: unknown, not a partial sum
+        let old = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":5,"sessions":1}],
+          "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5,"sessions":1}]}],"limits":[],"spark":[]}"#;
+        f.set_fleet(&[("a".into(), ans), ("old".into(), old)], 0);
+        let all = draw(&f, &mut s);
+        assert!(all.contains("5 sessions") && !all.contains("reqs") && !all.contains("active"), "{all}");
     }
 }

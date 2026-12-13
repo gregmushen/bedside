@@ -569,9 +569,11 @@ fn scrolling_back_stops_at_the_longest_retention() {
     for _ in 0..1000 {
         st.scroll(1);
     }
-    assert_eq!(st.offset, cfg.tiers.m15.retention);
+    // the window's start at the oldest data the retention keeps
+    let far = cfg.tiers.m15.retention - 30 * 86400;
+    assert_eq!(st.offset, far);
     st.scroll(-1);
-    assert!(st.offset < cfg.tiers.m15.retention);
+    assert!(st.offset < far);
     for _ in 0..1000 {
         st.scroll(-1);
     }
@@ -1355,13 +1357,18 @@ fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
     st.on_keys(b"-");
     assert_eq!(st.mode, Mode::Mo3, "{}", st.status);
     assert!(st.status.starts_with("history starts ") && st.status.ends_with("(40d): 3mo shows all of it"), "{}", st.status);
-    // scrolling back stops there too
+    // scrolling back stops when the window's start reaches the oldest
+    // data: 3 months already show it all, 1 month goes back 10 days
     for _ in 0..100 {
         st.scroll(1);
     }
-    assert!((st.offset - 40 * 86400).abs() <= 1, "{}", st.offset);
+    assert_eq!(st.offset, 0);
     st.on_keys(b"+");
     assert_eq!(st.mode, Mode::Mo1);
+    for _ in 0..100 {
+        st.scroll(1);
+    }
+    assert!((st.offset - 10 * 86400).abs() <= 1, "{}", st.offset);
 }
 
 #[test]
