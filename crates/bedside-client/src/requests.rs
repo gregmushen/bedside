@@ -186,6 +186,11 @@ impl ListeningRequest {
 }
 
 /// A `y` request frame.
+/// A `Y` payload, or Corrupt.
+fn decode_changes(p: &[u8]) -> Result<proto::changes::Changes, ConnError> {
+    proto::changes::parse(p).map_err(|_| ConnError::corrupt("changes answer"))
+}
+
 fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
     proto::changes::encode_request(&mut b, cursor);
@@ -331,37 +336,75 @@ impl Client {
     }
 
     /// What changed on the daemon since the sync that handed out `cursor`
-    /// (`y`; docs/PROTOCOL.md, "Changes"): per store, the time from which
-    /// what it holds may differ from what the client fetched then, the
-    /// oldest time it keeps, and the cursor for next time.
-    /// [`Cursor::NONE`](proto::changes::Cursor::NONE) the first time (or
-    /// after losing the cursor): every `from` is then the oldest time kept.
+    /// (`y` → `Y`; docs/PROTOCOL.md, "Changes"): per store, the time from
+    /// which what it holds may differ from what the client fetched then,
+    /// the oldest time it keeps, and the cursor for next time. Daemons
+    /// whose info lists it ([`Info::serves_changes`](crate::Info::serves_changes))
+    /// answer it; another answers `E` `Corrupt`
+    /// ([`ServerError::Corrupt`]). An answer that does not read
+    /// ([`proto::changes::parse`]) is [`ConnError::Corrupt`].
     ///
-    /// The sync, after this call: a history query per tier the client
-    /// keeps, from [`Changes::history_start`](proto::changes::Changes::history_start)
-    /// to now; agent usage from `agents.from`; finished jobs since
-    /// `jobs.from`. The client replaces what it holds from those times on
-    /// with the answers, keeps what is older, and stores
-    /// [`Changes::cursor`](proto::changes::Changes::cursor) for the next sync.
+    /// The first time (or after losing the cursor) send
+    /// [`Cursor::NONE`](proto::changes::Cursor::NONE), which is also
+    /// `Cursor::default()`: a client that keeps an `Option<Cursor>` sends
+    /// `stored.unwrap_or_default()`.
+    ///
+    /// The reconnect flow:
+    ///
+    /// 1. Keep the cursor of the last complete sync, per daemon (as its
+    ///    text, [`Cursor::to_hex`](proto::changes::Cursor::to_hex)).
+    /// 2. On reconnecting, ask `changes` with it.
+    /// 3. Fetch only what is listed: a history query per tier the client
+    ///    keeps, from
+    ///    [`Changes::history_start`](proto::changes::Changes::history_start)
+    ///    to [`Changes::t`](proto::changes::Changes::t); agent usage from
+    ///    `agents`' [`Span::start`](proto::changes::Span::start); finished
+    ///    jobs from `jobs`' start. A store that is None is not tracked by
+    ///    the daemon; a start that is None has nothing to fetch.
+    /// 4. Replace what the client holds from each start on with the
+    ///    answers, and keep what is older. With
+    ///    [`Changes::full`](proto::changes::Changes::full) the cursor was
+    ///    not this daemon's (none, another daemon's, or its change journal
+    ///    was lost): the starts are the oldest times kept, so this
+    ///    re-fetches everything the daemon has, and the client drops what
+    ///    it held of this daemon from those starts on.
+    /// 5. Store the new [`Changes::cursor`](proto::changes::Changes::cursor)
+    ///    only once every fetch arrived: a sync cut short is done again
+    ///    from the old cursor.
     ///
     /// ```no_run
-    /// # fn main() -> Result<(), bedside_client::ConnError> {
-    /// use bedside_client::proto::changes::Cursor;
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// use bedside_client::{Client, Cursor};
     ///
-    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
-    /// let ch = c.changes(&Cursor::NONE)?;
+    /// // the cursor kept from the last sync with this daemon, if any
+    /// let stored: Option<String> = std::fs::read_to_string("nas.cursor").ok();
+    /// let cursor: Option<Cursor> = stored.and_then(|s| s.parse().ok());
+    ///
+    /// let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
+    /// if !c.info()?.serves_changes() {
+    ///     // an older daemon: fetch everything, as without a cursor
+    /// }
+    /// let ch = c.changes(&cursor.unwrap_or_default())?;
+    /// if ch.full {
+    ///     // not our cursor (or none): every start is the oldest time kept,
+    ///     // so what follows re-fetches all the daemon keeps
+    /// }
+    /// // the 1m tier, from where it may have changed, in whole minutes
     /// if let Some(from) = ch.history_start(1) {
     ///     let h = c.history(from - from.rem_euclid(60), ch.t + 60, 60, &["cpu", "mem.used"])?;
-    ///     println!("{} buckets of 1m from {from}", h.nb);
+    ///     println!("replace from {from} on with {} buckets", h.nb);
     /// }
-    /// let next_time = ch.cursor.to_hex();
-    /// # let _ = next_time;
+    /// if let Some(from) = ch.jobs.and_then(|j| j.start()) {
+    ///     println!("fetch the jobs that ended since {from}");
+    /// }
+    /// // every fetch arrived: keep the new cursor for next time
+    /// std::fs::write("nas.cursor", ch.cursor.to_hex())?;
     /// # Ok(())
     /// # }
     /// ```
     pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
         let p = self.request_with_timeout(&changes_frame(cursor), resp::CHANGES, self.timeout())?;
-        Ok(proto::changes::parse(&p))
+        decode_changes(&p)
     }
 }
 
@@ -418,7 +461,7 @@ impl Subscription {
     /// What changed since `cursor`, as [`Client::changes`], on the
     /// subscribed connection.
     pub fn changes(&mut self, cursor: &proto::changes::Cursor) -> Result<proto::changes::Changes, ConnError> {
-        Ok(proto::changes::parse(&self.request(&changes_frame(cursor), resp::CHANGES)?))
+        decode_changes(&self.request(&changes_frame(cursor), resp::CHANGES)?)
     }
 }
 

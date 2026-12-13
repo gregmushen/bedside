@@ -22,7 +22,10 @@ text answers, and error names. So a client ignores info keys, series,
 fields and lines it does not know, and treats an `E` name it does not know
 as a generic error. Request payloads are fixed: a request with bytes its
 layout does not have is answered `E` `Corrupt`. A change to a request or a
-frame comes with a new version.
+frame comes with a new version. Features that came within a version are
+named in the info's `caps` ([Info keys](#info-keys)), so a client asks
+for one only where the daemon has it, rather than trying it and taking
+the `E` `Corrupt` of a daemon from before it.
 
 ## Framing
 
@@ -330,7 +333,8 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 
 The info says which of `j`, `p`, `n`, `g` and `w` a daemon serves
 (`jobs=1`; `procs=…`; `sensors=1`, absent where the platform has no
-sensor readings; `agents=…`, absent with `agents = false`; `alerts=1`);
+sensor readings; `agents=…`, absent with `agents = false`; `alerts=1`),
+and whether it has events (`s` with flag 1) and `y` (`caps`);
 clients send them only then, and show no jobs, process, sensors, agents
 or alerts box otherwise (a daemon without agents answers `g` `E`
 `NoAgents`, one without alert rules `w` `E` `NoAlerts`).
@@ -405,8 +409,17 @@ keeps it per daemon as it came and sends it back unchanged
 (bedside-client's `Cursor`, stored as its hex text or its bytes). Any
 other payload length is `E` `Corrupt`.
 
+A daemon with `changes` in its info's `caps` answers it; one from before
+it answers `E` `Corrupt`.
+
 `Y` is text, `key=value` lines; unknown keys are ignored (later versions
-may add some). Times are Unix seconds; an empty value is none:
+may add some, such as another tier's `history.oldest.<tier>` or another
+store's pair). Times are Unix seconds; an empty value is none. `t`,
+`cursor`, `full` (`0` or `1`), `history.from` and the three
+`history.oldest` keys are always sent, and a store's `from` and `oldest`
+come together; a client takes an answer with one of those missing, a
+known key whose value does not read, or a line without `=` as malformed
+(bedside-proto's `changes::parse`: `Corrupt`):
 
 | key | example | meaning |
 |-----|---------|---------|
@@ -543,8 +556,9 @@ the samples. A subscription without the flag gets exactly the frames it
 did before (the same bytes); a later `s` with or without the flag turns
 events on or off for the connection. Events came within protocol 4: an
 `s` without flags is sent with no payload, which every protocol-4 daemon
-takes, and a daemon from before events answers flag 1 with `E` `Corrupt`
-(a client then knows to poll).
+takes. A daemon with events says so in its info (`events` in `caps`); a
+client sends flag 1 only then, and polls otherwise (a daemon from before
+events answers flag 1 with `E` `Corrupt`).
 
 While at least one subscriber has the flag, the daemon keeps what it last
 saw of each source and, after each sample, says what changed since its
@@ -573,7 +587,7 @@ newlines (control characters become spaces; a text value is at most
 | `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
 | `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, and the label and unit as `j` gives them |
 | `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end; the same `end` as its `j` summary and its `jobs.done` alert, which follow about 10 s later) |
-| `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr`, `port`, `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
+| `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out when not known; `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
 | `alert.fired` | an alert fires | the fields of a `W` line (`state=active`, ...) |
 | `alert.cleared` | it clears | the fields of a `W` line (`state=cleared`, `until`, ...) |
@@ -1149,6 +1163,7 @@ and decoder.
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
+| `caps` | `changes,events` | protocol features beyond the requests of version 4, comma-separated, in any order: `events` (it pushes events, `s` with flag 1 → `H`: [Events](#events-s-with-flag-1--h)), `changes` (it answers `y`: [Changes](#changes-y--y)). Later versions may add names; a client ignores those it does not know. Absent or without a name: the daemon has none of them |
 | `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
 | `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |

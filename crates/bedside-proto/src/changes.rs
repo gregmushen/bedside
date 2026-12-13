@@ -7,7 +7,9 @@
 //! or [`Cursor::NONE`] the first time. The cursor is opaque: a client keeps
 //! it as it came (per daemon) and sends it back unchanged. The answer `Y`
 //! is text, `key=value` lines ([`write()`], [`parse()`]); unknown keys are
-//! ignored, so later versions may add some:
+//! ignored, so later versions may add some, but a known key that does not
+//! read, a required one missing or a line that is not `key=value` makes the
+//! answer Corrupt:
 //!
 //! | key | example | meaning |
 //! |-----|---------|---------|
@@ -32,7 +34,7 @@
 //! c.history_oldest = [Some(1_797_379_200), Some(1_740_000_000), None];
 //! let mut text = String::new();
 //! changes::write(&mut text, &c);
-//! assert_eq!(changes::parse(text.as_bytes()), c);
+//! assert_eq!(changes::parse(text.as_bytes()).unwrap(), c);
 //! // a history query of the 1m tier starts here
 //! assert_eq!(c.history_start(1), Some(1_799_971_200));
 //! ```
@@ -103,7 +105,7 @@ impl Cursor {
     /// an error.
     pub fn from_hex(s: &str) -> Option<Cursor> {
         let s = s.trim().as_bytes();
-        if s.len() != 2 * CURSOR_LEN {
+        if s.len() != 2 * CURSOR_LEN || !s.iter().all(u8::is_ascii_hexdigit) {
             return None;
         }
         let mut c = [0u8; CURSOR_LEN];
@@ -240,32 +242,81 @@ pub fn write(out: &mut String, c: &Changes) {
     }
 }
 
-/// Read a `Y` answer; unknown keys and lines that do not parse are
-/// skipped.
-pub fn parse(text: &[u8]) -> Changes {
+/// Read a `Y` answer, strictly but open to additions: Corrupt for text
+/// that is not UTF-8, a line that is not `key=value`, a known key whose
+/// value does not read (`t` and the times: an integer, the times also
+/// empty; `cursor`: 80 hex digits; `full`: `0` or `1`), a required key
+/// missing (`t`, `cursor`, `full`, `history.from`, and
+/// `history.oldest.<tier>` of each of [`TIERS`]), or only one of a
+/// store's `from` and `oldest`. Unknown keys (a tier, a store or a field
+/// of a later version) are ignored, as are empty lines and a `\r` before
+/// the newline.
+///
+/// ```
+/// use bedside_proto::changes;
+///
+/// assert!(changes::parse(b"t=1\nfull=0\n").is_err(), "no cursor");
+/// assert!(changes::parse(b"garbage").is_err());
+/// ```
+pub fn parse(text: &[u8]) -> Result<Changes, Corrupt> {
+    let text = std::str::from_utf8(text).map_err(|_| Corrupt)?;
     let mut c = Changes::default();
-    let num = |v: &str| v.parse::<i64>().ok();
-    for line in String::from_utf8_lossy(text).lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+    // t, cursor, full, history.from, then the tiers
+    let mut seen = [false; 4 + TIERS.len()];
+    // agents.from, agents.oldest, jobs.from, jobs.oldest
+    let mut spans: [Option<Option<i64>>; 4] = [None; 4];
+    let time = |v: &str| -> Result<Option<i64>, Corrupt> { if v.is_empty() { Ok(None) } else { v.parse().map(Some).map_err(|_| Corrupt) } };
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let (k, v) = line.split_once('=').ok_or(Corrupt)?;
         match k {
-            "t" => c.t = num(v).unwrap_or(0),
-            "cursor" => c.cursor = Cursor::from_hex(v).unwrap_or(Cursor::NONE),
-            "full" => c.full = v == "1",
-            "history.from" => c.history_from = num(v),
-            "agents.from" => c.agents.get_or_insert_with(Span::default).from = num(v),
-            "agents.oldest" => c.agents.get_or_insert_with(Span::default).oldest = num(v),
-            "jobs.from" => c.jobs.get_or_insert_with(Span::default).from = num(v),
-            "jobs.oldest" => c.jobs.get_or_insert_with(Span::default).oldest = num(v),
+            "t" => {
+                c.t = v.parse().map_err(|_| Corrupt)?;
+                seen[0] = true;
+            }
+            "cursor" => {
+                c.cursor = Cursor::from_hex(v).filter(|_| v.len() == 2 * CURSOR_LEN).ok_or(Corrupt)?;
+                seen[1] = true;
+            }
+            "full" => {
+                c.full = match v {
+                    "0" => false,
+                    "1" => true,
+                    _ => return Err(Corrupt),
+                };
+                seen[2] = true;
+            }
+            "history.from" => {
+                c.history_from = time(v)?;
+                seen[3] = true;
+            }
+            "agents.from" => spans[0] = Some(time(v)?),
+            "agents.oldest" => spans[1] = Some(time(v)?),
+            "jobs.from" => spans[2] = Some(time(v)?),
+            "jobs.oldest" => spans[3] = Some(time(v)?),
             _ => {
                 if let Some(tier) = k.strip_prefix("history.oldest.")
                     && let Some(i) = TIERS.iter().position(|t| *t == tier)
                 {
-                    c.history_oldest[i] = num(v);
+                    c.history_oldest[i] = time(v)?;
+                    seen[4 + i] = true;
                 }
             }
         }
     }
-    c
+    if seen.contains(&false) {
+        return Err(Corrupt);
+    }
+    let span = |from: Option<Option<i64>>, oldest: Option<Option<i64>>| match (from, oldest) {
+        (None, None) => Ok(None),
+        (Some(from), Some(oldest)) => Ok(Some(Span { from, oldest })),
+        _ => Err(Corrupt),
+    };
+    c.agents = span(spans[0], spans[1])?;
+    c.jobs = span(spans[2], spans[3])?;
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -297,6 +348,7 @@ mod tests {
         assert_eq!(c.to_hex().len(), 80);
         assert_eq!(Cursor::from_hex(&c.to_hex()[1..]), None);
         assert_eq!(Cursor::from_hex(&"zz".repeat(40)), None);
+        assert_eq!(Cursor::from_hex(&"+f".repeat(40)), None);
         assert!(Cursor::NONE.is_none() && !c.is_none());
     }
 
@@ -308,15 +360,48 @@ mod tests {
         c.jobs = Some(Span::new(None, None));
         let mut s = String::new();
         write(&mut s, &c);
-        assert_eq!(parse(s.as_bytes()), c);
-        s.push_str("later.key=1\nnot a line\nhistory.oldest.5m=3\n");
-        assert_eq!(parse(s.as_bytes()), c);
+        assert_eq!(parse(s.as_bytes()), Ok(c.clone()));
+        s.push_str("later.key=1\n\nhistory.oldest.5m=3\nlater.store.from=x\n");
+        assert_eq!(parse(s.as_bytes()), Ok(c.clone()));
+        assert_eq!(parse(s.replace('\n', "\r\n").as_bytes()), Ok(c));
         // a daemon without agents or jobs sends no lines for them
         let bare = Changes { t: 1, ..Changes::default() };
         let mut s = String::new();
         write(&mut s, &bare);
         assert!(!s.contains("agents") && !s.contains("jobs"), "{s}");
-        assert_eq!(parse(s.as_bytes()), bare);
+        assert_eq!(parse(s.as_bytes()), Ok(bare));
+    }
+
+    #[test]
+    fn malformed_answers_are_corrupt() {
+        let mut good = String::new();
+        let mut c = Changes { t: 7, ..Changes::default() };
+        c.agents = Some(Span::new(Some(1), Some(0)));
+        write(&mut good, &c);
+        assert!(parse(good.as_bytes()).is_ok());
+        let without = |key: &str| good.lines().filter(|l| !l.starts_with(&format!("{key}="))).map(|l| format!("{l}\n")).collect::<String>();
+        for key in ["t", "cursor", "full", "history.from", "history.oldest.raw", "history.oldest.1m", "history.oldest.15m", "agents.from", "agents.oldest"] {
+            assert_eq!(parse(without(key).as_bytes()), Err(Corrupt), "without {key}");
+        }
+        let with = |from: &str, to: &str| {
+            assert!(good.contains(from), "{from}");
+            good.replace(from, to)
+        };
+        for bad in [
+            with("t=7", "t=x"),
+            with("t=7", "t="),
+            with("full=0", "full=yes"),
+            with("history.from=", "history.from=soon"),
+            with("history.oldest.raw=", "history.oldest.raw=1.5"),
+            with("agents.oldest=0", "agents.oldest=-"),
+            with(&format!("cursor={}", Cursor::NONE), &format!("cursor={}", &Cursor::NONE.to_hex()[2..])),
+            with(&format!("cursor={}", Cursor::NONE), &format!("cursor= {}", Cursor::NONE)),
+            format!("{good}not a line\n"),
+        ] {
+            assert_eq!(parse(bad.as_bytes()), Err(Corrupt), "{bad}");
+        }
+        assert_eq!(parse(&[good.as_bytes(), b"x=\xff\n"].concat()), Err(Corrupt), "not UTF-8");
+        assert_eq!(parse(b""), Err(Corrupt));
     }
 
     #[test]
