@@ -1543,7 +1543,6 @@ fn an_older_store_converts_once_from_the_logs() {
     // without a daemon its rows are read as they are: approximate days
     let req = crate::proto::usage::AgentsRequest {
         since: now - 30 * 86400,
-        flags: crate::proto::usage::RANGES,
         by: crate::proto::usage::BY_KIND,
         ranges: vec![(now - 30 * 86400, now)],
         ..Default::default()

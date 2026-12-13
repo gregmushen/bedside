@@ -13,7 +13,7 @@
 //! use bedside_client::testing::FakeDaemon;
 //!
 //! let (client, mut daemon) = FakeDaemon::pair().unwrap();
-//! daemon.info("host=box\nproto=3\ninterval=1\ngpu.g0=RTX\n").unwrap();
+//! daemon.info("host=box\nproto=4\ninterval=1\ngpu.g0=RTX\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,,\n").unwrap();
 //! daemon.directory(&[("cpu", 10), ("g0.u", 1), ("g0.mem", 1), ("g0.memt", 1)]).unwrap();
 //! daemon.sample(1_800_000_000, &[Some(12.5), Some(80.0), Some(2048.0), Some(24576.0)]).unwrap();
 //!
@@ -94,11 +94,17 @@ impl FakeDaemon {
         self.frame(resp::DIRECTORY, &b)
     }
 
-    /// Send a live sample (`L`) of stored integers ([`proto::NONE`] for a
-    /// missing value), in the order of the directory.
+    /// Send a live sample (`L`) taken at `t` (Unix seconds) of stored
+    /// integers ([`proto::NONE`] for a missing value), in the order of the
+    /// directory.
     pub fn live(&mut self, t: i64, values: &[i32]) -> io::Result<()> {
+        self.live_ms(t.saturating_mul(1000), values)
+    }
+
+    /// [`FakeDaemon::live`] at `ms` Unix milliseconds.
+    pub fn live_ms(&mut self, ms: i64, values: &[i32]) -> io::Result<()> {
         let mut b = Vec::with_capacity(10 + 4 * values.len());
-        b.i64le(t);
+        b.i64le(ms);
         b.u16le(values.len() as u16);
         for v in values {
             b.i32le(*v);
@@ -117,11 +123,11 @@ impl FakeDaemon {
         self.live(t, &v)
     }
 
-    /// Send a history answer (`C`, or `R` when that is no larger) for
-    /// `res` ([`QueryResult::new`] and its `aggs` to fill in).
+    /// Send a history answer (`C`) for `res` ([`QueryResult::new`] and its
+    /// `aggs` to fill in).
     pub fn history(&mut self, res: &QueryResult) -> io::Result<()> {
         let mut b = Vec::new();
-        proto::encode_result_compact(&mut b, res, None);
+        proto::encode_history(&mut b, res, None).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "history answer over the frame limit"))?;
         self.raw(&b)
     }
 

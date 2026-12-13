@@ -22,20 +22,16 @@ has the steps). `tab` and `shift-tab` step through the hosts in the TUI,
 `--host NAME` opens one, and every report command (`summary`, `export`,
 `jobs`, `agents`, `alerts`, `ports`, `show`, `tail`) takes `--host` too.
 
-A host entry with a token is encrypted, keyed by the token, where the
-daemon offers it (builds with the `encrypt` feature; `encrypt = "on"`,
-the default): its connections from the TUI, the fleet view, `--host` and
-the collector. `encrypt = "required"` refuses a daemon that does not
-offer it, which is what keeps out an impostor; `"off"` never asks
-([SECURITY.md](SECURITY.md#encryption)):
+A host entry with a token is always encrypted, keyed by the token: its
+connections from the TUI, the fleet view, `--host` and the collector, and
+hosts found on the network when a token is found for them. A daemon that
+asks for no token is refused rather than read in the clear
+([SECURITY.md](SECURITY.md#encryption)).
 
-```toml
-[hosts]
-lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }
-```
-
-Hosts found on the network are encrypted the same way when a token is
-found for them.
+Every host must run the same protocol version as the client: a host of
+bedside 0.3 shows "protocol 3: upgrade bedside there" in the fleet view
+(and an error that says so elsewhere), and a 0.3 client reading a 0.4
+host is told to upgrade itself.
 
 ## The fleet view
 

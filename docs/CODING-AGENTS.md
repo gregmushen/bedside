@@ -98,7 +98,7 @@ missed logs. Delete `agents.pre-utc/` once you will not go back to the
 older version (going back: stop the daemon, put it back as `agents/`). With privacy on (`p`, `--privacy`),
 repository paths, worktrees, branches and session titles are not sent by
 the daemon at all, and over TCP, by default, only to a client that
-authenticated with a token over an encrypted session (the daemon's
+authenticated with a token (the daemon's
 `[api] agent_details`, docs/CONFIG.md).
 
 ## Cost and prices

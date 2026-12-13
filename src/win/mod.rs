@@ -147,12 +147,6 @@ pub fn ipv4_nets() -> Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)> {
     rows.iter().map(|r| (r.dwAddr.to_ne_bytes().into(), r.dwMask.to_ne_bytes().into())).collect()
 }
 
-/// Fill `buf` from the system's preferred random source.
-pub fn random(buf: &mut [u8]) -> bool {
-    // SAFETY: buf is valid for buf.len() bytes.
-    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
-}
-
 /// A string value under HKEY_LOCAL_MACHINE.
 pub fn reg_string(key: &str, value: &str) -> Option<String> {
     let (k, v) = (wide(key), wide(value));

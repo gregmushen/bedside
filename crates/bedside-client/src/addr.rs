@@ -120,7 +120,9 @@ fn default_local_from(config: &str) -> Addr {
         let (k, v) = (unquote(k.trim_matches(|c| c == ' ' || c == '\t')), unquote(v.trim_matches(|c| c == ' ' || c == '\t')));
         match (section.as_str(), k) {
             ("api", "socket") => socket = Some(expand(v)),
-            ("" | "power", "data_dir" | "dir") => data_dir = Some(expand(v)),
+            // only the current keys: a config with `dir` or `[power]`
+            // (removed) does not start a daemon, so it names no socket
+            ("", "data_dir") => data_dir = Some(expand(v)),
             _ => {}
         }
     }
@@ -248,6 +250,12 @@ mod tests {
             assert_eq!(d, Addr::Local("/srv/bs/sock".into()));
         }
         assert!(d.is_local());
+        // the removed `dir` and `[power]` name no data directory
+        #[cfg(unix)]
+        if crate::auth::getenv("XDG_RUNTIME_DIR").is_none() {
+            assert_ne!(default_local_from("dir = \"/srv/bs\"\n"), d);
+            assert_ne!(default_local_from("[power]\ndata_dir = \"/srv/bs\"\n"), d);
+        }
         assert!(Addr::default_local().is_local());
     }
 }

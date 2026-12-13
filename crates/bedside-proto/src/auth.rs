@@ -1,28 +1,30 @@
-//! The token handshake's messages and token format (protocol version 2;
-//! docs/PROTOCOL.md "Authentication").
+//! The handshake every connection starts with, and the token format
+//! (docs/PROTOCOL.md, "Handshake").
 //!
-//! - The daemon keeps one line per client in its tokens file
-//!   (`NAME SECRET`, the secret 64 hex digits = 256 bits).
-//! - A client asks for a challenge (`a`); the daemon answers `A` with its
-//!   mode and a fresh 32-byte nonce for this connection. The client answers
-//!   `h` with its name and `HMAC-SHA256(secret, nonce || "bedside-auth-v1")`;
-//!   the daemon checks it and answers `K`, or `E` and closes.
-//! - No secret crosses the wire, and a response is good for one nonce, so
-//!   one seen on the network cannot be replayed on another connection.
-//! - The local socket or pipe never needs a token.
+//! - The client sends a hello (`a`) with its protocol version; the daemon
+//!   answers its challenge (`A`): its version, its auth mode and, where a
+//!   token is required, a fresh 32-byte nonce for this connection. A
+//!   daemon of another version answers an `E` that says which side to
+//!   upgrade ([`err::CLIENT_TOO_OLD`], [`err::CLIENT_TOO_NEW`]); a client
+//!   that gets a challenge of another version stops there.
+//! - Where a token is required (TCP with `[api] auth = "required"`), the
+//!   client answers `x`: its token's name and the first message of a
+//!   Noise handshake keyed by the token's secret; the daemon answers `X`
+//!   with the second, and every byte after that, both ways, is an
+//!   encrypted record. No secret crosses the wire, a recorded `x` is
+//!   useless on another connection, and each side proves to the other that
+//!   it holds the secret.
+//! - The local socket or pipe, and TCP with auth off, need no token: the
+//!   challenge says so and the client goes on in the clear.
 //!
-//! The HMAC itself is in `bedside-client` (its `remote` feature), so this
-//! crate needs no cryptography.
+//! The Noise handshake itself is in `bedside-client` (its `remote`
+//! feature), so this crate needs no cryptography.
 use crate::codec::{Corrupt, Reader};
 
 /// Bytes in a secret.
 pub const SECRET_LEN: usize = 32;
 /// Bytes in a challenge's nonce.
 pub const NONCE_LEN: usize = 32;
-/// Bytes in a response's MAC.
-pub const MAC_LEN: usize = 32;
-/// Appended to the nonce before the MAC, so a tag is bound to this use.
-pub const CONTEXT: &[u8] = b"bedside-auth-v1";
 /// Longest client name in a tokens file.
 pub const MAX_NAME: usize = 64;
 
@@ -33,54 +35,49 @@ pub type Nonce = [u8; NONCE_LEN];
 
 /// Handshake request types.
 pub mod req {
-    /// no payload, or a [`caps`](super::caps) byte: ask for a challenge
-    /// (answer `A`)
+    /// u32 protocol version: the first frame of every connection (answer
+    /// `A`, or `E` and the connection closes)
     pub const HELLO: u8 = b'a';
-    /// str16 name, 32-byte MAC (answer `K`, or `E` and the connection closes)
-    pub const RESPONSE: u8 = b'h';
     /// str16 name, then the first Noise handshake message: authenticate and
-    /// start an encrypted session (answer `X`, or `E` and the connection
-    /// closes); see [`Encrypt`](super::Encrypt)
+    /// start the encrypted session (answer `X`, or `E` and the connection
+    /// closes)
     pub const KEY_EXCHANGE: u8 = b'x';
 }
 
 /// Handshake answer types.
 pub mod resp {
-    /// u8 mode (0 off, 2 required), then 32-byte nonce unless off, then a
-    /// [`caps`](super::caps) byte if the `a` carried one
+    /// u32 protocol version, u8 mode (0 off, 2 required), then the 32-byte
+    /// nonce with mode 2
     pub const CHALLENGE: u8 = b'A';
-    /// authenticated: text, the client name
-    pub const OK: u8 = b'K';
     /// the second Noise handshake message: authenticated, and every byte
     /// after this frame, both ways, is an encrypted record
     pub const KEY_EXCHANGE: u8 = b'X';
 }
 
-/// The capability byte a client may send with `a` and a daemon then
-/// appends to `A` (docs/PROTOCOL.md, "Encryption").
-pub mod caps {
-    /// in `a`: the client can encrypt and wants to; in `A`: the daemon
-    /// offers encryption
-    pub const ENCRYPT: u8 = 1;
-    /// in `A`: the daemon serves TCP clients only over encryption
-    pub const REQUIRED: u8 = 2;
-}
-
 /// `E` frame texts of the handshake.
 pub mod err {
-    /// a request other than `a`/`h` before authenticating, with auth = required
+    /// a request other than `a` first, or before authenticating with auth
+    /// = required
     pub const REQUIRED: &str = "AuthRequired";
     /// unknown name, wrong or revoked secret
     pub const FAILED: &str = "AuthFailed";
     /// too many failed attempts from this address; try later
     pub const RATE: &str = "RateLimited";
-    /// `h` without a challenge, a second challenge, `a` after authenticating
+    /// `x` without a challenge that asked for a token, a second `a`
     pub const STATE: &str = "AuthState";
-    /// a malformed `h` payload
+    /// a malformed `a` or `x` payload
     pub const CORRUPT: &str = "AuthCorrupt";
-    /// the daemon serves TCP clients only over an encrypted session, and
-    /// this one did not ask for it
-    pub const ENCRYPT_REQUIRED: &str = "EncryptRequired";
+    /// What every error about the protocol version starts with: `Version`,
+    /// the daemon's version, a colon, then words for the user
+    /// ([`super::parse_version_error`]). A client of any version shows
+    /// the text as it is.
+    pub const VERSION_PREFIX: &str = "Version ";
+    /// The answer to a client of an older protocol: a hello without a
+    /// version (protocol 3 and before) or with an older one, or a first
+    /// request that is not a hello (an older client on the local socket).
+    pub const CLIENT_TOO_OLD: &str = "Version 4: this daemon speaks bedside protocol 4 (bedside 0.4.0 or later); upgrade bedside on the client";
+    /// The answer to a hello of a newer protocol.
+    pub const CLIENT_TOO_NEW: &str = "Version 4: this daemon speaks bedside protocol 4, older than the client's; upgrade bedside on the daemon's host";
 }
 
 // ------------------------------------------------------------------- mode
@@ -104,7 +101,7 @@ impl Mode {
             _ => None,
         }
     }
-    /// The mode of an `A` frame's first byte.
+    /// The mode byte of an `A` frame.
     pub fn from_u8(b: u8) -> Option<Mode> {
         match b {
             0 => Some(Mode::Off),
@@ -155,39 +152,91 @@ pub fn valid_name(s: &str) -> bool {
 
 // --------------------------------------------------------------- messages
 
-/// Parse an `h` payload: str16 name, 32-byte MAC, nothing after.
-pub fn parse_response(payload: &[u8]) -> Result<(&str, &[u8]), Corrupt> {
-    let mut r = Reader::new(payload);
-    let name = crate::read_str16(&mut r)?;
-    let tag = r.take(MAC_LEN)?;
-    if r.rest() != 0 {
-        return Err(Corrupt);
-    }
-    Ok((name, tag))
-}
-
-/// An `h` frame: the client's name and its MAC of the nonce.
-pub fn encode_response(b: &mut Vec<u8>, name: &str, tag: &[u8; MAC_LEN]) {
-    let at = crate::begin(b, req::RESPONSE);
-    crate::str16(b, name);
-    b.extend_from_slice(tag);
+/// The hello (`a`): this protocol's [`VERSION`](crate::VERSION).
+pub fn encode_hello(b: &mut Vec<u8>) {
+    let at = crate::begin(b, req::HELLO);
+    b.extend_from_slice(&crate::VERSION.to_le_bytes());
     crate::end(b, at);
 }
 
-/// Parse an `A` payload: the daemon's mode and, unless off, the nonce.
-pub fn parse_challenge(payload: &[u8]) -> Result<(Mode, Option<Nonce>), Corrupt> {
-    let mut r = Reader::new(payload);
-    let mode = Mode::from_u8(r.byte()?).ok_or(Corrupt)?;
-    if mode == Mode::Off {
-        return Ok((mode, None));
-    }
-    let n: Nonce = r.take(NONCE_LEN)?.try_into().map_err(|_| Corrupt)?;
-    Ok((mode, Some(n)))
+/// The protocol version of an `a` payload: None when it has none (a client
+/// of protocol 3 or before sent no payload or one byte).
+pub fn hello_version(payload: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(*payload.first_chunk::<4>()?))
 }
 
-/// An `A` frame: the mode and, unless off, the nonce.
+/// The `E` text for a hello of `version` (None: none), or None when it is
+/// this protocol's.
+pub fn version_error(version: Option<u32>) -> Option<&'static str> {
+    match version {
+        Some(crate::VERSION) => None,
+        Some(v) if v > crate::VERSION => Some(err::CLIENT_TOO_NEW),
+        _ => Some(err::CLIENT_TOO_OLD),
+    }
+}
+
+/// The daemon's version in an `E` text about the protocol version
+/// ([`err::VERSION_PREFIX`]): `Version 4: ...` is 4. None for any other
+/// text.
+pub fn parse_version_error(text: &str) -> Option<u32> {
+    let rest = text.strip_prefix(err::VERSION_PREFIX)?;
+    let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}
+
+/// A challenge (`A`) as a client reads it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Challenge {
+    /// the daemon's protocol version; 3 for the challenge of a daemon of
+    /// protocol 3 (bedside 0.3), which sent none
+    pub version: u32,
+    /// the daemon's auth mode
+    pub mode: Mode,
+    /// the nonce, with mode [`Mode::Required`]
+    pub nonce: Option<Nonce>,
+}
+
+/// Parse an `A` payload: u32 version, u8 mode, the nonce with mode 2. The
+/// challenge of a protocol 3 daemon starts with its mode byte (0 or 2)
+/// instead: it reads as version 3, and its mode and nonce as that daemon
+/// sent them, so a client can say which side to upgrade. Bytes after the
+/// nonce (or after the mode when off) are corrupt in this version's
+/// challenge.
+pub fn parse_challenge(payload: &[u8]) -> Result<Challenge, Corrupt> {
+    let mut r = Reader::new(payload);
+    // a protocol 3 `A`: u8 mode, the nonce with mode 2, then perhaps a
+    // caps byte; never a first byte of 4 or more
+    if let Some(&m) = payload.first()
+        && m < 4
+    {
+        let mode = Mode::from_u8(r.byte()?).ok_or(Corrupt)?;
+        let nonce = match mode {
+            Mode::Off => None,
+            Mode::Required => Some(r.take(NONCE_LEN)?.try_into().map_err(|_| Corrupt)?),
+        };
+        return Ok(Challenge { version: 3, mode, nonce });
+    }
+    let version = r.u32le()?;
+    if version != crate::VERSION {
+        // another version's layout after the version: not read
+        return Ok(Challenge { version, mode: Mode::Off, nonce: None });
+    }
+    let mode = Mode::from_u8(r.byte()?).ok_or(Corrupt)?;
+    let nonce = match mode {
+        Mode::Off => None,
+        Mode::Required => Some(r.take(NONCE_LEN)?.try_into().map_err(|_| Corrupt)?),
+    };
+    if r.rest() != 0 {
+        return Err(Corrupt);
+    }
+    Ok(Challenge { version, mode, nonce })
+}
+
+/// An `A` frame: this protocol's version, the mode and, unless off, the
+/// nonce.
 pub fn encode_challenge(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>) {
     let at = crate::begin(b, resp::CHALLENGE);
+    b.extend_from_slice(&crate::VERSION.to_le_bytes());
     b.push(mode as u8);
     if let Some(n) = nonce {
         b.extend_from_slice(n);
@@ -197,12 +246,13 @@ pub fn encode_challenge(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>) {
 
 // ------------------------------------------------------------- encryption
 
-/// The Noise protocol of an encrypted session: the NNpsk0 pattern with the
+/// The Noise protocol of the encrypted session: the NNpsk0 pattern with the
 /// token's secret as the pre-shared key, X25519, ChaCha20-Poly1305 and
 /// SHA-256 (docs/PROTOCOL.md, "Encryption").
 pub const NOISE_PARAMS: &str = "Noise_NNpsk0_25519_ChaChaPoly_SHA256";
-/// The start of the Noise prologue, so a handshake is bound to this use.
-pub const NOISE_CONTEXT: &[u8] = b"bedside-noise-v1";
+/// The start of the Noise prologue, so a handshake is bound to this use
+/// and this protocol version.
+pub const NOISE_CONTEXT: &[u8] = b"bedside-noise-v2";
 /// Bytes of the first Noise message (an ephemeral key and the tag of an
 /// empty payload).
 pub const NOISE_MSG1_LEN: usize = 48;
@@ -214,113 +264,6 @@ pub const MAX_RECORD: usize = 65535;
 pub const RECORD_TAG: usize = 16;
 /// Largest plaintext in one record.
 pub const MAX_RECORD_PLAIN: usize = MAX_RECORD - RECORD_TAG;
-
-/// Whether TCP connections are encrypted: `[api] encrypt` on a daemon,
-/// a host's `encrypt` on a client.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Encrypt {
-    /// never: the plain token handshake (what every bedside before the
-    /// `encrypt` feature does)
-    #[default]
-    Off,
-    /// when the other side offers it; plain otherwise
-    On,
-    /// only encrypted: a peer that cannot encrypt is refused
-    Required,
-}
-
-impl Encrypt {
-    /// The setting named `s` (`off`, `on`, `required`).
-    pub fn parse(s: &str) -> Option<Encrypt> {
-        match s {
-            "off" => Some(Encrypt::Off),
-            "on" => Some(Encrypt::On),
-            "required" => Some(Encrypt::Required),
-            _ => None,
-        }
-    }
-    /// The setting's name in a config.
-    pub fn name(self) -> &'static str {
-        match self {
-            Encrypt::Off => "off",
-            Encrypt::On => "on",
-            Encrypt::Required => "required",
-        }
-    }
-    /// The [`caps`] byte a daemon with this setting appends to `A`.
-    pub fn caps(self) -> u8 {
-        match self {
-            Encrypt::Off => 0,
-            Encrypt::On => caps::ENCRYPT,
-            Encrypt::Required => caps::ENCRYPT | caps::REQUIRED,
-        }
-    }
-}
-
-/// An `a` frame, with a [`caps`] byte unless None (None is the `a` of
-/// every client before encryption).
-pub fn encode_hello(b: &mut Vec<u8>, caps: Option<u8>) {
-    let at = crate::begin(b, req::HELLO);
-    if let Some(c) = caps {
-        b.push(c);
-    }
-    crate::end(b, at);
-}
-
-/// The [`caps`] byte of an `a` payload: None when it has none. Bytes after
-/// it are left for later versions.
-pub fn parse_hello(payload: &[u8]) -> Option<u8> {
-    payload.first().copied()
-}
-
-/// An `A` payload in full: the mode, the nonce (unless off) and, when the
-/// `a` carried one, the daemon's [`caps`] byte (None: the `A` of a daemon
-/// that knows no caps, or of any daemon to an `a` without them).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Challenge {
-    /// the daemon's auth mode
-    pub mode: Mode,
-    /// the nonce to answer (mode `Required`)
-    pub nonce: Option<Nonce>,
-    /// the daemon's caps byte
-    pub caps: Option<u8>,
-}
-
-impl Challenge {
-    /// Whether the daemon offers an encrypted session.
-    pub fn offers_encryption(&self) -> bool {
-        self.caps.is_some_and(|c| c & caps::ENCRYPT != 0)
-    }
-    /// Whether the daemon serves TCP clients only encrypted.
-    pub fn requires_encryption(&self) -> bool {
-        self.caps.is_some_and(|c| c & caps::REQUIRED != 0)
-    }
-}
-
-/// Parse an `A` payload with its caps byte ([`parse_challenge`] reads the
-/// mode and nonce only). Bytes after the caps byte are left for later
-/// versions.
-pub fn parse_challenge_full(payload: &[u8]) -> Result<Challenge, Corrupt> {
-    let mut r = Reader::new(payload);
-    let mode = Mode::from_u8(r.byte()?).ok_or(Corrupt)?;
-    let nonce = match mode {
-        Mode::Off => None,
-        Mode::Required => Some(r.take(NONCE_LEN)?.try_into().map_err(|_| Corrupt)?),
-    };
-    let caps = r.byte().ok();
-    Ok(Challenge { mode, nonce, caps })
-}
-
-/// An `A` frame with a caps byte.
-pub fn encode_challenge_caps(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>, caps: u8) {
-    let at = crate::begin(b, resp::CHALLENGE);
-    b.push(mode as u8);
-    if let Some(n) = nonce {
-        b.extend_from_slice(n);
-    }
-    b.push(caps);
-    crate::end(b, at);
-}
 
 /// An `x` frame: the client's name and its first Noise message.
 pub fn encode_key_exchange(b: &mut Vec<u8>, name: &str, msg: &[u8]) {
@@ -342,16 +285,16 @@ pub fn parse_key_exchange(payload: &[u8]) -> Result<(&str, &[u8]), Corrupt> {
     Ok((name, msg))
 }
 
-/// The Noise prologue both sides start from: [`NOISE_CONTEXT`], the
-/// client's caps byte (from its `a`), the whole `A` payload the daemon
-/// sent (mode, nonce, caps) and the token name. It binds the session to
-/// this connection's nonce (a recorded `x` is useless on another
-/// connection) and to the capabilities both sides announced (an attacker
-/// who changes them breaks the handshake).
-pub fn noise_prologue(client_caps: u8, challenge: &[u8], name: &str) -> Vec<u8> {
-    let mut p = Vec::with_capacity(NOISE_CONTEXT.len() + 1 + challenge.len() + name.len());
+/// The Noise prologue both sides start from: [`NOISE_CONTEXT`], the whole
+/// `a` payload the client sent (its version), the whole `A` payload the
+/// daemon sent (version, mode, nonce) and the token name. It binds the
+/// session to this connection's nonce (a recorded `x` is useless on
+/// another connection) and to the versions both sides announced (an
+/// attacker who changes them breaks the handshake).
+pub fn noise_prologue(hello: &[u8], challenge: &[u8], name: &str) -> Vec<u8> {
+    let mut p = Vec::with_capacity(NOISE_CONTEXT.len() + hello.len() + challenge.len() + name.len());
     p.extend_from_slice(NOISE_CONTEXT);
-    p.push(client_caps);
+    p.extend_from_slice(hello);
     p.extend_from_slice(challenge);
     p.extend_from_slice(name.as_bytes());
     p
@@ -374,42 +317,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encrypt_settings() {
-        for e in [Encrypt::Off, Encrypt::On, Encrypt::Required] {
-            assert_eq!(Encrypt::parse(e.name()), Some(e));
-        }
-        assert_eq!(Encrypt::parse("optional"), None);
-        assert_eq!(Encrypt::default(), Encrypt::Off);
-        assert_eq!((Encrypt::Off.caps(), Encrypt::On.caps(), Encrypt::Required.caps()), (0, 1, 3));
-    }
-
-    #[test]
-    fn hello_and_challenge_with_caps() {
+    fn hello_and_challenge() {
         let mut b = Vec::new();
-        encode_hello(&mut b, None);
-        assert_eq!(b, [1, 0, 0, 0, b'a']);
-        b.clear();
-        encode_hello(&mut b, Some(caps::ENCRYPT));
-        assert_eq!(b, [2, 0, 0, 0, b'a', 1]);
-        assert_eq!(parse_hello(&b[5..]), Some(1));
-        assert_eq!(parse_hello(&[]), None);
+        encode_hello(&mut b);
+        assert_eq!(b, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
+        assert_eq!(hello_version(&b[5..]), Some(crate::VERSION));
+        assert_eq!(version_error(hello_version(&b[5..])), None);
+        // protocol 3 hellos: none, or a caps byte
+        for old in [&[][..], &[1]] {
+            assert_eq!(version_error(hello_version(old)), Some(err::CLIENT_TOO_OLD));
+        }
+        assert_eq!(version_error(Some(3)), Some(err::CLIENT_TOO_OLD));
+        assert_eq!(version_error(Some(5)), Some(err::CLIENT_TOO_NEW));
+        for e in [err::CLIENT_TOO_OLD, err::CLIENT_TOO_NEW] {
+            assert_eq!(parse_version_error(e), Some(crate::VERSION));
+            assert!(e.contains(&format!("protocol {}", crate::VERSION)), "{e}");
+        }
+        assert_eq!(parse_version_error("Version 12"), Some(12));
+        assert_eq!(parse_version_error("AuthFailed"), None);
         let n = [9u8; NONCE_LEN];
         b.clear();
-        encode_challenge_caps(&mut b, Mode::Required, Some(&n), 3);
-        let c = parse_challenge_full(&b[5..]).unwrap();
-        assert_eq!(c, Challenge { mode: Mode::Required, nonce: Some(n), caps: Some(3) });
-        assert!(c.offers_encryption() && c.requires_encryption());
-        // an old client reads it as before: the caps byte is ignored
-        assert_eq!(parse_challenge(&b[5..]).unwrap(), (Mode::Required, Some(n)));
-        // an old daemon's A has no caps
-        b.clear();
         encode_challenge(&mut b, Mode::Required, Some(&n));
-        let c = parse_challenge_full(&b[5..]).unwrap();
-        assert!(c.caps.is_none() && !c.offers_encryption());
-        assert_eq!(parse_challenge_full(&[0, 1]).unwrap(), Challenge { mode: Mode::Off, nonce: None, caps: Some(1) });
-        assert!(parse_challenge_full(&[2, 1, 2]).is_err());
-        assert!(parse_challenge_full(&[]).is_err());
-        assert!(parse_challenge_full(&[7]).is_err());
+        assert_eq!(&b[4..10], [b'A', 4, 0, 0, 0, 2]);
+        assert_eq!(parse_challenge(&b[5..]).unwrap(), Challenge { version: 4, mode: Mode::Required, nonce: Some(n) });
+        b.clear();
+        encode_challenge(&mut b, Mode::Off, None);
+        assert_eq!(parse_challenge(&b[5..]).unwrap(), Challenge { version: 4, mode: Mode::Off, nonce: None });
+        assert!(parse_challenge(&[&b[5..], &[0]].concat()).is_err(), "trailing bytes");
+        assert!(parse_challenge(&[4, 0, 0, 0, 7]).is_err(), "unknown mode");
+        assert!(parse_challenge(&[4, 0, 0, 0, 2, 1]).is_err(), "short nonce");
+        // a protocol 3 daemon's challenges: mode, nonce, perhaps caps
+        let mut old = vec![2];
+        old.extend_from_slice(&n);
+        for caps in [None, Some(3)] {
+            let mut o = old.clone();
+            o.extend(caps);
+            assert_eq!(parse_challenge(&o).unwrap(), Challenge { version: 3, mode: Mode::Required, nonce: Some(n) });
+        }
+        assert_eq!(parse_challenge(&[0]).unwrap().version, 3);
+        assert_eq!(parse_challenge(&[0, 0]).unwrap().version, 3);
+        // a newer daemon's: its version, the rest not read
+        assert_eq!(parse_challenge(&[5, 0, 0, 0, 9, 9]).unwrap().version, 5);
+        assert!(parse_challenge(&[]).is_err() && parse_challenge(&[7]).is_err() && parse_challenge(&[4, 0]).is_err());
     }
 
     #[test]
@@ -424,7 +373,7 @@ mod tests {
         long.push(0);
         assert!(parse_key_exchange(&long).is_err(), "trailing bytes");
         assert!(parse_key_exchange(&[]).is_err());
-        let p = noise_prologue(1, &[2, 3], "ab");
+        let p = noise_prologue(&[1], &[2, 3], "ab");
         assert_eq!(p, [NOISE_CONTEXT, &[1, 2, 3], b"ab"].concat());
     }
 

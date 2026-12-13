@@ -49,7 +49,7 @@ fn config(dir: &Path) {
     std::fs::write(
         dir.join("config.toml"),
         format!(
-            "interval = 1\n[hosts]\nblackhole = {{ addr = \"10.255.255.1:7777\", token = \"file:{}\" }}\nlate = {{ addr = \"10.255.255.2:7777\", token = \"file:{}\", encrypt = \"required\" }}\n",
+            "interval = 1\n[hosts]\nblackhole = {{ addr = \"10.255.255.1:7777\", token = \"file:{}\" }}\nlate = {{ addr = \"10.255.255.2:7777\", token = \"file:{}\" }}\n",
             key.display(),
             key.display()
         ),

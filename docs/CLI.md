@@ -142,8 +142,9 @@ dry run: nothing written
 
 It works on the machine it runs on: over ssh, `ssh HOST bedside storage
 --target 1G`. With no daemon running it writes the config file for the
-daemon's next start; with a daemon older than this command, it writes the
-file and runs `bedside reload`.
+daemon's next start; with a daemon that does not serve storage settings
+(no `storage_cfg=1` in its info), it writes the file and runs `bedside
+reload`.
 
 ## For agents
 
@@ -178,8 +179,7 @@ in a loop:
   those environment variables of each process (an `ENV` column, `-`
   where they could not be read; values percent-encode `%`, spaces and
   control characters): from a local daemon, or over TCP from one whose
-  `[api] proc_env` allows it (by default: with a token over an encrypted
-  session; docs/CONFIG.md); on
+  `[api] proc_env` allows it (by default: with a token; docs/CONFIG.md); on
   macOS only for the daemon's own process unless the root helper runs,
   and then for its user's processes; not on Windows.
 - `bedside agents-backfill --since 30d`: compare the stored token series

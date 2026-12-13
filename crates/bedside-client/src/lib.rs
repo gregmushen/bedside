@@ -64,9 +64,9 @@
 //! [`Info::os`], [`Info::filesystems`], [`Info::interval_duration`], and
 //! [`Info::machine_id`], one id for the machine whatever it is called.
 //!
-//! Times are Unix seconds in the protocol; a live sample's also has its
-//! milliseconds ([`Sample::time_ms`]) from a daemon after bedside 0.3.0,
-//! which matters when it samples more than once a second.
+//! History times are Unix seconds in the protocol; a live sample's are
+//! Unix milliseconds ([`Sample::time_ms`]), which matters when the daemon
+//! samples more than once a second.
 //! [`Sample::system_time`],
 //! [`RFrame::bucket_time`], [`RFrame::buckets`] and
 //! [`Client::history_range`] take and give [`std::time::SystemTime`].
@@ -172,12 +172,13 @@
 //! # Versions
 //!
 //! This crate is released with each bedside version, with the same version
-//! number; its API may change between minor versions until 1.0. Daemons
-//! of other versions speak the same protocol as long as their `proto`
-//! info key ([`Info::proto`]) is the same: within a protocol version a
-//! daemon only adds (info keys, series, requests, fields), so check
-//! [`Info::proto`] against [`proto::VERSION`] and refuse a daemon that
-//! differs (see "Compatibility" in bedside-proto and docs/PROTOCOL.md).
+//! number; its API may change between minor versions until 1.0. It speaks
+//! protocol [`proto::VERSION`] (4 since bedside 0.4.0): every connection
+//! starts with a hello that carries it, and a daemon of another protocol
+//! version fails the connection with [`ConnError::Version`], which says
+//! which side to upgrade. Within a protocol version a daemon only adds
+//! (info keys, series, fields of text and JSON answers), and this crate
+//! ignores what it does not know (docs/PROTOCOL.md, "Versions").
 #![warn(missing_docs)]
 
 pub mod addr;
@@ -185,7 +186,7 @@ pub mod auth;
 pub mod conn;
 pub mod error;
 mod requests;
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "remote")]
 pub mod secure;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -253,6 +254,9 @@ struct Pending {
     held_live: usize,
     /// answers still to come for requests that timed out: skipped
     stale: usize,
+    /// a hello was sent and the daemon's challenge is still to come (a
+    /// connection of [`Client::over_command`]): it comes before any answer
+    hello: bool,
 }
 
 impl Pending {
@@ -296,6 +300,11 @@ impl Pending {
         loop {
             while let Some((ty, p)) = conn.poll_frame()? {
                 seen = 0;
+                if self.hello {
+                    self.hello = false;
+                    auth::check_open(ty, &p)?;
+                    continue;
+                }
                 match ty {
                     resp::DIRECTORY if directory => return Ok((ty, p)),
                     resp::LIVE | resp::DIRECTORY => self.hold(ty, p),
@@ -307,7 +316,7 @@ impl Pending {
             }
             // this request's answer is arriving: more of it renews the
             // deadline (a sample or an abandoned answer arriving does not)
-            let answer = |t: u8| if directory { t == resp::DIRECTORY } else { t != resp::LIVE && t != resp::DIRECTORY && self.stale == 0 };
+            let answer = |t: u8| !self.hello && if directory { t == resp::DIRECTORY } else { t != resp::LIVE && t != resp::DIRECTORY && self.stale == 0 };
             if conn.partial_type().is_some_and(answer) && conn.buffered() > seen {
                 seen = conn.buffered();
                 until = deadline(timeout);
@@ -369,19 +378,9 @@ impl Client {
     }
 
     /// Connect to `addr` and, over TCP, authenticate with `token` (None:
-    /// none), encrypted where this build and the daemon can
-    /// ([`auth::Encrypt::On`]; plain otherwise). The local socket ignores it.
+    /// none) over an encrypted session. The local socket ignores it.
     pub fn connect_with_token(addr: &Addr, token: Option<&auth::TokenSpec>) -> Result<Client, ConnError> {
         let conn = auth::open(addr, token, Some(DEFAULT_TIMEOUT))?;
-        Ok(Client::from_conn(conn))
-    }
-
-    /// [`Client::connect_with_token`] with an encryption setting: over TCP,
-    /// ask for an encrypted session ([`auth::Encrypt::On`]: if the daemon
-    /// offers one; [`auth::Encrypt::Required`]: fail if it does not).
-    /// Encryption needs a token and the `encrypt` feature.
-    pub fn connect_encrypted(addr: &Addr, token: Option<&auth::TokenSpec>, encrypt: auth::Encrypt) -> Result<Client, ConnError> {
-        let conn = auth::open_with(addr, token, encrypt, Some(DEFAULT_TIMEOUT))?;
         Ok(Client::from_conn(conn))
     }
 
@@ -408,8 +407,10 @@ impl Client {
     /// Run `cmd` and speak the protocol over its standard input and output:
     /// `ssh HOST bedside connect --stdio` reaches a host's daemon over SSH,
     /// with no TCP listener or token (SSH authenticates and encrypts; the
-    /// daemon sees a client of its local socket). No handshake is run.
-    /// The command's stderr is left as `cmd` has it (by default this
+    /// daemon sees a client of its local socket). The hello is sent at
+    /// once and the daemon's answer to it read before the first answer, so
+    /// that a command which takes its time (ssh asking for a password) does
+    /// not hold up this call. The command's stderr is left as `cmd` has it (by default this
     /// process's, where ssh asks for passwords). The child is killed when
     /// the connection is dropped. A command that fails or exits shows on
     /// the first request as [`ConnError::Exited`] with its exit status (127
@@ -435,7 +436,13 @@ impl Client {
     /// ```
     pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
         let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
-        Ok(Client::from_conn(Conn::new(transport::Stream::Child(s))))
+        let mut conn = Conn::new(transport::Stream::Child(s));
+        let mut b = Vec::with_capacity(9);
+        proto::auth::encode_hello(&mut b);
+        conn.send_req(&b)?;
+        let mut c = Client::from_conn(conn);
+        c.pend.hello = true;
+        Ok(c)
     }
 
     /// A client on a connection that is ready (authenticated if needed).
@@ -490,19 +497,21 @@ impl Client {
     pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
         let b = history_frame(start, end, step, &names)?;
-        let (ty, p) = self.pend.request(&mut self.conn, &b, &[resp::RESULT, resp::COMPACT], timeout)?;
-        proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
+        let (ty, p) = self.pend.request(&mut self.conn, &b, &[resp::COMPACT], timeout)?;
+        {
+            let _ = ty;
+            proto::decode_history(&p).map_err(|_| ConnError::corrupt("history answer"))
+        }
     }
 
     /// The daemon's active alerts and its recent cleared ones
     /// ([`proto::alerts`]). A daemon without alert rules (no `alerts=1` in
     /// its info, [`Info::serves_alerts`]) fails it with
-    /// [`ServerError::NoAlerts`], an older one with
-    /// [`ServerError::UnknownRequest`].
+    /// [`ServerError::NoAlerts`].
     pub fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::ALERTS);
-        let p = self.conn.request(&b, resp::ALERTS, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::ALERTS, self.timeout)?;
         Ok(proto::alerts::parse(&p))
     }
 
@@ -511,12 +520,12 @@ impl Client {
     /// each category's use, growth and settings, and the files a budget
     /// could delete. Served on the local socket or pipe only (a TCP
     /// connection gets [`ServerError::LocalOnly`]) by daemons with
-    /// `storage_cfg=1` ([`Info::serves_storage_cfg`]); an older one answers
-    /// [`ServerError::UnknownRequest`].
+    /// `storage_cfg=1` ([`Info::serves_storage_cfg`]); one built without
+    /// storage answers [`ServerError::UnknownRequest`].
     pub fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::STORAGE);
-        let p = self.conn.request(&b, resp::STORAGE, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::STORAGE, self.timeout)?;
         Ok(proto::storage::parse(&p))
     }
 
@@ -529,7 +538,7 @@ impl Client {
     pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
         let mut b = Vec::with_capacity(64);
         proto::storage::encode_set(&mut b, s);
-        let p = self.conn.request(&b, resp::RELOADED, self.timeout)?;
+        let p = self.request_with_timeout(&b, resp::RELOADED, self.timeout)?;
         Ok(String::from_utf8_lossy(&p).into_owned())
     }
 
@@ -540,10 +549,8 @@ impl Client {
     /// allows: by default to local clients and to TCP clients
     /// authenticated over an encrypted session.
     ///
-    /// A daemon older than this request answers
-    /// [`ServerError::UnknownRequest`]; [`Info::serves_listening`] tells
-    /// beforehand. [`Client::listening_report`] also says whether the list
-    /// is complete.
+    /// [`Client::listening_report`] also says whether the list is
+    /// complete.
     pub fn listening(&mut self) -> Result<Vec<Listener>, ConnError> {
         Ok(self.listening_report()?.listeners)
     }
@@ -559,8 +566,8 @@ impl Client {
     /// (None: no limit) instead of the client's timeout, which stays as it
     /// is. A host with many processes can take a while to list.
     pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::LISTENING);
+        let mut b = Vec::with_capacity(7);
+        proto::listening::encode_request(&mut b, &[] as &[&str]);
         decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
@@ -594,13 +601,9 @@ impl Client {
     /// answers still to come of requests that timed out are skipped; the
     /// subscription skips any that come later.
     ///
-    /// It asks for sample times to the millisecond
-    /// ([`proto::SUBSCRIBE_MS`]): a daemon that samples more than once a
-    /// second (an `interval` under 1) then tells its samples apart
-    /// ([`Sample::time_ms`], [`Sample::system_time`]). A daemon of bedside
-    /// 0.3.0 or older ignores the request and sends whole seconds
-    /// ([`Sample::subsec_millis`] is None); [`Sample::time`] is whole
-    /// seconds either way.
+    /// Sample times are to the millisecond ([`Sample::time_ms`],
+    /// [`Sample::system_time`]): a daemon that samples more than once a
+    /// second (an `interval` under 1) tells its samples apart that way.
     ///
     /// The subscription's timeout starts as the client's; after
     /// [`Client::info`] it is at least two sampling intervals and a second
@@ -609,8 +612,8 @@ impl Client {
     /// timeout. (With the usual interval of a second, that changes
     /// nothing.)
     pub fn subscribe(mut self) -> Result<Subscription, ConnError> {
-        let mut b = Vec::with_capacity(6);
-        proto::encode_subscribe(&mut b, proto::SUBSCRIBE_MS);
+        let mut b = Vec::with_capacity(5);
+        proto::encode_subscribe(&mut b);
         self.conn.send_req(&b)?;
         // late answers of requests that timed out are skipped on the way
         let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
@@ -623,7 +626,7 @@ impl Client {
             timeout,
             series: Arc::default(),
             values: Vec::new(),
-            time: LiveTime { secs: 0, millis: None },
+            time: LiveTime { secs: 0, millis: 0 },
             buf: p,
             pend: self.pend,
             interval: self.interval,
@@ -707,7 +710,7 @@ impl Subscription {
             match ty {
                 resp::DIRECTORY => self.set_directory()?,
                 resp::LIVE => {
-                    self.time = proto::decode_live_time(&self.buf, &mut self.values).map_err(|_| ConnError::corrupt("live sample"))?;
+                    self.time = proto::decode_live(&self.buf, &mut self.values).map_err(|_| ConnError::corrupt("live sample"))?;
                     got = true;
                     if !all {
                         break;
@@ -780,9 +783,8 @@ impl Subscription {
     /// The info describes the host as the daemon sees it now: when the
     /// directory grows (a new [`Directory::generation`]: a GPU, disk,
     /// filesystem or interface appeared), ask for it again to learn the
-    /// newcomers' names (`gpu.*`, `fs.*`, ...). A daemon after 0.3.0
-    /// updates its info before it sends the new directory; an older one
-    /// within a minute.
+    /// newcomers' names (`gpu.*`, `fs.*`, ...). The daemon updates its
+    /// info before it sends the new directory.
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
         proto::simple(&mut b, req::INFO);
@@ -832,8 +834,11 @@ impl Subscription {
     pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
         let b = history_frame(start, end, step, &names)?;
-        let (ty, p) = self.request_any(&b, &[resp::RESULT, resp::COMPACT], timeout)?;
-        proto::decode_any(ty, &p).map_err(|_| ConnError::corrupt("history answer"))
+        let (ty, p) = self.request_any(&b, &[resp::COMPACT], timeout)?;
+        {
+            let _ = ty;
+            proto::decode_history(&p).map_err(|_| ConnError::corrupt("history answer"))
+        }
     }
 
     /// The listening sockets, as [`Client::listening`], on the subscribed
@@ -850,8 +855,8 @@ impl Subscription {
     /// [`Client::listening_report_with_timeout`] on the subscribed
     /// connection.
     pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::LISTENING);
+        let mut b = Vec::with_capacity(7);
+        proto::listening::encode_request(&mut b, &[] as &[&str]);
         decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
@@ -1000,24 +1005,19 @@ pub struct Sample<'a> {
 }
 
 impl Sample<'_> {
-    /// When it was taken, Unix seconds (rounded down when the daemon
-    /// sent milliseconds too).
+    /// When it was taken, Unix seconds (rounded down).
     pub fn time(&self) -> i64 {
         self.time.secs
     }
 
-    /// When it was taken, Unix milliseconds: to the millisecond from a
-    /// daemon that sends them (bedside after 0.3.0; [`Sample::subsec_millis`]),
-    /// else [`Sample::time`] × 1000.
+    /// When it was taken, Unix milliseconds.
     pub fn time_ms(&self) -> i64 {
         self.time.unix_ms()
     }
 
-    /// Milliseconds past [`Sample::time`] (0 to 999), or None from a daemon
-    /// that sends whole seconds only (bedside 0.3.0 and older). Samples of a
-    /// daemon whose `interval` is under a second share a second, and
-    /// differ here.
-    pub fn subsec_millis(&self) -> Option<u16> {
+    /// Milliseconds past [`Sample::time`] (0 to 999). Samples of a daemon
+    /// whose `interval` is under a second share a second, and differ here.
+    pub fn subsec_millis(&self) -> u16 {
         self.time.millis
     }
 
@@ -1069,7 +1069,7 @@ impl OwnedSample {
     }
 
     /// Milliseconds past [`OwnedSample::time`], as [`Sample::subsec_millis`].
-    pub fn subsec_millis(&self) -> Option<u16> {
+    pub fn subsec_millis(&self) -> u16 {
         self.time.millis
     }
 
@@ -1117,12 +1117,12 @@ mod tests {
         let mut d = Stream::Local(a);
         let mut out = Vec::new();
         let at = proto::begin(&mut out, resp::INFO);
-        out.extend_from_slice(b"host=box\nproto=3\n");
+        out.extend_from_slice(b"host=box\nproto=4\n");
         proto::end(&mut out, at);
         let mut res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
         res.series[0].scale = 10;
         res.series[0].aggs[1].add_raw(255);
-        proto::encode_result_compact(&mut out, &res, None);
+        proto::encode_history(&mut out, &res, None).unwrap();
         let at = proto::begin(&mut out, resp::DIRECTORY);
         out.u32le(1);
         out.u16le(2);
@@ -1133,7 +1133,7 @@ mod tests {
         proto::end(&mut out, at);
         for (t, v) in [(1100i64, 125), (1101, proto::NONE)] {
             let at = proto::begin(&mut out, resp::LIVE);
-            out.i64le(t);
+            out.i64le(t * 1000);
             out.u16le(2);
             out.i32le(v);
             out.i32le(4096);
@@ -1171,7 +1171,7 @@ mod tests {
 
     fn live(out: &mut Vec<u8>, t: i64, vals: &[i32]) {
         let at = proto::begin(out, resp::LIVE);
-        out.i64le(t);
+        out.i64le(t * 1000);
         out.u16le(vals.len() as u16);
         for v in vals {
             out.i32le(*v);
@@ -1190,21 +1190,17 @@ mod tests {
         (c.subscribe().unwrap(), d)
     }
 
-    /// The subscription asks for milliseconds; a daemon that sends them
-    /// gives samples of one second distinct times, one that does not
-    /// (0.3.0) whole seconds as before.
+    /// Samples of one second have distinct times, to the millisecond.
     #[test]
     fn sample_times_to_the_millisecond() {
         let (mut s, mut d) = subscribed();
-        let mut sent = [0u8; 6];
+        let mut sent = [0u8; 5];
         std::io::Read::read_exact(&mut d, &mut sent).unwrap();
-        assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, proto::SUBSCRIBE_MS]);
+        assert_eq!(sent, [1, 0, 0, 0, req::SUBSCRIBE]);
         let mut out = Vec::new();
         for ms in [0, 250, 500, 750] {
-            proto::encode_live(&mut out, 1_800_000_000, Some(ms), [ms as i32].into_iter());
+            proto::encode_live(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
         }
-        // a daemon of 0.3.0: no milliseconds
-        live(&mut out, 1_800_000_001, &[1]);
         d.write_all(&out).unwrap();
         let mut seen = Vec::new();
         for _ in 0..4 {
@@ -1212,18 +1208,15 @@ mod tests {
             assert_eq!(x.time(), 1_800_000_000);
             seen.push((x.time_ms(), x.subsec_millis(), x.system_time()));
         }
-        let o = s.next().unwrap().to_owned();
-        assert_eq!((o.time(), o.time_ms(), o.subsec_millis()), (1_800_000_001, 1_800_000_001_000, None));
-        assert_eq!(o.system_time(), std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_001));
-        assert_eq!(seen[1], (1_800_000_000_250, Some(250), std::time::UNIX_EPOCH + Duration::from_millis(1_800_000_000_250)));
+        assert_eq!(seen[1], (1_800_000_000_250, 250, std::time::UNIX_EPOCH + Duration::from_millis(1_800_000_000_250)));
         let ms: Vec<i64> = seen.iter().map(|x| x.0).collect();
         assert_eq!(ms, [1_800_000_000_000, 1_800_000_000_250, 1_800_000_000_500, 1_800_000_000_750]);
         // to_owned keeps them
         out.clear();
-        proto::encode_live(&mut out, 1_800_000_002, Some(125), [9].into_iter());
+        proto::encode_live(&mut out, 1_800_000_002_125, [9].into_iter());
         d.write_all(&out).unwrap();
         let o = s.next().unwrap().to_owned();
-        assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, Some(125), Some(125)));
+        assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, 125, 125));
     }
 
     #[test]
@@ -1387,7 +1380,7 @@ mod tests {
         assert!(matches!(c.history(10, 5, 30, &owned), Err(ConnError::Server(ServerError::BadRange))));
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_result_compact(&mut out, &res, None);
+        proto::encode_history(&mut out, &res, None).unwrap();
         let mut d = Stream::Local(a);
         d.write_all(&out).unwrap();
         assert_eq!(c.history(1000, 1060, 30, &owned).unwrap().nb, 2);
@@ -1402,10 +1395,22 @@ mod tests {
         let path = dir.join("sock");
         let _ = std::fs::remove_file(&path);
         let l = transport::LocalListener::bind(&path).unwrap();
+        // the daemon's end: a challenge that asks for no token, to each hello
+        let t = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = l.accept().unwrap();
+                let mut hello = [0u8; 9];
+                std::io::Read::read_exact(&mut s, &mut hello).unwrap();
+                assert_eq!(hello, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
+                let mut ch = Vec::new();
+                proto::auth::encode_challenge(&mut ch, proto::auth::Mode::Off, None);
+                s.write_all(&ch).unwrap();
+            }
+        });
         let addr = format!("unix:{}", path.display());
         assert!(Client::open(&addr, Some("not a token spec")).is_ok());
         assert!(Client::open(&addr, None).is_ok());
-        drop(l);
+        t.join().unwrap();
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
         // over TCP it is parsed (and refused) before connecting
@@ -1461,7 +1466,7 @@ mod tests {
         }
         directory(&mut out, &[("cpu", 10), ("gpu", 1)]);
         live(&mut out, 51, &[510, 5]);
-        text_answer(&mut out, resp::INFO, b"host=box\nlistening=1\n");
+        text_answer(&mut out, resp::INFO, b"host=box\njobs=1\n");
         for t in 52..=60 {
             live(&mut out, t, &[t as i32 * 10, 6]);
         }
@@ -1476,9 +1481,9 @@ mod tests {
         text_answer(&mut out, resp::LISTENING, ls.as_bytes());
         d.write_all(&out).unwrap();
         let info = s.info().unwrap();
-        assert!(info.serves_listening());
+        assert!(info.host().is_some());
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, 0);
+        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
         assert!(matches!(s.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
         let l = s.listening().unwrap();
         assert_eq!((l[0].port, l[0].pid), (7777, Some(9)));
@@ -1600,7 +1605,7 @@ mod tests {
         d.write_all(&out).unwrap();
         let r = c.listening_report().unwrap();
         assert_eq!((r.complete, r.unreadable, r.listeners.len(), r.listeners[0].pid), (false, 2, 1, None));
-        // an older daemon
+        // an error from the daemon
         assert!(matches!(c.listening(), Err(ConnError::Server(ServerError::UnknownRequest))));
         assert!(matches!(c.listening(), Err(ConnError::Corrupt { what: "listening sockets" })));
     }
@@ -1624,7 +1629,7 @@ mod tests {
         // both late answers come, then this request's own
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_result_compact(&mut out, &res, None);
+        proto::encode_history(&mut out, &res, None).unwrap();
         text_answer(&mut out, resp::ERR, b"BadRange");
         text_answer(&mut out, resp::INFO, b"host=mine\n");
         d.write_all(&out).unwrap();
@@ -1691,11 +1696,10 @@ mod tests {
         let (mut s, d) = subscribed();
         let mut d2 = d.try_clone().unwrap();
         let t = std::thread::spawn(move || {
-            // the subscribe with its flags byte (6 bytes), then the info
-            // request (5)
-            let mut sent = [0u8; 11];
+            // the subscribe (5 bytes), then the info request (5)
+            let mut sent = [0u8; 10];
             std::io::Read::read_exact(&mut d2, &mut sent).unwrap();
-            assert_eq!((sent[4], sent[5], sent[10]), (req::SUBSCRIBE, proto::SUBSCRIBE_MS, req::INFO));
+            assert_eq!((sent[4], sent[9]), (req::SUBSCRIBE, req::INFO));
             let mut out = Vec::new();
             text_answer(&mut out, resp::INFO, &[b'x'; 4000]);
             let t0 = std::time::Instant::now();
@@ -1738,7 +1742,7 @@ mod tests {
         assert_eq!(s.timeout(), Some(Duration::from_secs(60)));
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_result_compact(&mut out, &res, None);
+        proto::encode_history(&mut out, &res, None).unwrap();
         text_answer(&mut out, resp::INFO, b"host=x\n");
         d.write_all(&out).unwrap();
         let mut b = Vec::new();

@@ -29,11 +29,11 @@ to a private interface such as a Tailscale address.
 ## API tokens
 
 Each client that reads a host over TCP gets its own token on that host.
-The daemon sends a fresh random challenge on every connection and the
-client answers with an HMAC-SHA256 of it, so no secret crosses the network
-and a captured answer cannot be replayed (the traffic itself is not
-encrypted, unless both sides can [encrypt](#encryption), as they do by
-default). The local socket (the named pipe on Windows) never needs a
+The daemon sends a fresh random challenge on every connection, and the
+token's secret keys a handshake over it that also encrypts the
+connection ([Encryption](#encryption)): no secret crosses the network, a
+captured handshake cannot be replayed, and every TCP connection with a
+token is encrypted. The local socket (the named pipe on Windows) never needs a
 token. The wire format is in
 [PROTOCOL.md](PROTOCOL.md#authentication).
 
@@ -85,70 +85,36 @@ connection closes.
 
 ## Encryption
 
-A build with the `encrypt` Cargo feature (in the default set, so release
-binaries, packages and `cargo install bedside` have it; docs/FEATURES.md)
-encrypts TCP connections by default where both sides can, keyed by the
-token: the token's secret keys a Noise handshake
+Every TCP connection with a token is encrypted, keyed by the token: the
+token's secret keys a Noise handshake
 (`Noise_NNpsk0_25519_ChaChaPoly_SHA256`, through the
-[snow](https://crates.io/crates/snow) crate) in place of the HMAC
-response, and everything after it is ChaCha20-Poly1305 records. Both
-sides prove they hold the secret, every session has its own keys (a token
-that leaks later does not decrypt a recorded session), and a record that
-was changed, replayed or reordered ends the connection. No certificates,
-no new keys: the tokens you already have.
+[snow](https://crates.io/crates/snow) crate), and everything after it is
+ChaCha20-Poly1305 records. Both sides prove they hold the secret, every
+session has its own keys (a token that leaks later does not decrypt a
+recorded session), and a record that was changed, replayed or reordered
+ends the connection. No certificates, no new keys, nothing to configure:
+the tokens you already have. It comes with the TCP API (the `net` Cargo
+feature; docs/FEATURES.md).
 
-Each side has a setting ([CONFIG.md](CONFIG.md#api),
-[CONFIG.md](CONFIG.md#hosts)), `"on"` by default: two bedside installs of
-this version with a token end up encrypted with nothing configured.
+There is no plaintext mode to fall back to. A daemon with tokens serves
+TCP clients only after this handshake, and a client with a token for a
+host refuses a daemon that does not ask for one (it would be served in
+the clear; the client says so). So an attacker on the path cannot
+downgrade a connection, and one who answers in the daemon's place without
+the token's secret gets nowhere. With `auth = "off"` nothing is
+encrypted: use it only where every host on the network may read
+everything. (bedside 0.3 had an `encrypt` setting with a plaintext
+option; it was removed in 0.4.0, and a config that still has it does not
+load until the line is deleted.)
 
-```toml
-# the daemon's config.toml
-[api]
-encrypt = "required"     # "on" (default): encrypt clients that ask | "required": only those | "off"
-
-# a client's config.toml
-[hosts]
-nas = { addr = "nas.lan:7777", token = "file:~/.config/bedside/keys/nas", encrypt = "required" }
-```
-
-`"on"` encrypts when the other side can and falls back to the plain token
-handshake when it cannot (an older bedside, a build without the feature),
-so a fleet can switch over one host at a time. `"required"` never falls
-back: a daemon refuses clients that do not ask (they see "the daemon
-accepts only encrypted connections"; older versions "auth failed:
-EncryptRequired"), and a client refuses a daemon that does not offer it.
-Encryption needs tokens (`auth = "required"`). The default `"on"` is
-inert where it cannot work: with auth off, and in a build without the
-feature, it is silently off. Written out, `"on"` or `"required"` with
-auth off stops the daemon, and so does `"required"` in a build without
-the feature (`"on"` there gives a warning and stays off).
-
-Where an attacker could be on the path, `"on"` is not enough. One who
-strips the request for encryption from the first message gets a plaintext
-connection, and one who answers in the daemon's place with a challenge
-that offers no encryption gets an `"on"` client to go on in the clear,
-with no proof it reached the real daemon. `"required"` on the daemon
-keeps it from serving anything in the clear; `"required"` on a client is
-what makes that client's connections encrypted and to the real daemon.
-Set both.
-
-With the defaults (`encrypt = "on"` on both sides, `proc_args`,
-`proc_env` and `agent_details` `"auto"`), an encrypted client gets
-command lines, environments and agent details, and a downgraded one does
-not: the daemon looks at the session it actually set up, so an attacker
-who forces a connection into plaintext gets (or sees go by) the safe
-view only. That keeps the secrets in command lines and environments off
-a network in the clear; it does not stop the impostor above, which only
-`"required"` on the client does.
-
-Cost, measured on 2026-12-12: the feature adds 66 KB to the release
-binary on macOS (aarch64) and 135 KB on Linux (x86_64). A handshake
-(both halves) takes 0.15 ms on an M1 Pro, 0.21 ms on a Ryzen 5 5600X and
-1.4 ms on a Raspberry Pi 4; sealing and opening run at 350, 520 and
-73 MB/s of plaintext on one core. `export --csv` of 6 hours of every
-series (7.8 MB of CSV) from the Ryzen to the M1 over the LAN took
-0.36 s plain and 0.37 s encrypted, with 10-15 ms more daemon CPU per
-export (68-75 ms plain, 85-87 ms encrypted). The wire format is in
+Cost, measured on 2026-12-12 with bedside 0.3: encryption adds 66 KB to
+the release binary on macOS (aarch64) and 135 KB on Linux (x86_64). A
+handshake (both halves) takes 0.15 ms on an M1 Pro, 0.21 ms on a Ryzen 5
+5600X and 1.4 ms on a Raspberry Pi 4; sealing and opening run at 350, 520
+and 73 MB/s of plaintext on one core. `export --csv` of 6 hours of every
+series (7.8 MB of CSV) from the Ryzen to the M1 over the LAN took 0.36 s
+plain and 0.37 s encrypted, with 10-15 ms more daemon CPU per export
+(68-75 ms plain, 85-87 ms encrypted). The wire format is in
 [PROTOCOL.md](PROTOCOL.md#encryption).
 
 ## Over SSH
@@ -163,42 +129,30 @@ encrypts the traffic. It ends when the client closes its end.
 
 - **Who may read.** With tokens (`auth = required`), only clients holding a
   token in the daemon's tokens file get past the handshake. Each token is
-  256 random bits, checked by HMAC-SHA256 challenge-response in constant
-  time, with a fresh nonce per connection, so it is never sent and a
-  captured answer cannot be replayed. Revoke a token with `bedside token
+  256 random bits, checked by a Noise handshake over a fresh nonce per
+  connection (tags checked in constant time), so it is never sent and a
+  captured handshake cannot be replayed. Revoke a token with `bedside token
   revoke NAME`; to rotate one, revoke it and add a new one. Tokens do not
   expire.
-- **What it does not protect.** Without [encryption](#encryption) the
-  traffic is neither encrypted nor integrity-protected, and the client
-  does not authenticate the daemon. Anyone on the path can read the
-  metrics, process names, jobs and agent totals that go by, and an active
-  attacker can pose as a daemon or take over a connection after its
-  handshake. Tokens keep strangers on a trusted network out; they do not
-  make an untrusted network safe.
-- **With encryption** (`encrypt` feature; `"on"` by default, `"required"`
-  against an active attacker), an
-  attacker on the path sees only the token name, the timing and the sizes
-  of what goes by; cannot read, change, replay or reorder it; and cannot
-  pose as the daemon without the token's secret. They can still cut or
-  slow connections. Anyone who holds a token (or the daemon's tokens
-  file) can pose as that daemon to that token's clients, and read what a
-  recorded session of it carried only if they also held an ephemeral key,
-  which never leaves memory. Against an active attacker, these hold for a
-  client only with `"required"` on that client: an `"on"` client accepts
-  a forged challenge that offers no encryption (or asks for no token)
-  and goes on in the clear, with no proof it reached the real daemon. The
-  daemon's `"required"` keeps the daemon from serving in the clear, but
-  does not protect an `"on"` client from an impostor. Discovery and the
-  local socket are never encrypted.
+- **What encryption protects.** An attacker on the path sees only the
+  token name, the timing and the sizes of what goes by; cannot read,
+  change, replay or reorder it; and cannot pose as the daemon without the
+  token's secret. They can still cut or slow connections. Anyone who
+  holds a token (or the daemon's tokens file) can pose as that daemon to
+  that token's clients, and read what a recorded session of it carried
+  only if they also held an ephemeral key, which never leaves memory.
+  Discovery and the local socket are never encrypted.
+- **What it does not protect.** With `auth = "off"` the traffic is
+  neither encrypted nor integrity-protected, and the client does not
+  authenticate the daemon: anyone on the path can read the metrics,
+  process names, jobs and agent totals that go by, and pose as a daemon.
 - **Safe setups.** Listen on a private, encrypted network: a Tailscale or
   WireGuard address, or `127.0.0.1` behind an SSH tunnel. For the history
   collector and bedside-client programs, simpler still: skip TCP and use
   `ssh HOST bedside connect --stdio` (see [Over SSH](#over-ssh)), which
   SSH authenticates and encrypts (the TUI reads remote hosts over TCP
-  only). On a
-  trusted LAN, `listen` on the LAN address with tokens is reasonable, and
-  with `encrypt = "required"` on the daemon and its clients a LAN you do
-  not fully trust is too.
+  only). With tokens, `listen` on a LAN address is reasonable, a LAN you
+  do not fully trust included.
   Never expose the port to the internet, and do not run `auth = off` on
   anything but loopback or a network where every host may read
   everything.
@@ -207,11 +161,12 @@ encrypts the traffic. It ends when the client closes its end.
   it wants a token; nothing that lets anyone in. A found host still needs
   its token. Answers are not authenticated: anyone on the LAN can answer
   a browse with a fake daemon, as they can pose as a real one (above).
-  The handshake never sends a token, only an HMAC of a fresh challenge,
-  but a fake daemon that relays it to the real one gets in as you: keep
-  `browse` to networks you trust, as you would `listen`.
-- **Before authenticating** a TCP client may only ask for a challenge
-  (1 KiB frames, 10 s to finish); anything else closes the connection.
+  The handshake never sends a token, and a fake daemon without the
+  token's secret cannot finish it, so it learns nothing but the token's
+  name; still, keep `browse` to networks you trust, as you would
+  `listen`.
+- **Before authenticating** a TCP client may only send its hello and the
+  key exchange (1 KiB frames, 10 s to finish); anything else closes the connection.
   64 connections are served at once; one address (or IPv6 /64) holds at
   most 8 unauthenticated ones, failed attempts are rate-limited per
   address, and idle connections close after 30 s. Many addresses together
@@ -222,17 +177,16 @@ encrypts the traffic. It ends when the client closes its end.
   refused over TCP. Process command lines (`proc_args`), the
   environment variables a listening-sockets request names (`proc_env`)
   and coding-agent session ids, repositories, paths and titles
-  (`agent_details`, also in waiting-for-input alerts) go by default
+  (`agent_details`, also in waiting-for-input alerts, and the agent-coord
+  agent and repository of a job, in the jobs list and finished-job
+  alerts; its label is always sent) go by default
   (`"auto"`) to local clients and to TCP clients that authenticated with
-  a token over an [encrypted](#encryption) session, and to no other TCP
-  client: those get program names, `env=withheld` and agent totals.
+  a token (so over an [encrypted](#encryption) session), and to no other
+  TCP client: those get program names, `env=withheld` and agent totals.
   Command lines and environments carry secrets (passwords in arguments,
   API keys in variables), and the defaults are for the owner of the
   machine and their own clients: such secrets never cross a network in
-  the clear, nor go to a client that did not prove who it is. The
-  decision looks at the session each connection actually set up, not at
-  the config: a plain client of an `encrypt = "on"` daemon gets the safe
-  view. `"local"` keeps the details to local clients, `"none"` from
+  the clear, nor go to a client that did not prove who it is. `"local"` keeps the details to local clients, `"none"` from
   everyone, and `"all"` sends them to every client, in the clear too,
   as the owner's explicit choice; even then environments never go to a
   client of `auth = "off"`. docs/CONFIG.md has the table. The macOS root

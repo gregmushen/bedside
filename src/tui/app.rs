@@ -141,14 +141,13 @@ impl App<'_> {
             if self.st.show_jobs
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                let groups = self.st.info.get("job_groups") == Some("1");
+                let groups = self.st.info.get("jobs") == Some("1");
                 self.st.jobs.maybe_request(cn, groups, self.st.look.opts().job_days);
             }
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                let ranges_ok = self.st.info.get("agent_ranges") == Some("1");
-                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy, ranges_ok);
+                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
             }
             if !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
@@ -358,10 +357,10 @@ impl App<'_> {
                     }
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
-                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"), st.look.opts().job_days);
+                        st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
-                        st.agents.maybe_request(cn, st.look.opts(), st.privacy, st.info.get("agent_ranges") == Some("1"));
+                        st.agents.maybe_request(cn, st.look.opts(), st.privacy);
                     }
                     st.alerts.maybe_request(cn, &st.info);
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));
@@ -533,7 +532,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     // from the resolved options: btop.conf's when following it
     st.sync_btop_opts();
     st.privacy = opts.privacy.min(2);
-    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new(), ..Default::default() });
+    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
@@ -550,7 +549,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
-                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new(), ..Default::default() });
+                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
                 st.host_i = st.hosts.len() - 1;
             }
         }

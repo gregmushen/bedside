@@ -4,8 +4,7 @@
 //! client that shows local days computes their boundaries in its zone and
 //! asks the daemon to sum the buckets between them (`proto::usage`), so the
 //! days are right in any zone, DST changes included. `host` asks for the
-//! daemon's own days instead (the machine's zone, as it was at each date),
-//! and is what an older daemon, which cannot sum ranges, answers anyway.
+//! daemon's own days instead (the machine's zone, as it was at each date).
 use crate::json::Value;
 use crate::proto::usage::{self, AgentsRequest};
 use crate::tz::Zone;
@@ -86,16 +85,15 @@ pub fn day_ranges(z: &Zone, since: i64, now: i64) -> Vec<(i64, i64)> {
 }
 
 /// The agents view's request: the live list and the periods, in `view`'s
-/// zone where the daemon sums ranges (`ranges_ok`: its info's
-/// `agent_ranges=1`), else the daemon's own periods. `flags`: the
-/// `AGENTS_SKIP_*` and `AGENTS_NO_DETAILS` flags.
-pub fn encode_periods(b: &mut Vec<u8>, flags: u8, days: u16, ranges_ok: bool, view: &View, now: i64) {
+/// zone (ranges the daemon sums), or with `host` the daemon's own periods.
+/// `flags`: the `AGENTS_SKIP_*` and `AGENTS_NO_DETAILS` flags.
+pub fn encode_periods(b: &mut Vec<u8>, flags: u8, days: u16, view: &View, now: i64) {
     match view.zone() {
-        Some(z) if ranges_ok => {
-            let r = AgentsRequest { flags: flags | usage::RANGES, by: usage::BY_KIND, ranges: period_ranges(z, now, days), ..Default::default() };
+        Some(z) => {
+            let r = AgentsRequest { flags, by: usage::BY_KIND, ranges: period_ranges(z, now, days), ..Default::default() };
             usage::encode(b, &r);
         }
-        _ => crate::proto::encode_agents_days(b, 0, flags | crate::proto::AGENTS_PERIODS, days),
+        None => crate::proto::encode_agents(b, 0, flags | crate::proto::AGENTS_PERIODS, days),
     }
 }
 
@@ -197,17 +195,15 @@ mod tests {
     #[test]
     fn requests_by_view_and_daemon() {
         let mut b = Vec::new();
-        encode_periods(&mut b, crate::proto::AGENTS_NO_DETAILS, 0, true, &View::Zone(Zone::Utc), 1_800_000_000);
+        encode_periods(&mut b, crate::proto::AGENTS_NO_DETAILS, 0, &View::Zone(Zone::Utc), 1_800_000_000);
         let q = usage::decode(&b[5..]).unwrap();
-        assert_eq!((q.flags & usage::RANGES != 0, q.ranges.len(), q.by), (true, 4, usage::BY_KIND));
+        assert_eq!((q.flags, q.ranges.len(), q.by), (crate::proto::AGENTS_NO_DETAILS, 4, usage::BY_KIND));
         assert_eq!(q.ranges[0], (1_799_971_200, 1_800_057_600));
-        // an older daemon, or the host's zone: the daemon's periods
-        for (ok, view) in [(false, View::Zone(Zone::Utc)), (true, View::Host)] {
-            b.clear();
-            encode_periods(&mut b, 0, 9, ok, &view, 1_800_000_000);
-            let q = usage::decode(&b[5..]).unwrap();
-            assert_eq!((q.flags, q.days), (crate::proto::AGENTS_PERIODS, 9));
-        }
+        // the host's zone: the daemon's periods
+        b.clear();
+        encode_periods(&mut b, 0, 9, &View::Host, 1_800_000_000);
+        let q = usage::decode(&b[5..]).unwrap();
+        assert_eq!((q.flags, q.days, q.ranges.len()), (crate::proto::AGENTS_PERIODS, 9, 0));
     }
 
     #[test]
@@ -225,7 +221,7 @@ mod tests {
         assert_eq!(v.str_of("oldest"), "1970-01-01");
         assert!(v.get("ranges").is_none() && v.get("spark").is_some());
         assert!(localize(ans, &View::Host).is_none());
-        assert!(localize(br#"{"t":1,"periods":[]}"#, &View::Zone(Zone::Utc)).is_none(), "an older daemon's answer stays");
+        assert!(localize(br#"{"t":1,"periods":[]}"#, &View::Zone(Zone::Utc)).is_none(), "an answer without ranges stays");
         let rows = day_rows(&crate::json::parse(std::str::from_utf8(ans).unwrap()).unwrap(), &Zone::Utc);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].str_of("day"), rows[0].str_of("kind")), ("1970-01-02", "claude"));

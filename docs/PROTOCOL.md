@@ -1,34 +1,28 @@
-# bedside daemon protocol (version 3)
+# bedside daemon protocol (version 4)
 
 The daemon serves a **read-only** binary protocol on a Unix socket (default
 `$XDG_RUNTIME_DIR/bedside.sock`, else `<data>/sock`, mode 0600) and on optional
-TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
-required to authenticate with a per-client token (see
-[Authentication](#authentication)). All integers are little-endian.
+TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). Every connection starts
+with a hello that carries the protocol version ([The hello](#the-hello)).
+TCP clients can be required to authenticate with a per-client token, which
+also encrypts the connection ([Authentication](#authentication),
+[Encryption](#encryption)). All integers are little-endian.
 
-## Compatibility
+## Versions
 
-The protocol version is the info's `proto` (this document: 3). Within a
-version a daemon only adds: info keys, series, requests, request flags,
-fields of JSON and text answers, and error names. So a client written for
-version `N`:
+This document describes protocol 4 (bedside 0.4.0). Each side checks the
+other's version in the hello, before anything else, and a mismatch ends
+the connection with a message that says which side to upgrade
+([The hello](#the-hello)); nothing is guessed. Protocol 4 broke cleanly
+with protocol 3 (bedside 0.3): it has no compatibility paths for older
+clients or daemons, which get only that message.
 
-- talks to any daemon whose `proto` is `N`, older or newer than itself;
-- ignores info keys, series, fields and lines it does not know, and treats
-  an `E` name it does not know as a generic error;
-- checks the info before a request that came later (`listening=1`,
-  `job_groups=1`, `procs=`, `proc_pids=1`, `sensors=1`, `agents=`,
-  `agent_ranges=1`, `alerts=1`, `storage_cfg=1`), or treats `E` `UnknownRequest` as "not
-  served here";
-- treats a series missing from the directory (or a `NONE` value) as not
-  measured on that host, and a missing info key as unknown.
-
-A change that would break such a client (a frame read differently, a
-request removed) comes with a new `proto`. A client should refuse a daemon
-whose `proto` it was not written for, and say which versions it speaks,
-rather than guess; the token handshake (`a`, version 2) is the only step
-that happens before the info can be read. bedside itself speaks only the
-current version.
+Within a version a daemon only adds: info keys, series, fields of JSON and
+text answers, and error names. So a client ignores info keys, series,
+fields and lines it does not know, and treats an `E` name it does not know
+as a generic error. Request payloads are fixed: a request with bytes its
+layout does not have is answered `E` `Corrupt`. A change to a request or a
+frame comes with a new version.
 
 ## Framing
 
@@ -45,17 +39,18 @@ requests; responses come in request order, interleaved with live frames if
 the client subscribed. A subscribed connection takes every other request
 too (one connection can carry live samples and history): each request
 other than `s` gets exactly one answer frame (or `E`), and every frame
-that is not `L` or `D` answers the oldest such request not yet answered. Errors produce an `E` frame instead of the expected
-response. Clients that send malformed frames (len 0 or over 1 MiB) are
-disconnected.
+that is not `L` or `D` answers the oldest such request not yet answered.
+Errors produce an `E` frame instead of the expected response. Clients that
+send malformed frames (len 0 or over 1 MiB) are disconnected.
 
 Limits:
 
-- **Response size.** No response is larger than 16 MiB. A query whose `R`
-  frame would be larger (16 bytes per bucket per series, plus names) gets
-  `E TooLarge`; one over 200 000 buckets, or with times outside ±2^62 s or
-  `end <= start`, gets `E BadRange`. The CLI applies the same rule to
-  `--since`/`--until` when it reads the data files itself.
+- **Response size.** No response is larger than 16 MiB. A query of more
+  than 16 bytes per bucket per series (plus names), or whose packed
+  answer would still pass 16 MiB, gets `E TooLarge`; one over 200 000
+  buckets, or with times outside ±2^62 s or `end <= start`, gets
+  `E BadRange`. The CLI applies the same rule to `--since`/`--until` when
+  it reads the data files itself.
 - **Back-pressure.** While more than 8 MiB of a client's output is unread,
   the daemon stops reading that client's requests (pipelined requests wait
   in the socket); it answers them once the client has read enough. So one
@@ -74,15 +69,14 @@ Limits:
 `bedside connect --stdio` copies bytes unchanged between stdin/stdout and the
 daemon's local socket, so the same frames run over any transport that gives
 a pair of pipes, such as `ssh HOST bedside connect --stdio`. The daemon sees
-a local client: no authentication step. The connection ends when the daemon
-closes it; the end of stdin half-closes it.
+a local client: a hello and no authentication step. The connection ends
+when the daemon closes it; the end of stdin half-closes it.
 
 It finds the socket as the daemon does (`[api] socket` in the config file,
 else the default; `--config` and `--socket` override). When no daemon runs
 there (no socket or pipe, or nothing listening on it), it writes nothing,
 says so on stderr and exits with status **69** (EX_UNAVAILABLE); any other
-failure exits with 1 (as every failure did up to bedside 0.3.0). Over ssh, a
-client can so tell:
+failure exits with 1. Over ssh, a client can so tell:
 
 | exit status | meaning |
 |-------------|---------|
@@ -101,25 +95,58 @@ bedside) on the `PATH`; macOS gives it `/usr/bin:/bin:/usr/sbin:/sbin`. Run
 outer quotes keep the local shell from taking the inner ones), or give the
 full path.
 
+## The hello
+
+Every connection, local or TCP, starts with the client's hello, and
+nothing else is served before it:
+
+```
+client                                  daemon
+a   u32 version (4)               ->
+                                  <-    A   u32 version (4), u8 mode, [32-byte nonce]
+                                        (or E "Version …", then close)
+```
+
+- **Version.** The daemon answers a hello of its own version with `A`:
+  its version, then the mode: `0`, nothing more is needed (the local
+  socket, a pipe, and TCP with auth off), or `2`, the client must
+  authenticate, followed by a nonce from the OS random source, new for
+  every connection ([Authentication](#authentication)). A payload of
+  other than 4 bytes in a hello of version 4 is `E AuthCorrupt`.
+- **An older client** (a hello of an older version, a hello without a
+  version, which is what protocol 3 sent, or a first request that is not
+  `a`) gets `E` with the text `Version 4: this daemon speaks bedside
+  protocol 4 (bedside 0.4.0 or later); upgrade bedside on the client`, and
+  the connection is closed. **A newer client** gets `E` `Version 4: this
+  daemon speaks bedside protocol 4, older than the client's; upgrade
+  bedside on the daemon's host`. Every such text starts with `Version`,
+  the daemon's version and a colon, so a client of any version can show
+  it as it is and one of a later version can read the number.
+- **The client** checks the `A`: another version (a protocol 3 daemon
+  answers `A` with the mode byte first, which is always below 4, or `E`
+  `EncryptRequired`) ends the connection with an error that says the
+  daemon's version and to upgrade bedside on the daemon's host; bedside
+  speaks only its own version. bedside-client's `ConnError::Version` is
+  that error.
+- A second `a` is `E AuthState`; any other request before the hello is
+  the older-client error above.
+
 ## Authentication
 
 TCP clients can be required to prove they hold a per-client secret before
 anything else is served. The Unix socket never asks: its file mode already
-limits it to the user. No secret crosses the wire, so this works over plain
-TCP without TLS. By itself it does not encrypt the data, which stays
-readable to anyone who can watch the network path: a tailnet or another
-encrypted link protects it, or the optional encrypted session
-([Encryption](#encryption)), which the same token keys.
+limits it to the user. No secret crosses the wire, and the same exchange
+sets up an encrypted session ([Encryption](#encryption)): a client that
+authenticates is always encrypted, and one that does not never is.
 
 **Daemon side.** `[api] auth` picks the mode:
 
 | mode | TCP clients |
 |------|-------------|
-| `required` | must authenticate first; anything else gets `E AuthRequired` and the connection is closed |
-| `off` | no authentication: every request is served |
+| `required` | must authenticate after the hello; anything else gets `E AuthRequired` and the connection is closed |
+| `off` | no authentication and no encryption: every request is served |
 
-Any other value (including the former `optional`) is a config error and
-the daemon does not start.
+Any other value is a config error and the daemon does not start.
 
 When `auth` is not set it is `required` if the tokens file exists and `off`
 (with a warning at start when TCP listeners are configured) if it does not.
@@ -136,30 +163,21 @@ effect without a restart and closes the revoked client's open connections.
 A file that becomes unreadable, public or malformed accepts nobody until it
 is fixed.
 
-**Handshake.**
+**Handshake.** After an `A` with mode 2:
 
 ```
 client                                  daemon
-a   (no payload)                  ->
-                                  <-    A   u8 mode, 32-byte nonce
-h   str16 name, 32-byte MAC       ->
-                                  <-    K   name           (or E, then close)
-i, s, q, ... (see Requests)
+x   str16 name, 48-byte Noise msg ->
+                                  <-    X   48-byte Noise msg     (or E, then close)
+records, both ways (see Encryption)
 ```
 
-- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `2`
-  required; `1` is not used) and, with mode 2, a nonce from the OS
-  random source, new for every connection. On the Unix socket and with auth
-  off the answer is `A` with mode 0 and no nonce: nothing more is needed.
-  (An `a` may carry a capability byte, and `A` then one more byte; see
-  [Encryption](#encryption).)
-- `h` answers with the client's name and
-  `MAC = HMAC-SHA256(secret, nonce || "bedside-auth-v1")` (32 bytes). The
-  daemon compares it in constant time (an unknown name costs the same HMAC)
-  and answers `K` with the name; from then on every request is served.
-- Each nonce takes one response, and each connection gets one challenge.
-  A response seen on the network is useless on another connection, whose
-  nonce differs.
+`x` carries the client's token name and the first message of a Noise
+handshake keyed by the token's secret; the daemon answers `X` with the
+second, and the client is authenticated. Every byte after `X`, in both
+directions, is an encrypted record ([Encryption](#encryption)). Each
+nonce takes one `x`, and each connection gets one challenge: an `x` seen
+on the network is useless on another connection, whose nonce differs.
 
 Errors close the connection after the `E` frame (the daemon reads and drops
 the rest of the client's input for up to 2 s, so the frame is not lost to a
@@ -167,28 +185,32 @@ reset):
 
 | `E` text | when |
 |----------|------|
-| `AuthRequired` | auth = required and the first request is not `a` |
+| `Version …` | the hello is missing or of another version ([The hello](#the-hello)) |
+| `AuthRequired` | auth = required and a request other than `x` follows the hello |
 | `AuthFailed` | unknown name, wrong or revoked secret |
-| `AuthCorrupt` | a malformed `h` |
-| `AuthState` | `h` without a challenge, a second `a`, or `a` after authenticating |
+| `AuthCorrupt` | a malformed `a` or `x` |
+| `AuthState` | a second `a`, or `x` where the daemon asked for no token |
 | `RateLimited` | too many failed attempts from this address |
-| `EncryptRequired` | `[api] encrypt = "required"` and the client did not ask for encryption in `a`, or answered with `h` ([Encryption](#encryption)) |
 
-**Limits before authentication.** A TCP client that has not authenticated
-(auth = required) may send frames of at most 1 KiB and must finish the
-handshake within 10 s; when all 64 client slots are taken, such clients
-are displaced before authenticated ones. One source address (IPv6 by /64)
-holds at most 8 such connections; a ninth displaces its own oldest. The malformed-frame and idle rules
-above apply too. Failed attempts are limited per source address (IPv6 by
-/64): after a failure the address may try again only after 1 s, and five
-failures within 10 minutes block it for 5 minutes (`E RateLimited` at `a`).
-A success clears its record. Failures are logged with the address and the
-claimed name, never the MAC; the daemon keeps at most 256 addresses.
+**Limits before authentication.** A connection that has not finished its
+hello, or (auth = required, over TCP) has not authenticated, may send
+frames of at most 1 KiB, and a TCP one must authenticate within 10 s;
+when all 64 client slots are taken, such clients are displaced before
+authenticated ones. One source address (IPv6 by /64) holds at most 8 such
+connections; a ninth displaces its own oldest. The malformed-frame and
+idle rules above apply too. Failed attempts are limited per source
+address (IPv6 by /64): after a failure the address may try again only
+after 1 s, and five failures within 10 minutes block it for 5 minutes
+(`E RateLimited` at the hello). A success clears its record. Failures are
+logged with the address and the claimed name; the daemon keeps at most
+256 addresses.
 
-**Clients.** A client always starts with `a`. Mode 0 (no nonce): it goes
-on without a token. Mode 2 without a token for the host: it stops after
-`A` and reports that the host needs a token. Any `E` during the handshake
-is an authentication failure.
+**Clients.** Mode 0: the client goes on without a token. A client with a
+token for the host refuses an `A` of mode 0 over TCP (the daemon would
+serve it in the clear; bedside-client's `AuthError::NotEncrypted`). Mode
+2 without a token for the host: it stops after `A` and reports that the
+host needs a token. Any `E` during the handshake is an authentication
+failure, except the version errors.
 
 Clients show an authentication failure as its own state ("auth failed"),
 not as an unreachable host, and do not retry it on their own: retries
@@ -196,48 +218,11 @@ would only run into the rate limit.
 
 ## Encryption
 
-A daemon and a client built with the `encrypt` Cargo feature can run the
-TCP connection as an encrypted session, keyed by the same token: `[api]
-encrypt` on the daemon, a host's `encrypt` on the client, each `"on"`
-(the default: encrypt when the other side can), `"required"` (never in
-the clear) or `"off"`. bedside-client asks for it by default too (after
-0.3.0). Encryption needs `auth = "required"`: the default is inert
-without it, and a daemon with `encrypt` written out and auth off does
-not start. The Unix socket is never encrypted.
-
-**Negotiation.** It is part of the authentication handshake and only adds
-to it, so clients and daemons that know nothing of it work as before:
-
-```
-client                                  daemon
-a   u8 caps                       ->
-                                  <-    A   u8 mode, 32-byte nonce, u8 caps
-x   str16 name, 48-byte Noise msg ->
-                                  <-    X   48-byte Noise msg     (or E, then close)
-records, both ways (below)
-```
-
-- **caps** bits: `1` encryption (in `a`: the client wants it; in `A`: the
-  daemon offers it), `2` required (in `A`: the daemon serves TCP clients
-  only encrypted). A client that asks sends `a` with the caps byte `1`.
-  A daemon that encrypts (`on` or `required`) answers such an `a` with the
-  caps byte appended to `A`; to an `a` without one it answers the `A` of
-  every earlier version, and a daemon with `encrypt = "off"` or without the
-  feature never appends one, so a client sees no caps byte where
-  encryption is not offered. Bytes after a caps byte are reserved.
-- Where both want it (the client asked, `A` offers), the client answers
-  with `x` instead of `h`: its token name, then the first message of a
-  Noise handshake. The daemon answers `X` with the second message, or `E`
-  and closes as for `h` (`AuthFailed` for an unknown name or wrong secret,
-  `AuthCorrupt` for a malformed `x`, `AuthState` for an `x` after an `a`
-  that did not ask, the same rate limits). After `X` the client is
-  authenticated (there is no `K`) and every byte that follows, in both
-  directions, is a record.
-- A daemon with `encrypt = "required"` answers an `a` without the caps bit
-  `E EncryptRequired` and closes, before drawing a nonce, and so too `h`.
-  A client with `encrypt = "required"` stops after an `A` that does not
-  offer encryption (or does not ask for a token, which keys it) and
-  reports it; with `"on"` it goes on with `h` as before.
+Every TCP connection that authenticates is an encrypted session, keyed by
+the token; there is no setting for it (`encrypt` was removed in bedside
+0.4.0, and a config that still has it does not load). A TCP connection
+with auth off is never encrypted, nor is the local socket. The `net`
+Cargo feature, which brings the TCP API, brings encryption with it.
 
 **The handshake** is
 [Noise](https://noiseprotocol.org/noise.html) `Noise_NNpsk0_25519_ChaChaPoly_SHA256`:
@@ -247,22 +232,21 @@ messages carry an ephemeral public key and an empty payload (32 + 16
 bytes). The prologue is
 
 ```
-"bedside-noise-v1" || c || A || name
+"bedside-noise-v2" || a || A || name
 ```
 
-where `c` is the caps byte the client sent in `a`, `A` the whole payload
-of the daemon's `A` (mode, nonce, caps) and `name` the token name's
-bytes. Both sides build it from what they sent and received, so:
+where `a` is the payload of the client's hello (the version), `A` the
+whole payload of the daemon's `A` (version, mode, nonce) and `name` the
+token name's bytes. Both sides build it from what they sent and received,
+so:
 
 - the first message proves the client holds the secret (its tag is keyed
   by it), the second that the daemon does: each side authenticates the
-  other, which the HMAC response does not do for the daemon;
+  other;
 - the nonce in the prologue makes an `x` good for one connection: one
   recorded on the network fails on any other;
-- once both sides go on to the Noise handshake, an attacker who changed
-  a caps byte, the mode or the nonce on the way breaks it (`AuthFailed`):
-  the session's terms are the ones both sides sent (an attacker who keeps
-  them from getting there at all is the downgrade below);
+- an attacker who changed the version, the mode or the nonce on the way
+  breaks the handshake (`AuthFailed`);
 - the ephemeral keys (`ee`) give every session fresh keys: a token that
   leaks later does not decrypt a recorded session (forward secrecy).
 
@@ -287,14 +271,14 @@ The counter never repeats: a direction that reached 2^64 - 1 records
 would end the connection (at one record a nanosecond, in 584 years). The
 frame limits (1 MiB requests, 16 MiB answers) apply to the plaintext.
 
-**Test vectors.** With the secret `00 01 02 … 1f`, the `A` payload `02`,
-`a0 a1 … bf`, `01` (mode 2, that nonce, caps 1), client caps `01`, name
-`laptop`, and the ephemeral private keys `10 11 … 2f` (client) and
-`50 51 … 6f` (daemon):
+**Test vectors.** With the secret `00 01 02 … 1f`, the hello payload
+`04 00 00 00`, the `A` payload `04 00 00 00`, `02`, `a0 a1 … bf` (version
+4, mode 2, that nonce), name `laptop`, and the ephemeral private keys
+`10 11 … 2f` (client) and `50 51 … 6f` (daemon):
 
 ```
-x message  d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff666395d57fa64bf22b1165e7a14a0fe68c
-X message  392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1ca1d5a6c78144411055505b148ad2356f
+x message  d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff669dd66392a4794671d3ccb18cf6ff07a6
+X message  392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1cdf7a1aadd90ecd84e1079a656076b305
 first client record, of the frame 01000000 69 (i)
            1500bb7c5ff2fee86bc8d9f087f3bc72720498ae926448
 first daemon record, of the frame 05000000 49 686f7374 (I host)
@@ -306,46 +290,45 @@ computed independently with the Python
 [noiseprotocol](https://pypi.org/project/noiseprotocol/) package (0.3.1).
 
 **What it protects, and what not.** On an encrypted connection a passive
-observer sees the timing and sizes of records and the token name in `x`
-(as in `h`), not their content; an active one can delay, drop or cut the
-connection, but not read, change, replay or reorder what is in it, or pose
-as the daemon without the token's secret. A client with `"on"` gets
-none of this against an active attacker: one who strips the caps byte
-from `a`, or answers in the daemon's place with an `A` that does not
-offer encryption (or mode 0), gets it to go on as without encryption,
-and in the second case with no proof it reached the real daemon. Only
-the client's own `"required"` rules that out for the client. A daemon's
-`"required"` rules out serving anything in the clear, whatever the
-client. Anyone holding a token can still pose as the daemon to that
-token's client; a token's secret is in the daemon's tokens file, so that
-file must stay private. The daemon's resource limits (before and after
-authentication) are those above.
+observer sees the timing and sizes of records and the token name in `x`,
+not their content; an active one can delay, drop or cut the connection,
+but not read, change, replay or reorder what is in it, or pose as the
+daemon without the token's secret. An attacker who answers in the
+daemon's place with an `A` of mode 0 gets nothing from a client with a
+token, which refuses to go on in the clear. Anyone holding a token can
+still pose as the daemon to that token's client; a token's secret is in
+the daemon's tokens file, so that file must stay private. The daemon's
+resource limits (before and after authentication) are those above.
 
 ## Requests
 
+Every request's payload is fixed: none where the table says so, and a
+request with bytes left over, or too few, is answered `E` `Corrupt`.
+
 | type | name        | payload | response |
 |------|-------------|---------|----------|
-| `a`  | auth hello  | none, or u8 caps (see Encryption) | `A` (see Authentication) |
-| `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
-| `x`  | key exchange | str16 name, 48-byte Noise message (see Encryption) | `X`, or `E` and close |
+| `a`  | hello       | u32 version (see [The hello](#the-hello)) | `A` |
+| `x`  | key exchange | str16 name, 48-byte Noise message (see [Encryption](#encryption)) | `X`, or `E` and close |
 | `i`  | info        | none | `I` |
-| `s`  | subscribe   | none, or u8 flags (1 = `ms`: sample times to the millisecond; see [Live sample times](#live-sample-times)) | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
-| `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
-| `j`  | jobs        | i64 since (0 = live jobs only), optional u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed; daemons with `job_groups=1` in their info) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
-| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
-| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, optional u16 count and count × u32 pid (at most 256; daemons with `proc_pids=1` in their info): only those processes | `P` |
+| `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
+| `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C` |
+| `j`  | jobs        | i64 since (0 = live jobs only), u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
+| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` (tier `job`), as for `c` |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)) | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 4 = `ranges`, see [Usage ranges](#usage-ranges); 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), optional u16 days (with 2: a period of the last that many days too, named `<days>d`; always present with 4), with 4: u8 by, u16 n, n × (i64 from, i64 to) | `G`; with `periods`, `oldest`: the first day kept; with `ranges`, `ranges` and `oldest_t` |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), u16 days (with 2 and not 0: a period of the last that many days too, named `<days>d`), u8 by, u16 n, n × (i64 from, i64 to) (at most 4096 ranges; see [Usage ranges](#usage-ranges)) | `G`; with `periods`, `oldest`: the first day kept; with ranges, `ranges` and `oldest_t` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
-| `t`  | listening sockets | none, or u16 n, n × str16 environment variable name (see "Listening sockets") | `T` (daemons with `listening=1` in their info) |
+| `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
 
-The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
-`sensors=1`, absent where the platform has no sensor readings; `agents=…`,
-absent with `agents = false`); clients send them only then, and show no
-process, sensors or agents box otherwise.
+The info says which of `j`, `p`, `n`, `g` and `w` a daemon serves
+(`jobs=1`; `procs=…`; `sensors=1`, absent where the platform has no
+sensor readings; `agents=…`, absent with `agents = false`; `alerts=1`);
+clients send them only then, and show no jobs, process, sensors, agents
+or alerts box otherwise (a daemon without agents answers `g` `E`
+`NoAgents`, one without alert rules `w` `E` `NoAlerts`).
 
 `l` makes the daemon re-read `[retention]`, `[budget]` and `[alerts]` (with
 `[alerts.rules]`) from its config file, as SIGHUP does (`bedside reload`
@@ -359,7 +342,7 @@ served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 
 ### Storage settings (`v` → `V`, `u` → `O`)
 
-A daemon with `storage_cfg=1` in its info (bedside after 0.3.0, built with
+A daemon with `storage_cfg=1` in its info (built with
 storage) answers two requests for a planner of `[retention]` and
 `[budget]`, such as the TUI's storage page and `bedside storage`
 (docs/STORAGE.md, "One total per machine"). Both are served on the local
@@ -405,8 +388,8 @@ load afterwards, `E` `SaveFailed`, and nothing changed.
 ### Alerts (`w` → `W`)
 
 A daemon with alert rules ([ALERTS.md](ALERTS.md)) says `alerts=1` in its info;
-clients send `w` only then (an older daemon answers `E` `UnknownRequest`,
-one without rules `E` `NoAlerts`). `W` is text: a header line
+clients send `w` only then (a daemon without rules answers `E`
+`NoAlerts`). `W` is text: a header line
 `t=<unix seconds>`, then one line per alert, active ones first and then the
 recent cleared ones, newest first. A line is tab-separated `key=value`
 fields in any order; unknown keys must be ignored, and values hold no tabs
@@ -429,7 +412,10 @@ A waiting session's message names its place and title ("claude session
 in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
 client that `[api] agent_details` keeps the details from (as for `g`,
 below) the subject is `agents.<kind>` and the message "claude session
-waiting for input for 2m".
+waiting for input for 2m". A finished job's message ends with the
+agent-coord agent that held it ("job train finished after 1h (L7); it
+used the GPU; leased by wt-3"); such a client gets the message without
+"; leased by …" (the label stays).
 
 ```
 t=1797069060
@@ -503,8 +489,7 @@ The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere)
   `bg` (BackgroundTask, ApplePushServiceTask), `net`
   (NetworkClientActive); `-` for none.
 
-The last three columns came later (bedside after 0.3.0; older daemons end
-the row at `sleep`):
+The last three columns:
 
 - `start_ms`: when the process started, Unix milliseconds. Linux: the
   boot time (`btime` in `/proc/stat`) plus `starttime` (clock ticks, so
@@ -526,44 +511,37 @@ on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
 and is sent where `[api] proc_args` allows: by default (`"auto"`) to
 local clients and to TCP clients that authenticated with a token over an
-encrypted session ([Encryption](#encryption)), and to no other TCP
-client; `"local"`, `"all"` and `"none"` as their names say
+session, which is always encrypted ([Encryption](#encryption)), and to no
+other TCP client; `"local"`, `"all"` and `"none"` as their names say
 (docs/CONFIG.md has the table). Command lines can carry secrets, so they
 do not cross a network in the clear or go to a client that has not
-authenticated unless the owner chose `"all"`. What counts is the session
-the connection set up: a plain client of an `encrypt = "on"` daemon is
-not encrypted. More columns may be appended; clients must ignore
-them.
+authenticated unless the owner chose `"all"`. More columns may be
+appended; clients must ignore them.
 
 #### By pid
 
-A `p` request may end with a pid list (bedside after 0.3.0; the info says
-`proc_pids=1`): u16 count, then count × u32 pid, at most 256. The answer
-then has a row only for the listed processes the scan sees (a pid that
-has exited, or whose counters the daemon cannot read, has none), sorted by
-the key, at most n rows, and its header says `pids=` with the count asked
-for. Everything else is as above: the same 10-second window, the same
-first answer without rates, the same rule for `args`. A count over 256, or
-a list shorter than its count, is answered `E` `Corrupt`; a count of 0 is
-the plain request, and bytes after the list are ignored. A daemon before
-it ignores the list and answers its top n: a client tells by the missing
-`pids=` (or checks `proc_pids=1` first). bedside-client's
-`processes_by_pid` sends one.
+A `p` request's pid list (u16 count, then count × u32 pid, at most 256)
+asks for only those processes: the answer then has a row only for the
+listed processes the scan sees (a pid that has exited, or whose counters
+the daemon cannot read, has none), sorted by the key, at most n rows, and
+its header says `pids=` with the count asked for. Everything else is as
+above: the same 10-second window, the same first answer without rates,
+the same rule for `args`. A count of 0 is every process; a count over 256,
+or a list of another length than its count, is answered `E` `Corrupt`.
+bedside-client's `processes_by_pid` sends one.
 
 ### Listening sockets (`t` → `T`)
 
 What listens on the host: every TCP socket in the listen state and every
 UDP socket bound to a port and not connected, with the process holding
 it, so a client needs no `lsof` or `ss` there. Read only when asked;
-nothing is spawned. A daemon older than `t` answers `E` `UnknownRequest`
-(clients check `listening=1` in the info first, or map that error to
-"not supported").
+nothing is spawned.
 
-The request may name environment variables (bedside after 0.3.0): a
-payload of u16 n, then n × str16 name, at most 32 names (more are
-ignored) of 1 to 128 bytes of printable ASCII without `=` (others are
-ignored); a payload that does not decode is `E` `Corrupt`. Older daemons
-ignore the payload: their answer has no `env=` header.
+The request names the environment variables to send with each process:
+a payload of u16 n (0: none), then n × str16 name, at most 32 names of 1
+to 128 bytes of printable ASCII without `=` (other names are ignored); a
+payload that does not decode, has more than 32 names or bytes after
+them, is `E` `Corrupt`.
 
 `T` is text. Header lines `key=value` up to an empty line (unknown keys
 must be ignored), then one row per socket and process, tab-separated,
@@ -599,7 +577,7 @@ proto  addr  port  pid  ppid  uid  name  args  env
   are not UTF-8 become U+FFFD). Empty: none of them set; `-`: the
   environment could not be read. Environments are sent where `[api]
   proc_env` allows, which has the values of `proc_args` and the same
-  default (local clients, and authenticated encrypted TCP clients), except
+  default (local clients, and TCP clients that authenticated), except
   that `"all"` still sends none to a client of `auth = "off"`. Linux reads `/proc/<pid>/environ`
   (another user's only as root). macOS (`KERN_PROCARGS2`) gives an
   unprivileged process only its own environment, so without the root
@@ -692,78 +670,45 @@ is included. Unknown names yield a series with scale 0 and no data.
 |------|------|---------|
 | `I`  | info | text, `key=value` lines (see below) |
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
-| `L`  | live sample | i64 t (Unix seconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing); to a client that subscribed with the `ms` flag, then u16 milliseconds past `t` |
-| `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
-| `C`  | compact result | as `R`, but per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
+| `L`  | live sample | i64 t (Unix milliseconds), u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
+| `C`  | history | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
+| `G`  | agents | JSON (see "`G` object") |
 | `O`  | reloaded | text: the retention and budgets now in use, and what changed in the alert rules (to `l` and `u`) |
 | `W`  | alerts | text (see "Alerts") |
 | `T`  | listening sockets | text (see "Listening sockets") |
 | `V`  | storage facts | text (see "Storage settings") |
-| `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2, u8 caps if the `a` had them and the daemon encrypts |
-| `K`  | authenticated | text, the client's token name |
+| `A`  | hello answer | u32 version, u8 mode (0: nothing more needed, 2: authenticate), 32-byte nonce with mode 2 |
 | `X`  | key exchange | 48-byte Noise message; then records (see Encryption) |
 | `E`  | error | text (error name) |
 
-In `R`, a bucket with `n = 0` has `min = avg = max = NONE`. Values are
-stored integers: real value = value / scale. `n` counts underlying raw
-samples. `avg` is the n-weighted mean, rounded. The directory only grows
-while the daemon runs (new disks, interfaces or GPUs append entries); the
-generation number changes whenever it does. An `L` frame may have fewer
-values than the directory has entries; missing trailing values are `NONE`.
-An `L` frame's time is whole seconds, unless the client asked for
-milliseconds (below).
+Values are stored integers: real value = value / scale. The directory only
+grows while the daemon runs (new disks, interfaces or GPUs append
+entries); the generation number changes whenever it does. An `L` frame
+has exactly `n` values and nothing after them; it may have fewer values
+than the directory has entries, and missing trailing values are `NONE`.
 
 ### Live sample times
 
-A daemon may sample more than once a second (bedside after 0.3.0:
-`interval` 0.1, 0.125, 0.2, 0.25 or 0.5; the info then says
-`interval=0.25`). Whole seconds would give several samples of one second
-the same time, so a client can ask for the milliseconds too, without a new
-protocol version:
+An `L` frame's time is Unix milliseconds, so a daemon that samples more
+than once a second (`interval` 0.1, 0.125, 0.2, 0.25 or 0.5; the info
+then says `interval=0.25`) gives each sample its own time. At whole-second
+intervals the milliseconds are those of the moment the sample was taken.
 
-- **Asking.** The client sends `s` with a flags byte, bit `1` (`ms`) set.
-  Other bits are reserved (a daemon ignores those it does not know), as
-  are bytes after the flags. A daemon of bedside 0.3.0 or older ignores
-  the payload of `s` altogether and goes on as for an `s` without one.
-- **Answer.** A daemon that knows the flag ends every `L` frame it sends
-  that connection with a u16: milliseconds past `t`, 0 to 999; `t` stays
-  Unix seconds, rounded down, as in every `L` frame. It does so at every
-  interval, whole seconds too (the milliseconds are then 0). A later `s`
-  on the same connection sets or clears the flag for the frames after its
-  answer.
-- **Clients that do not ask** get the `L` frames of every earlier
-  version, byte for byte: no milliseconds, whatever the interval. Samples
-  of one second then share a time; such a client takes them in order.
-- **Telling them apart.** The client reads the milliseconds when the
-  frame has at least 2 bytes after its `n` values; a frame without them
-  comes from a daemon that did not take the flag (an older one), and its
-  times are whole seconds. A value over 999 is malformed. Bytes after the
-  milliseconds are reserved: a reader skips them.
-
-Example: four samples of one second from a daemon with `interval=0.25`,
-directory `cpu` (scale 10) and `mem.used` (scale 1). The first sample, as
-a client that asked gets it (`t` = 1800000000, values 123 and 2048, 250
-ms):
+Example: a sample with the directory `cpu` (scale 10) and `mem.used`
+(scale 1), taken 250 ms past 1800000000, values 123 and 2048:
 
 ```
-15000000 4c 00d2496b00000000 0200 7b000000 00080000 fa00
-len 21   L  t                n    cpu      mem.used ms
+13000000 4c fa505c18a3010000 0200 7b000000 00080000
+len 19   L  t (ms)           n    cpu      mem.used
 ```
 
-and the same sample as a client that did not ask gets it (as it gets the
-samples at 0, 500 and 750 ms: all with the time 1800000000):
-
-```
-13000000 4c 00d2496b00000000 0200 7b000000 00080000
-```
-
-`bedside_proto::decode_live_time` reads both forms (`decode_live` the
-seconds alone); bedside-client's `Client::subscribe` asks, and its samples
-give `Sample::time_ms`, `Sample::subsec_millis` and a `system_time` to the
-millisecond.
+`bedside_proto::decode_live` reads it (its `LiveTime` holds the seconds
+and the milliseconds); bedside-client's `Client::subscribe`
+gives samples with `Sample::time_ms`, `Sample::subsec_millis` and a
+`system_time` to the millisecond.
 
 **History is per second.** The store's raw tier has one slot a second
 (or one per `interval` above a second), so a daemon that samples faster
@@ -772,17 +717,16 @@ one of that second has); history queries (`c`, `k`) keep
 their whole-second times and steps, and the sub-second samples are live
 only ([FORMAT.md](FORMAT.md)).
 
-`C` carries the same buckets as `R` in less space (a 7-day query of every
-series is about a seventh of the `R` size, as most buckets are empty or
-close to the one before). Its packed buckets are, for each bucket with
-`n > 0`: varint count of empty buckets before it, varint `n`, svarint
-`avg` minus the previous such bucket's `avg` (0 before the first), svarint
-`avg - min`, svarint `max - avg`; then the varint count of trailing empty
-buckets, if any. (varint: unsigned LEB128; svarint: zigzag, then varint.)
-The daemon answers with `R` instead when that would be no larger, so an
-answer never exceeds the `R` size the limits are stated in. Clients accept
-both. (Protocol 2 had a query `q` answered only by `R`; it is gone, and a
-daemon answers it `E` `UnknownRequest`.)
+**History answers.** `C` holds, per series, `nb` buckets of `step`
+seconds from `start`. Each bucket has `n` (the raw samples under it),
+`min`, `avg` (the n-weighted mean, rounded) and `max`; one with `n = 0`
+has no data. The packed buckets are, for each bucket with `n > 0`: varint
+count of empty buckets before it, varint `n`, svarint `avg` minus the
+previous such bucket's `avg` (0 before the first), svarint `avg - min`,
+svarint `max - avg`; then the varint count of trailing empty buckets, if
+any. (varint: unsigned LEB128; svarint: zigzag, then varint.) A 7-day
+query of every series is about a seventh of a fixed 16 bytes a bucket, as
+most buckets are empty or close to the one before.
 
 ### Error names
 
@@ -802,7 +746,7 @@ as a generic error:
 | `ReloadFailed` | `l` or `u` when the config file could not be applied |
 | `SaveFailed` | `u` when the config file could not be read or written; nothing changed |
 | `NoAlerts` | `w` to a daemon without alert rules |
-| `Sys` | `a` when the daemon could not draw a nonce; `t` when it could read no socket table |
+| `Sys` | `a` when the daemon could not draw a nonce (and the connection is closed); `t` when it could read no socket table |
 
 ### `J` objects
 
@@ -836,6 +780,11 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 A numeric field the host cannot measure is `null` (macOS: the pressure and
 GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
+A job's agent-coord agent (`as`) and repository (`repo`), in `live` and
+`done` alike, are agent details: a client that `[api] agent_details`
+keeps them from (as for `g`, below) gets both empty. The `label` is
+always sent.
+
 ### `G` object (coding agents)
 
 JSON: `t` (the daemon's time), `details` (whether repository paths,
@@ -860,7 +809,7 @@ included), `kinds` (agents with logs on the host), and:
   hours) and `jobs_mem_peak` (bytes).
 - `unpriced`: the models of the `live` sessions whose cost is `null`
   because the price table has no entry for them (empty when every one is
-  priced; absent from older daemons).
+  priced).
 - `today`: today's totals per kind (`in` … `tok`, `cost`, `reqs`,
   `sessions`, `active_min`, and `unpriced` when some of the kind's
   tokens that day are of models without a price: their names).
@@ -869,7 +818,7 @@ included), `kinds` (agents with logs on the host), and:
   `kinds` (the fields of `today`); `oldest` is the first day kept.
 - `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
   `model`, `repo` (empty without details) and the fields of `today`.
-- `ranges` and `oldest_t` (flag 4 only): see [Usage ranges](#usage-ranges).
+- `ranges` and `oldest_t` (only when the request has ranges): see [Usage ranges](#usage-ranges).
 
 `today`, `periods` and `days` are the daemon machine's local days (the
 zone it was in on each day, FORMAT.md "Time zones"), as before; a client
@@ -895,23 +844,23 @@ true` (that whole day sits at the start of its local day).
 
 Details are sent where `[api] agent_details` allows (the values and
 default of `proc_args`, above: local clients, and TCP clients that
-authenticated over an encrypted session); `"none"` withholds them from
+authenticated); `"none"` withholds them from
 every client. The same rule covers the agents `j` links onto jobs.
 Flag 1 withholds them for this request (the TUI's privacy levels).
 A daemon with tracking off answers `E` `NoAgents`.
 
 #### Usage ranges
 
-A daemon keeps agent usage in UTC 15-minute buckets (bedside after
-0.3.0, info `agent_ranges=1`). Flag 4 asks for the sums over spans the
-client chooses: a client that shows days of another zone than the
+A daemon keeps agent usage in UTC 15-minute buckets. The ranges of a
+`g` request ask for the sums over spans the client chooses: a client that shows days of another zone than the
 daemon's (`--tz`) computes each local day's first and last instant with
 its own time-zone data, and sends them as UTC instants; the daemon needs
-none. After the flags come `u16 days` (0 for none), `u8 by` (0: per
-kind, 1: per kind, model and repository), `u16 n` (at most 4096) and `n`
-ranges `i64 from`, `i64 to` (Unix seconds, `from <= to`); more ranges,
+none. After the flags and `u16 days` come `u8 by` (0: per kind, 1: per
+kind, model and repository), `u16 n` (at most 4096; 0: no `ranges` in
+the answer) and `n` ranges `i64 from`, `i64 to` (Unix seconds,
+`from <= to`); more ranges,
 ranges that cover more than 8192 days together, a range that ends
-before it starts or a payload cut short is `E` `Corrupt`.
+before it starts or a payload of another length is `E` `Corrupt`.
 The answer's `ranges` has one object per range, in order: `from`, `to`
 and `rows`, the sums of the buckets that start in `[from, to)`: with by
 0, one row per kind with the fields of `today` (`kind`, `in` … `tok`,
@@ -924,35 +873,32 @@ session counts once per local day of the daemon's machine (in the
 bucket of its first response that day), so `sessions` summed over another
 zone's day can differ by a session from that zone's own count.
 
-The wire form of this request is expected to move into protocol 4's
-fixed `g` request; `bedside_proto::usage` (crates/bedside-proto) is its
-encoder and decoder. A daemon that does not set `agent_ranges=1` ignores
-the extra fields; a client then shows the daemon's own days and says so.
+`bedside_proto::usage` (crates/bedside-proto) is the request's encoder
+and decoder.
 
 ## Info keys
 
 | key | example | meaning |
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
-| `machine_id` | `e703c74a-317b-51a1-b5b2-c32f9879a681` | a stable id of the machine (bedside after 0.3.0), the same whatever the host is called or renamed; see [Machine id](#machine-id). Absent from a machine without an id of its own, and over TCP when `auth` is `off` |
+| `machine_id` | `e703c74a-317b-51a1-b5b2-c32f9879a681` | a stable id of the machine, the same whatever the host is called or renamed; see [Machine id](#machine-id). Absent from a machine without an id of its own, and over TCP when `auth` is `off` |
 | `version` | `0.1.0` | bedside version |
-| `build` | `dev main` | only from a development build (bedside after 0.3.0; built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
-| `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
+| `build` | `dev main` | only from a development build (built from a git checkout off the release tag): `dev`, then the branch, commit or build time it was built from. `version` stays the plain version; a release sends no `build` |
+| `proto` | `4` | protocol version (also in the hello's answer, [The hello](#the-hello)) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
-| `interval` | `1` | sampling interval, seconds; a fraction (`0.25`) when the daemon samples more than once a second (bedside after 0.3.0), whose store still keeps one sample a second |
+| `interval` | `1` | sampling interval, seconds; a fraction (`0.25`) when the daemon samples more than once a second, whose store still keeps one sample a second |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
-| `impl` | `bedside` | the daemon's implementation |
 | `os` | `linux` | `linux`, `macos` or `windows` |
 | `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
-| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU (bedside after 0.3.0): its vendor (`nvidia`, `amd`, `apple`, `broadcom`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter; for older daemons the names follow the prefix as in [Series](#series) |
+| `gpu_series.<p>` | `gpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t` | one per GPU: its vendor (`nvidia`, `amd`, `apple`, `broadcom`), then the names of its usage (%), memory used and memory total (MiB), power (W) and temperature (°C) series, comma-separated, empty where it has none. Later versions may append fields. Read it instead of guessing names from the prefix letter |
 | `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used`, `.size` and `.avail` (see [Series](#series)); labels hold only letters, digits, `_` and `-` |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
-| `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (bedside after 0.3.0; absent when it is none of the `fs.<label>`) |
+| `home_fs` | `home_fs=root` | label of the filesystem that holds the daemon user's home directory (absent when it is none of the `fs.<label>`) |
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
@@ -963,17 +909,13 @@ the extra fields; a client then shows the daemon's own days and says so.
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
 | `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
-| `job_groups` | `1` | the daemon takes `j`'s `groups` flag (with `jobs=1`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
-| `proc_pids` | `1` | `p` takes a pid list (bedside after 0.3.0; see [By pid](#by-pid)) |
 | `alerts` | `1` | the daemon has alert rules and answers `w` (absent: no rules, or built without the alerts feature) |
 | `sensors` | `1` | the daemon answers `n` |
-| `listening` | `1` | the daemon answers `t` (absent from older daemons) |
-| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (bedside after 0.3.0; absent from older daemons and from those built without storage) |
+| `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
-| `agent_ranges` | `1` | `g` takes flag 4, usage over ranges of UTC instants ([Usage ranges](#usage-ranges); bedside after 0.3.0, with `agents`) |
-| `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (bedside after 0.3.0; absent when the machine names none, as with `TZ` set to a rule) |
-| `tz_offset` | `3600` | the machine's UTC offset now, seconds east (bedside after 0.3.0) |
+| `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
+| `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
 | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), the total limit in use, files |
@@ -999,12 +941,12 @@ machine with none of them sends no `machine_id`. (Sheprd reads no
 The id names the machine, not a person, so `[api] proc_args`,
 `proc_env` and `agent_details` do not govern it, and the safe view keeps
 it: the local socket or pipe and every TCP client that authenticated with
-a token get it, encrypted or not. A daemon whose TCP `auth` is `off` leaves
+a token get it. A daemon whose TCP `auth` is `off` leaves
 it out of the info it sends over TCP, where anyone who reaches the port
 reads the info.
 
 The info describes the host as the daemon sees it at the time: it is
-rebuilt every minute, and (bedside after 0.3.0) as soon as a series is added,
+rebuilt every minute, and as soon as a series is added,
 before the new directory goes out. A subscriber that sees the directory's
 generation change and wants the names of the newcomers (a GPU, filesystem,
 disk or interface that appeared) asks for `i` again on the same connection.
@@ -1042,7 +984,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `zram.orig`, `zram.mem` | MiB | 1 | |
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
-| `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`; bedside after 0.3.0) |
+| `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
@@ -1114,7 +1056,7 @@ nothing else:
 |---|---|---|
 | PTR | `_bedside._tcp.local` | `NAME._bedside._tcp.local` |
 | SRV | `NAME._bedside._tcp.local` | priority 0, weight 0, the TCP port, target `TARGET-bedside.local` |
-| TXT | `NAME._bedside._tcp.local` | `proto=3` (the protocol version), `auth=1` (a token is required) or `auth=0` |
+| TXT | `NAME._bedside._tcp.local` | `proto=4` (the protocol version), `auth=1` (a token is required) or `auth=0` |
 | A | `TARGET-bedside.local` | the listener's IPv4 address if it is bound to one, else the address of the interface that reaches the asker |
 
 `NAME` is the host name or `[discovery] name` (one label, at most 63

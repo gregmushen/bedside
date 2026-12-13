@@ -42,22 +42,19 @@ pub struct Source<'a> {
     copy: bool,
 }
 
-/// The address, token and encryption setting for `--host` (a `[hosts]`
-/// name, else an address with none), or the local socket.
-fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str, crate::auth::Encrypt) {
+/// The address and token for `--host` (a `[hosts]` name, else an address
+/// with none), or the local socket.
+fn host_of<'a>(cfg: &'a Config, host: Option<&'a str>) -> (&'a str, &'a str) {
     match host {
-        // a bare address: as a [hosts] entry's default
-        Some(h) => {
-            cfg.hosts.iter().find(|x| x.name == h).map_or((h, "", crate::config::Host::default().encrypt), |x| (x.addr.as_str(), x.token.as_str(), x.encrypt))
-        }
-        None => (cfg.socket.as_str(), "", crate::auth::Encrypt::Off),
+        Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
+        None => (cfg.socket.as_str(), ""),
     }
 }
 
 impl<'a> Source<'a> {
     pub fn open(cfg: &'a Config, host: Option<&'a str>) -> io::Result<Source<'a>> {
-        let (addr, token, enc) = host_of(cfg, host);
-        match crate::auth::open(addr, token, enc, 5000) {
+        let (addr, token) = host_of(cfg, host);
+        match crate::auth::open(addr, token, 5000) {
             Ok(mut cn) => {
                 let mut b = Vec::new();
                 proto::simple(&mut b, proto::req::INFO);
@@ -67,7 +64,7 @@ impl<'a> Source<'a> {
                 let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
                 // reconnect without the live subscription
                 drop(cn);
-                let cn = crate::auth::open(addr, token, enc, 5000)?;
+                let cn = crate::auth::open(addr, token, 5000)?;
                 let mut r = crate::codec::Reader::new(&dir);
                 let corrupt = |_| io::Error::from(crate::codec::Corrupt);
                 r.u32le().map_err(corrupt)?;
@@ -184,8 +181,8 @@ impl<'a> Source<'a> {
             let mut b = Vec::new();
             proto::encode_query(&mut b, start, end, step, names);
             cn.send(&b)?;
-            let (ty, payload) = cn.await_any(&[resp::RESULT, resp::COMPACT], proto::ms(60_000))?;
-            let f = proto::decode_any(ty, &payload)?;
+            let (_, payload) = cn.await_any(&[resp::COMPACT], proto::ms(60_000))?;
+            let f = proto::decode_history(&payload)?;
             // callers index series by position: a daemon must answer every name
             if f.series.len() != names.len() {
                 return Err(crate::codec::Corrupt.into());
@@ -214,7 +211,7 @@ impl<'a> Source<'a> {
         self.not_copy("jobs")?;
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
-            proto::encode_jobs(&mut b, since);
+            proto::encode_jobs(&mut b, since, 0);
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, proto::ms(30_000))?).into_owned());
         }
         let mut out = String::from("{\"live\":[],\"done\":[");
@@ -234,12 +231,6 @@ impl<'a> Source<'a> {
             }
             crate::agentzone::View::Host => Zone::Local,
         }
-    }
-
-    /// The daemon sums agent usage over ranges (`agent_ranges=1`); the
-    /// files without a daemon always can.
-    pub fn serves_agent_ranges(&self) -> bool {
-        self.conn.is_none() || self.get("agent_ranges") == Some("1")
     }
 
     /// The `g` answer (JSON) to `req`; without a daemon, from the agents'
@@ -1902,17 +1893,13 @@ pub fn ports(cfg: &Config, host: Option<&str>, as_json: bool, env: Option<&str>)
 }
 
 fn listening(cfg: &Config, host: Option<&str>, env: &[String]) -> io::Result<proto::listening::Listening> {
-    let (addr, token, enc) = host_of(cfg, host);
-    match crate::auth::open(addr, token, enc, 5000) {
+    let (addr, token) = host_of(cfg, host);
+    match crate::auth::open(addr, token, 5000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
             proto::listening::encode_request(&mut b, env);
             match cn.request(&b, resp::LISTENING, proto::ms(30_000)) {
                 Ok(p) => Ok(proto::listening::parse(&p)?),
-                Err(proto::ConnError::Server(e)) if e.name() == proto::err::UNKNOWN_REQUEST => {
-                    elog!("{addr}: the daemon is older than the listening-sockets request; upgrade bedside there");
-                    Err(io::Error::new(io::ErrorKind::Unsupported, "UnknownRequest"))
-                }
                 Err(e) => Err(e.into()),
             }
         }

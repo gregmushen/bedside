@@ -1,4 +1,4 @@
-//! The storage settings requests (bedside after 0.3.0; daemons with
+//! The storage settings requests (daemons built with storage, which say
 //! `storage_cfg=1` in their info; docs/PROTOCOL.md, "Storage settings"):
 //!
 //! - `v` (no payload) reads what a planner of `[retention]` and `[budget]`

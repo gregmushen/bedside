@@ -80,15 +80,10 @@ pub fn frames(data: &[u8]) {
         match ty {
             resp::DIRECTORY => dir = proto::decode_directory(p).ok(),
             resp::LIVE => {
-                let t = proto::decode_live_time(p, &mut vals);
-                // the seconds alone read the same where the milliseconds
-                // do (decode_live does not look at them)
-                let secs = proto::decode_live(p, &mut Vec::new());
-                if let Ok(t) = &t {
-                    assert_eq!(secs.ok(), Some(t.secs));
-                }
+                let t = proto::decode_live(p, &mut vals);
                 if let Ok(t) = t {
-                    assert!(t.millis.is_none_or(|ms| ms < 1000));
+                    assert!(t.millis < 1000);
+                    assert_eq!(p.len(), 10 + 4 * vals.len(), "a live frame of exactly its values");
                     let _ = (t.unix_ms(), t.system_time());
                 }
                 if t.is_ok()
@@ -97,8 +92,8 @@ pub fn frames(data: &[u8]) {
                     let _ = d.series.iter().zip(&vals).map(|((_, scale), v)| *v as f64 / (*scale).max(1) as f64).sum::<f64>();
                 }
             }
-            resp::RESULT | resp::COMPACT => {
-                if let Ok(f) = proto::decode_any(ty, p) {
+            resp::COMPACT => {
+                if let Ok(f) = proto::decode_history(p) {
                     assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
                     for i in 0..f.nb as usize {
                         let at = f.at(i);
@@ -124,7 +119,7 @@ pub fn frames(data: &[u8]) {
     let _ = a.set_nonblocking(true);
     let _ = std::io::Write::write_all(&mut a, stream);
     let _ = a.shutdown(std::net::Shutdown::Write);
-    let mut cn = bedside_client::Conn::new(bedside_client::transport::Stream::Local(b));
+    let cn = bedside_client::Conn::new(bedside_client::transport::Stream::Local(b));
     let t = Some(std::time::Duration::from_millis(50));
     match mode % 4 {
         0 => {
@@ -158,17 +153,11 @@ pub fn frames(data: &[u8]) {
             }
         }
         _ => {
-            let mut hs = bedside_client::auth::Handshake::with_key(Some(key));
-            let mut out = Vec::new();
-            for _ in 0..8 {
-                out.clear();
-                match cn.await_any(&[resp::ERR, proto::auth::resp::CHALLENGE, proto::auth::resp::OK], t) {
-                    Ok((ty, p)) => match hs.on_frame(ty, &p, &mut out) {
-                        Ok(None) => {}
-                        _ => break,
-                    },
-                    Err(_) => break,
-                }
+            // the whole handshake, with a token (the Noise message made up
+            // by the fuzzer never verifies)
+            let hs = bedside_client::auth::Handshake::with_key(Some(key));
+            if let Ok(cn) = bedside_client::auth::run(cn, hs, t) {
+                assert!(!cn.is_encrypted(), "a session from a made-up `X`");
             }
         }
     }
@@ -204,10 +193,11 @@ pub fn query(data: &[u8]) {
         s.aggs[bi as usize % nb].add_raw(v as i64);
     }
     let mut b = Vec::new();
-    proto::encode_result_compact(&mut b, &res, Some(&raw));
+    // the check bounds an answer to a frame
+    proto::encode_history(&mut b, &res, Some(&raw)).expect("a checked query's answer fits in a frame");
     assert!(b.len() - 4 <= proto::MAX_FRAME as usize, "an answer of {} bytes", b.len());
     let utf8 = raw.iter().all(|n| std::str::from_utf8(n).is_ok_and(|s| s.len() <= u16::MAX as usize));
-    match proto::decode_any(b[4], &b[5..]) {
+    match proto::decode_history(&b[5..]) {
         Ok(f) => {
             let want = proto::RFrame::from_result(&res);
             assert_eq!((f.start, f.step, f.nb, f.series.len()), (want.start, want.step, want.nb, want.series.len()));
@@ -247,27 +237,32 @@ pub fn tokens(data: &[u8]) {
 
 // ------------------------------------------------------------- encryption
 
-/// The encrypted handshake (the `encrypt` feature): `data` as a client's
-/// frames to a daemon with `[api] encrypt = "on"` (as
-/// [`daemon_requests`] takes them), as a daemon's frames to a client that
-/// asks for encryption, and whole as each handshake message and decoder
-/// takes it. The Noise messages fail (they are not keyed by the token);
+/// The handshake: `data` as a client's frames to a daemon that requires
+/// a token (as [`daemon_requests`] takes them, from the first frame on),
+/// as a daemon's frames to a client with a token, and whole as each
+/// handshake message and decoder takes it. The Noise messages fail (they are not keyed by the token);
 /// nothing panics, and nothing is accepted.
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "net")]
 pub fn handshake(data: &[u8]) {
     use bedside_client::secure::{Initiator, respond};
     use proto::auth;
     crate::daemon::fuzz_handshake(data);
-    let _ = (auth::parse_hello(data), auth::parse_challenge_full(data), auth::parse_key_exchange(data), auth::record_size(data));
+    let _ = (auth::hello_version(data), auth::parse_key_exchange(data), auth::record_size(data));
+    if let Ok(ch) = auth::parse_challenge(data) {
+        assert_eq!(ch.nonce.is_some(), ch.mode == auth::Mode::Required);
+    }
+    if let Some(v) = auth::parse_version_error(&String::from_utf8_lossy(data)) {
+        let _ = v;
+    }
     let secret = [0x5a; 32];
-    let prologue = auth::noise_prologue(1, data.get(..34).unwrap_or(data), "fuzz");
+    let prologue = auth::noise_prologue(&4u32.to_le_bytes(), data.get(..37).unwrap_or(data), "fuzz");
     if let Ok((init, _)) = Initiator::start(&secret, &prologue) {
         assert!(init.finish(data).is_err(), "a daemon's message the fuzzer made up");
     }
     assert!(respond(&secret, &prologue, data).is_err(), "a client's message the fuzzer made up");
     // the client's half, fed the same bytes as a daemon's frames
     let key = bedside_client::auth::Key { name: "fuzz".into(), secret };
-    let mut hs = bedside_client::auth::Handshake::with_key(Some(key)).with_encrypt(auth::Encrypt::On);
+    let mut hs = bedside_client::auth::Handshake::with_key(Some(key));
     hs.first_frame(&mut Vec::new());
     let mut buf = data.get(1..).unwrap_or(&[]);
     let mut out = Vec::new();
@@ -282,20 +277,20 @@ pub fn handshake(data: &[u8]) {
     }
 }
 
-#[cfg(not(feature = "encrypt"))]
+#[cfg(not(feature = "net"))]
 pub fn handshake(_: &[u8]) {}
 
-/// The record layer (the `encrypt` feature) after a real handshake: the
+/// The record layer after a real handshake: the
 /// daemon reading a client's records ([`crate::daemon::fuzz_records`]),
 /// and bedside-client reading a daemon's, both from the stream `data`
 /// describes ([`sealed_stream`]). Records that verify are opened, any
 /// other ends the session; nothing panics.
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "net")]
 pub fn records(data: &[u8]) {
     use bedside_client::secure::{Initiator, respond};
     crate::daemon::fuzz_records(data);
     let secret = [0x5a; 32];
-    let prologue = proto::auth::noise_prologue(1, &[2; 34], "fuzz");
+    let prologue = proto::auth::noise_prologue(&4u32.to_le_bytes(), &[2; 37], "fuzz");
     let Ok((init, m1)) = Initiator::start(&secret, &prologue) else { panic!("initiator") };
     let Ok((m2, mut server)) = respond(&secret, &prologue, &m1) else { panic!("responder") };
     let Ok(client) = init.finish(&m2) else { panic!("finish") };
@@ -331,7 +326,7 @@ pub fn records(data: &[u8]) {
     drop(a);
 }
 
-#[cfg(not(feature = "encrypt"))]
+#[cfg(not(feature = "net"))]
 pub fn records(_: &[u8]) {}
 
 /// The bytes of an encrypted stream, sealed by `ch`, that `data`
@@ -340,7 +335,7 @@ pub fn records(_: &[u8]) {}
 /// (0, 6, 7), cut into two records at `op >> 3` (1), sealed with a bit
 /// flipped at `op >> 3` (2), sent in the clear (3), sealed and sent
 /// twice (4), or sealed and dropped (5).
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "net")]
 pub fn sealed_stream(ch: &mut bedside_client::secure::Channel, data: &[u8], ty: impl Fn(u8) -> u8) -> Vec<u8> {
     let mut r = Reader::new(data);
     let mut wire = Vec::new();
@@ -386,7 +381,7 @@ pub fn sealed_stream(ch: &mut bedside_client::secure::Channel, data: &[u8], ty: 
 #[cfg(feature = "storage")]
 fn answer_bytes(res: &QueryResult) -> Vec<u8> {
     let mut b = Vec::new();
-    proto::encode_result_compact(&mut b, res, None);
+    proto::encode_history(&mut b, res, None).expect("a chunk's answer fits in a frame");
     b
 }
 
@@ -434,7 +429,7 @@ pub fn chunk(data: &[u8]) {
         store::FileQuerySession::new(&root.0, t, &names).fill_cached(&mut c, &mut cache);
         let (a, b, c) = (answer_bytes(&a), answer_bytes(&b), answer_bytes(&c));
         assert!(a == b && b == c, "{} tier: the chunk cache changes the answer", t.name);
-        proto::decode_any(a[4], &a[5..]).expect("the answer decodes");
+        proto::decode_history(&a[5..]).expect("the answer decodes");
     }
     // a seal: the hour's raw chunk merged, then rolled up into each tier
     if let Ok(series) = store::decode_raw(&d, start, tiers.raw.interval, tiers.raw.slots()) {
@@ -500,7 +495,7 @@ pub fn wal(data: &[u8]) {
         let mut res = QueryResult::new(&names, db.open_start, db.open_start + 3600, 1, "raw");
         db.add_open_to_result(&reg, &mut res);
         let b = answer_bytes(&res);
-        proto::decode_any(b[4], &b[5..]).expect("the answer decodes");
+        proto::decode_history(&b[5..]).expect("the answer decodes");
     }
     let mut db = Db::new(&root.0, tiers).unwrap();
     db.quiet = true;
@@ -513,7 +508,7 @@ pub fn wal(data: &[u8]) {
         let names: Vec<&str> = reg.list.iter().rev().take(8).map(|s| s.name.as_str()).collect();
         let res = db.query(&reg, &names, BASE - 3600, now + 60, 60);
         let b = answer_bytes(&res);
-        proto::decode_any(b[4], &b[5..]).expect("the answer decodes");
+        proto::decode_history(&b[5..]).expect("the answer decodes");
     }
     db.close();
 }
@@ -676,8 +671,7 @@ mod seeds {
     }
 
     pub fn frames() -> Vec<Vec<u8>> {
-        let info =
-            frame(resp::INFO, b"host=nas\nversion=0.3.0\nproto=3\ninterval=1\nprocs=cpu,mem\nsensors=1\nagents=claude\njobs=1\njob_groups=1\nauth=required\n");
+        let info = frame(resp::INFO, b"host=nas\nversion=0.4.0\nproto=4\ninterval=1\nprocs=cpu,mem\nsensors=1\nagents=claude\njobs=1\nauth=required\n");
         let mut dir = Vec::new();
         dir.u32le(7);
         dir.u16le(3);
@@ -687,25 +681,25 @@ mod seeds {
         }
         let dir = frame(resp::DIRECTORY, &dir);
         let live = |t: i64, v: &[i32]| {
-            let mut p = Vec::new();
-            p.i64le(t);
-            p.u16le(v.len() as u16);
-            for &x in v {
-                p.i32le(x);
-            }
-            frame(resp::LIVE, &p)
+            let mut b = Vec::new();
+            proto::encode_live(&mut b, t * 1000, v.iter().copied());
+            b
         };
         let live_ms = |t: i64, ms: u16, v: &[i32]| {
             let mut b = Vec::new();
-            proto::encode_live(&mut b, t, Some(ms), v.iter().copied());
+            proto::encode_live(&mut b, t * 1000 + i64::from(ms), v.iter().copied());
             b
         };
-        let (mut r, mut c) = (Vec::new(), Vec::new());
-        proto::encode_result(&mut r, &result(60));
-        proto::encode_result_compact(&mut c, &result(60), None);
+        let mut c = Vec::new();
+        proto::encode_history(&mut c, &result(60), None).unwrap();
         let mut challenge = Vec::new();
         proto::auth::encode_challenge(&mut challenge, proto::auth::Mode::Required, Some(&[7; proto::auth::NONCE_LEN]));
-        let ok = frame(proto::auth::resp::OK, b"fuzz");
+        let mut open = Vec::new();
+        proto::auth::encode_challenge(&mut open, proto::auth::Mode::Off, None);
+        let x = frame(proto::auth::resp::KEY_EXCHANGE, &[9; 48]);
+        // a protocol 3 daemon's challenge, and its errors
+        let mut old = vec![2];
+        old.extend_from_slice(&[7; proto::auth::NONCE_LEN]);
         let err = frame(resp::ERR, b"BadRange");
         let cat = |mode: u8, parts: &[&[u8]]| {
             let mut v = vec![mode];
@@ -718,14 +712,16 @@ mod seeds {
             cat(0, &[&info]),
             cat(0, &[&err]),
             cat(1, &[&c]),
-            cat(1, &[&r]),
             cat(1, &[&err]),
             cat(2, &[&dir, &live(BASE, &[1500, 42, proto::NONE]), &live(BASE + 1, &[1600, 43]), &dir, &live(BASE + 2, &[1, 2, 3])]),
-            cat(3, &[&challenge, &ok]),
+            cat(3, &[&challenge, &x]),
+            cat(3, &[&open]),
             cat(3, &[&frame(proto::auth::resp::CHALLENGE, &[0])]),
+            cat(3, &[&frame(proto::auth::resp::CHALLENGE, &old)]),
+            cat(3, &[&frame(resp::ERR, b"EncryptRequired")]),
+            cat(3, &[&frame(resp::ERR, proto::auth::err::CLIENT_TOO_NEW.as_bytes())]),
             cat(3, &[&challenge, &frame(resp::ERR, b"AuthFailed")]),
-            // a daemon that samples every 250 ms, to a client that asked
-            // for milliseconds (SUBSCRIBE_MS)
+            // a daemon that samples every 250 ms
             cat(2, &[&dir, &live_ms(BASE, 0, &[1500, 42, 7]), &live_ms(BASE, 250, &[1600, 43]), &live_ms(BASE, 999, &[1, 2, 3]), &live(BASE + 1, &[1])]),
         ]
     }
@@ -771,6 +767,9 @@ mod seeds {
         agents.i64le(now - 86400);
         agents.push(proto::AGENTS_PERIODS);
         agents.u16le(7);
+        agents.u16le(2);
+        agents.i64le(now - 900);
+        agents.i64le(now);
         let mut jobs = Vec::new();
         jobs.i64le(now - 86400);
         jobs.push(proto::JOBS_GROUPS);
@@ -779,25 +778,27 @@ mod seeds {
         let mut pids = Vec::new();
         proto::procs::encode_request_pids(&mut pids, proto::procs::SortKey::Mem, 3, &[1, 42, 65536]).expect("3 pids");
         let pids = pids[5..].to_vec();
-        let mut resp = Vec::new();
-        proto::str16(&mut resp, "fuzz");
-        resp.extend_from_slice(&[0; 32]);
+        let mut x = Vec::new();
+        proto::str16(&mut x, "fuzz");
+        x.extend_from_slice(&[0; 48]);
+        let hello = 4u32.to_le_bytes().to_vec();
         vec![
             req(0, &[(b'i', vec![]), (b's', vec![])]),
             req(0, &[(b'c', query(now - 5400, now, 60, &["cpu", "mem.used"])), (b'c', query(now - 600, now, 1, &["c.0", "nope"]))]),
             req(0, &[(b'c', query(now - 86400 * 30, now, 900, &["cpu"])), (b'c', query(i64::MIN, i64::MAX, 1, &["cpu"]))]),
             req(0, &[(b'g', agents), (b'j', jobs), (b'k', key), (b'z', vec![1, 2])]),
-            req(1, &[(b'a', vec![]), (b'h', resp.clone())]),
-            req(1, &[(b'i', vec![]), (b'a', vec![])]),
-            req(1, &[(b'a', vec![]), (b'a', vec![]), (b'h', resp)]),
-            // subscribe with milliseconds (SUBSCRIBE_MS), then other flags
-            req(0, &[(b's', vec![proto::SUBSCRIBE_MS]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
-            // processes: plain, by pid (bedside after 0.3.0), a list cut short
-            req(0, &[(b'p', vec![1, 20, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
+            req(1, &[(b'x', x.clone())]),
+            req(1, &[(b'i', vec![]), (b'a', hello.clone())]),
+            req(1, &[(b'a', hello), (b'x', x)]),
+            // subscribe, then one with a payload it does not take
+            req(0, &[(b's', vec![]), (b'i', vec![]), (b's', vec![0xfe, 9])]),
+            // processes: plain, by pid, a list cut short
+            req(0, &[(b'p', vec![1, 20, 0, 0, 0]), (b'p', pids), (b'p', vec![0, 1, 0, 3, 0, 1, 0])]),
         ]
     }
 
-    /// As `daemon_requests` takes them: `a` with caps, then `x`, `h`.
+    /// As `daemon_requests` takes them, from the first frame: the hello of
+    /// this and other versions, `x`.
     pub fn handshake() -> Vec<Vec<u8>> {
         let req = |frames: &[(u8, Vec<u8>)]| {
             let mut v = vec![1, 100, 64, 0, 1];
@@ -811,14 +812,18 @@ mod seeds {
         let mut x = Vec::new();
         proto::str16(&mut x, "fuzz");
         x.extend_from_slice(&[7; proto::auth::NOISE_MSG1_LEN]);
-        let mut h = Vec::new();
-        proto::str16(&mut h, "fuzz");
-        h.extend_from_slice(&[0; 32]);
+        let v4 = 4u32.to_le_bytes().to_vec();
         vec![
+            req(&[(b'a', v4.clone()), (b'x', x.clone())]),
+            // protocol 3 clients: an `a` with caps, one without, a request first
             req(&[(b'a', vec![1]), (b'x', x.clone())]),
-            req(&[(b'a', vec![3, 9]), (b'h', h)]),
-            req(&[(b'x', x.clone()), (b'a', vec![])]),
-            req(&[(b'a', vec![1]), (b'x', x[..20].to_vec()), (b'i', vec![])]),
+            req(&[(b'a', vec![]), (b'i', vec![])]),
+            req(&[(b'i', vec![]), (b's', vec![])]),
+            // a later protocol, a hello too long
+            req(&[(b'a', vec![5, 0, 0, 0])]),
+            req(&[(b'a', vec![4, 0, 0, 0, 0])]),
+            req(&[(b'x', x.clone()), (b'a', v4.clone())]),
+            req(&[(b'a', v4), (b'x', x[..20].to_vec()), (b'i', vec![])]),
         ]
     }
 
@@ -837,7 +842,7 @@ mod seeds {
             [e(1 | (3 << 3), b'i', &[]), e(0, b'c', &q[5..])].concat(),
             [e(0, b'i', &[]), e(2 | (5 << 3), b'i', &[])].concat(),
             [e(4, b'i', &[]), e(3, b'i', &[])].concat(),
-            [e(5, b'i', &[]), e(0, b'I', b"host=nas\nproto=3\n")].concat(),
+            [e(5, b'i', &[]), e(0, b'I', b"host=nas\nproto=4\n")].concat(),
         ]
     }
 
@@ -1024,7 +1029,7 @@ mod seeds {
                        state=active\trule=r0\tsubject=cpu\tsince=1796724000\tvalue=95\tpeak=99\tlimit=90\top=>\tnotified=1\tmsg=cpu 95 > 90 for 5m\n\
                        state=active\trule=gone\tsubject=load1\tsince=1796724010\tvalue=3\tlimit=1\top=>\tmsg=load1 3 > 1\n\
                        state=cleared\trule=r0\tsubject=cpu\tsince=1796720000\tuntil=1796720900\tvalue=93.5\tpeak=99\tlimit=90\top=>\tmsg=cpu 93.5 > 90; cpu back to 71 after 15m (worst 99)\n\
-                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7, a1)\n";
+                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7); leased by a1\n";
         vec![format!("{rules}\0{history}").into_bytes(), format!("{rules}\0").into_bytes(), format!("busy = cpu\0{history}").into_bytes(), b"cpu > 90".to_vec()]
     }
 

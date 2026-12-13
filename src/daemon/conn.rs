@@ -47,12 +47,12 @@ const READS_PER_TURN: usize = 64;
 const LISTEN_BACKLOG: i32 = 16;
 /// An encrypted client's output is sealed this far ahead of what the
 /// socket has taken (a 16 MiB answer is not copied whole).
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "net")]
 const SEAL_AHEAD: usize = 256 << 10;
 
 /// An encrypted client's session: its records, and the sealed output not
 /// yet written (the plaintext waits in `Client::out`).
-#[cfg(feature = "encrypt")]
+#[cfg(feature = "net")]
 pub(super) struct Sealed {
     ch: bedside_client::secure::Channel,
     wire: Vec<u8>,
@@ -82,14 +82,16 @@ impl Listener {
     }
 }
 
-/// Where a client stands with authentication.
+/// Where a client stands with the handshake.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Gate {
-    /// served: the Unix socket, auth off, or authenticated
+    /// served: after the hello on the local socket or with auth off, or
+    /// authenticated
     Open,
-    /// a TCP client that has not authenticated
-    Pending,
-    /// ... and was sent this nonce (one per connection)
+    /// waiting for the hello (`a`) every connection starts with
+    Hello,
+    /// a TCP client that must authenticate, sent this nonce (one per
+    /// connection)
     Challenged(auth::Nonce),
 }
 
@@ -104,9 +106,6 @@ pub(super) struct Client {
     /// bytes of `out` already written to the socket
     pub(super) out_pos: usize,
     pub(super) subscribed: bool,
-    /// it subscribed with `SUBSCRIBE_MS`: its `L` frames end with the
-    /// milliseconds
-    pub(super) live_ms: bool,
     pub(super) dir_gen: u32,
     pub(super) tcp: bool,
     pub(super) dead: bool,
@@ -130,15 +129,12 @@ pub(super) struct Client {
     /// sent, then the connection ends
     pub(super) eof: bool,
     /// the encrypted session, after an `x`
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     pub(super) sec: Option<Box<Sealed>>,
     /// a session set up by the request being answered: it starts after
     /// that request's answer (`X`, which goes out in the clear)
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     pub(super) sec_next: Option<bedside_client::secure::Channel>,
-    /// the caps bytes of the `a` and of our `A`, when the `a` had one
-    #[cfg(feature = "encrypt")]
-    pub(super) caps: Option<(u8, u8)>,
 }
 
 impl Client {
@@ -150,49 +146,39 @@ impl Client {
             out: Vec::new(),
             out_pos: 0,
             subscribed: false,
-            live_ms: false,
             dir_gen: u32::MAX,
             tcp,
             dead: false,
             active_ns: now,
-            gate: Gate::Open,
+            gate: Gate::Hello,
             peer: None,
             user: String::new(),
-            limit: MAX_REQ,
+            limit: PREAUTH_REQ,
             born_ns: now,
             closing: false,
             close_at_ns: 0,
             shut: false,
             eof: false,
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "net")]
             sec: None,
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "net")]
             sec_next: None,
-            #[cfg(feature = "encrypt")]
-            caps: None,
         }
     }
 
     /// What the `[api]` disclosure settings know of this client: from the
-    /// session it negotiated (a plain client of an `encrypt = "on"` daemon
-    /// is not encrypted).
+    /// session it negotiated.
     pub(super) fn session(&self) -> Session {
-        // a token name is set only by a successful handshake (`A`/`X`)
+        // a token name is set only by a successful handshake (`X`), which
+        // sets up the encrypted session
         let authenticated = self.tcp && !self.user.is_empty() && self.gate == Gate::Open;
-        #[cfg(feature = "encrypt")]
-        let encrypted = authenticated && self.sec.is_some();
-        #[cfg(not(feature = "encrypt"))]
-        let encrypted = false;
-        Session { local: !self.tcp, authenticated, encrypted }
+        Session { local: !self.tcp, authenticated }
     }
 
-    /// A TCP client must authenticate first unless auth is off; only the
-    /// tiny handshake frames are read until it has.
-    pub(super) fn admit(&mut self, mode: Mode) {
-        if self.tcp && mode == Mode::Required {
-            self.gate = Gate::Pending;
-            self.limit = PREAUTH_REQ;
-        }
+    /// The handshake is done: serve requests of every size.
+    pub(super) fn open(&mut self) {
+        self.gate = Gate::Open;
+        self.limit = MAX_REQ;
     }
 
     /// End the connection once the queued output (an `E` frame) is sent.
@@ -210,7 +196,7 @@ impl Client {
 
     /// Unread output.
     pub(super) fn pending(&self) -> usize {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "net")]
         if let Some(s) = &self.sec {
             return self.out.len() - self.out_pos + s.wire.len() - s.wire_pos;
         }
@@ -218,7 +204,7 @@ impl Client {
     }
 
     /// Whether the connection is encrypted.
-    #[cfg(all(test, feature = "encrypt"))]
+    #[cfg(all(test, feature = "net"))]
     pub(super) fn encrypted(&self) -> bool {
         self.sec.is_some()
     }
@@ -226,7 +212,7 @@ impl Client {
     /// Encrypt from here on: what is queued (the `X` that set the session
     /// up) goes out as it is, the input after the request that asked for
     /// it is the first records.
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     pub(super) fn start_sealed(&mut self, ch: bedside_client::secure::Channel) {
         let mut s = Sealed { ch, wire: self.out[self.out_pos..].to_vec(), wire_pos: 0 };
         self.out.clear();
@@ -239,7 +225,7 @@ impl Client {
 
     /// Received bytes of an encrypted client, as if read from its socket
     /// (the fuzz target of the record layer).
-    #[cfg(all(any(test, fuzzing), feature = "encrypt"))]
+    #[cfg(all(any(test, fuzzing), feature = "net"))]
     pub(super) fn feed_sealed(&mut self, data: &[u8]) {
         if let Some(s) = self.sec.as_mut() {
             s.ch.push(data);
@@ -248,7 +234,7 @@ impl Client {
 
     /// [`Client::flush`] of an encrypted client: seal the output a piece at
     /// a time ahead of the socket and write the records.
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     fn flush_sealed(&mut self) {
         let Client { sec, stream, out, out_pos, dead, active_ns, .. } = self;
         let Some(s) = sec.as_mut() else { return };
@@ -293,7 +279,7 @@ impl Client {
 
     /// Write as much buffered output as the socket takes.
     pub(super) fn flush(&mut self) {
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "net")]
         if self.sec.is_some() {
             return self.flush_sealed();
         }
@@ -368,7 +354,7 @@ impl Client {
             self.inbuf.drain(..self.in_pos);
             self.in_pos = 0;
         }
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "net")]
         if self.sec.is_some() {
             return self.read_sealed(buf);
         }
@@ -401,7 +387,7 @@ impl Client {
 
     /// [`Client::read_input`] of an encrypted client: the records read are
     /// opened into `inbuf`, under the same bounds.
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     fn read_sealed(&mut self, buf: &mut [u8]) {
         loop {
             if !self.unseal() {
@@ -437,7 +423,7 @@ impl Client {
     /// Open the records received into `inbuf` while its unanswered part is
     /// under one request; false (and the client dead) when one does not
     /// verify.
-    #[cfg(feature = "encrypt")]
+    #[cfg(feature = "net")]
     fn unseal(&mut self) -> bool {
         let Client { sec, inbuf, in_pos, limit, dead, .. } = self;
         let Some(s) = sec.as_mut() else { return true };
@@ -455,7 +441,7 @@ impl Client {
             return None;
         }
         // requests whose records came in with earlier ones
-        #[cfg(feature = "encrypt")]
+        #[cfg(feature = "net")]
         if !self.unseal() {
             return None;
         }
@@ -546,7 +532,6 @@ pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, p
     add_client(clients, s, tcp, now)?;
     let c = clients.last_mut().expect("just added");
     c.peer = peer;
-    c.admit(mode);
     Ok(())
 }
 
@@ -730,7 +715,7 @@ impl Daemon<'_> {
                 c.in_pos = 0;
             }
             c.active_ns = sys::mono_ns();
-            #[cfg(feature = "encrypt")]
+            #[cfg(feature = "net")]
             if let Some(ch) = c.sec_next.take() {
                 c.start_sealed(ch);
             }
@@ -833,7 +818,10 @@ mod tests {
         let mut want = Vec::new();
         for k in 0..n {
             let at = proto::begin(&mut reqs, if k % 3 == 2 { b'z' } else { proto::req::INFO });
-            reqs.extend(std::iter::repeat_n(b'.', k % 7));
+            // odd sizes: payloads on the unknown requests (an `i` takes none)
+            if k % 3 == 2 {
+                reqs.extend(std::iter::repeat_n(b'.', k % 7));
+            }
             proto::end(&mut reqs, at);
             want.push(if k % 3 == 2 { resp::ERR } else { resp::INFO });
         }
@@ -877,6 +865,7 @@ mod tests {
         let (srv, _) = l.accept().unwrap();
         srv.set_nonblocking(true).unwrap();
         d.clients.push(Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns()));
+        d.clients[0].open();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let (w, r) = (c.try_clone().unwrap(), c);
         let (s1, s2) = (stop.clone(), stop.clone());
@@ -960,6 +949,7 @@ mod tests {
             let (a, b) = pair_stream();
             peers.push(a);
             add_client(&mut clients, b, true, 1000 + i as u64).unwrap();
+            clients.last_mut().unwrap().open();
         }
         // the TUI keeps its subscription however long it is quiet
         clients[0].subscribed = true;
@@ -968,6 +958,7 @@ mod tests {
         let (a, b) = pair_stream();
         peers.push(a);
         add_client(&mut clients, b, true, 5000).unwrap();
+        clients.last_mut().unwrap().open();
         assert_eq!(clients.len(), MAX_CLIENTS);
         assert!(clients.iter().all(|c| c.stream.as_raw_fd() != oldest_idle_fd || c.active_ns == 5000));
         assert!(clients.iter().any(|c| c.stream.as_raw_fd() == sub_fd && c.subscribed));
@@ -1006,6 +997,7 @@ mod tests {
             let mut clients = Vec::new();
             add_client(&mut clients, b, false, 0).unwrap();
             let cl = &mut clients[0];
+            cl.open();
             let mut frame = vec![0u8; 4 + len];
             frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
             frame[4] = b'i';
@@ -1043,6 +1035,7 @@ mod tests {
         let mut clients = Vec::new();
         add_client(&mut clients, b, false, 0).unwrap();
         let cl = &mut clients[0];
+        cl.open();
         // an 11 MB answer (65 535 one-letter names over 10 buckets) passes check_query
         let names = vec!["x"; 65535];
         assert!(proto::check_query(0, 10, 1, &names).is_ok());

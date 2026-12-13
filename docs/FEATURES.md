@@ -10,9 +10,9 @@ cargo build --release --no-default-features --features agents    # a daemon that
 ```
 
 Releases ship one such build next to the full one for every target:
-`bedside-lite`, built with `--features storage,net,alerts,encrypt`, a
-headless collector with its on-disk history, the TCP API (with encryption)
-and alert rules
+`bedside-lite`, built with `--features storage,net,alerts`, a
+headless collector with its on-disk history, the TCP API (encrypted with
+tokens) and alert rules
 (INSTALL.md, "The daemon-only build").
 
 | Feature | What it adds |
@@ -20,11 +20,10 @@ and alert rules
 | `agents` | Coding-agent log tracking (`src/agents`): token and cost counting, prices, `bedside agents`, `agents-backfill`, `prices`, and the TUI's agents views |
 | `jobs` | agent-coord job tracking (`src/jobs.rs`, job GPU use): `bedside jobs` and the TUI's jobs views. Agent sessions are linked to jobs only when both `agents` and `jobs` are built in |
 | `tui` | The terminal UI (`bedside` with no command, `import-btop`) |
-| `net` | The TCP API with token (HMAC) authentication, remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, the TUI's fleet view, and finding daemons on the local network (`[discovery]`, `bedside discover`; multicast DNS in `src/discovery.rs`, no extra crate). Turns on bedside-client's `remote` feature, which pulls in the `hmac` and `sha2` crates |
+| `net` | The TCP API with token authentication and encryption (docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"), remote hosts (`--host`, TCP `[hosts]` entries), `bedside token`, the TUI's fleet view, and finding daemons on the local network (`[discovery]`, `bedside discover`; multicast DNS in `src/discovery.rs`, no extra crate). Turns on bedside-client's `remote` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and SHA-256 (`sha2`). Encryption, a feature of its own (`encrypt`) in bedside 0.3, is part of `net` since 0.4.0 ([below](#encryption-in-net)) |
 | `alerts` | Alert rules evaluated by the daemon (`src/alerts`, `[alerts.rules]`), desktop and command notifications, the history file, the `w` request, `bedside alerts`, and the TUI's alert marks and `!` list (docs/ALERTS.md). Off at run time unless rules are configured |
 | `storage` | The on-disk store: chunk files, the WAL, rollups, `[budget]`, the query cache, and reading the files when no daemon runs (`summary`, `export`, `show`, `fsck`) |
 | `collector` | The history collector (`src/collector`, `[collector]`, docs/COLLECTOR.md): a daemon pulls other hosts' history into its store, and `summary`/`export --host` and the fleet view read that copy when a host does not answer. Needs `storage` (turns it on); TCP hosts need `net` too, ssh hosts do not. Off at run time unless configured |
-| `encrypt` | Encrypted TCP connections, keyed by the client tokens (`[api] encrypt`, a host's `encrypt`; docs/SECURITY.md and docs/PROTOCOL.md, "Encryption"). Turns on `net` and bedside-client's `encrypt` feature, which pulls in the `snow` crate with X25519 (`curve25519-dalek`), ChaCha20-Poly1305 and the OS random source (`getrandom`); its SHA-256 is the `sha2` already there. Built by default and on by default at run time (`encrypt = "on"`: encrypted where both sides can, plain otherwise; inert without tokens). Adds 66 KB to the release binary on macOS (aarch64), 132 KB on Linux (x86_64) ([below](#encryption-in-the-default-set)) |
 
 Without any feature, bedside is the collector and daemon with its local API
 (Unix socket, or a named pipe on Windows), plus `status`, `reload`, `show`, `tail`,
@@ -35,7 +34,7 @@ ports`) is part of that core in every build: it has no dependency and
 costs nothing until asked.
 
 `bedside --version` and `--help` name the features a build leaves out
-(of the default set, `encrypt` included).
+(of the default set).
 
 ## What each feature set costs
 
@@ -76,7 +75,8 @@ rebuilds nothing.
 
 An incremental build costs almost as much as a clean one: the program is
 one crate built with fat LTO and one codegen unit, and its dependencies
-(`libc`, `hmac`, `sha2` and the two workspace crates) build in seconds. The
+(`libc`, `hmac`, `sha2` and the two workspace crates, as measured then)
+build in seconds. The
 nas builds of default, `agents` and `jobs` ran while its load rose to
 12–22 and are the least reliable.
 
@@ -121,26 +121,25 @@ What it shows:
 - A collector-only build (`--no-default-features`) compiles in a quarter to
   two-fifths of the time of the full program.
 
-### Encryption in the default set
+### Encryption in `net`
 
-`encrypt` joined the default set on 2026-12-12; before, it had to be asked
-for with `--features encrypt`. Stripped release binaries without and with
-it, in bytes (rustc 1.96.1, measured on the Mac, M1 Pro, and on an
-x86_64 Linux PC, each built from the same tree with `-j 4`):
+Encryption was a feature of its own, `encrypt`, from bedside 0.3 until
+0.4.0 made it part of `net`: every TCP connection with a token is
+encrypted, so a TCP build without it could no longer talk to anything
+with a token. Its cost, measured on 2026-12-12 before the change (rustc
+1.96.1, stripped release binaries, the Mac, M1 Pro, and an x86_64 Linux
+PC, each built from the same tree with `-j 4`), in bytes:
 
 | Build | macOS (aarch64) | Linux (x86_64) |
 |---|---|---|
 | default without `encrypt` | 2,646,992 | 3,482,312 |
 | default (with `encrypt`) | 2,713,232 (+66 KB, +2.5%) | 3,614,000 (+132 KB, +3.8%) |
-| `storage,net,alerts` (lite before) | 1,255,104 | 1,589,168 |
-| `storage,net,alerts,encrypt` (lite) | 1,321,328 (+66 KB, +5.3%) | 1,720,760 (+132 KB, +8.3%) |
+| `storage,net,alerts` without `encrypt` | 1,255,104 | 1,589,168 |
+| `storage,net,alerts` with `encrypt` (lite) | 1,321,328 (+66 KB, +5.3%) | 1,720,760 (+132 KB, +8.3%) |
 
-The cost is the same in both builds, and the lite build stays under half
-of the full one, so bedside-lite takes `encrypt` too: a headless collector
-is the machine most often reached over TCP. With encryption off in its
-config (`encrypt = "off"`), a build with the feature answers, draws and
-prints exactly as one without it. These sizes are larger than the table above,
-which was measured on an older tree.
+0.4.0 also dropped the HMAC handshake and the `hmac` crate it needed,
+and reads the OS random source through `getrandom`. These sizes are
+larger than the tables above, which were measured on an older tree.
 
 ## A feature left out behaves like one switched off
 
@@ -198,7 +197,7 @@ version (#119):
 |---|---|---|
 | `bedside` | The program (the package at the root, `src/`): the daemon, collectors, store, TUI, CLI, agents and jobs, as modules | the ones above |
 | `bedside-proto` (`crates/bedside-proto`) | The wire protocol (docs/PROTOCOL.md): frames, request and answer codecs, history query results, query limits (`check_query`), info keys, the token handshake's messages; the byte codecs (`Put`, `Reader`) the store shares. No I/O, no dependencies | |
-| `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe, TCP, and a command such as `ssh HOST bedside connect --stdio`; the buffered frame connection, the token handshake (client half) and the HMAC, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `hmac` and `sha2` | `remote` (default): TCP and the token handshake |
+| `bedside-client` (`crates/bedside-client`) | A client of the daemon: the local socket or pipe, TCP, and a command such as `ssh HOST bedside connect --stdio`; the buffered frame connection, the hello and the token handshake (client half, Noise), encrypted records, and a blocking `Client` for info, history and live samples. Depends on `bedside-proto`, `libc` (Unix), and with `remote` on `snow` and `sha2` | `remote` (default): TCP, the token handshake and encryption |
 
 The program uses the two library crates for everything it shares with
 other clients: its TUI, fleet view and CLI connect, authenticate and read

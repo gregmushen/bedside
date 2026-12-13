@@ -15,20 +15,18 @@ include = ["/src/**/*.rs", "/examples/*.rs", "/README.md", "/LICENSE", "/Cargo.t
 
 [features]
 default = ["remote"]
-# TCP connections to other hosts ("host[:port]") and the token handshake
-# (HMAC-SHA256). Without it, only the local socket or pipe.
-remote = ["dep:hmac", "dep:sha2"]
-# encrypted TCP sessions: a Noise handshake (NNpsk0, the token's secret as
-# the pre-shared key) and ChaCha20-Poly1305 records, through the `snow`
-# crate (docs/PROTOCOL.md, "Encryption"). Off by default.
-encrypt = ["remote", "dep:snow"]
+# TCP connections to other hosts ("host[:port]") and tokens: a token sets up
+# an encrypted session, a Noise handshake (NNpsk0, the token's secret as the
+# pre-shared key) and ChaCha20-Poly1305 records, through the `snow` crate
+# (docs/PROTOCOL.md, "Encryption"). Without it, only the local socket or
+# pipe, and a command such as `ssh HOST bedside connect --stdio`.
+remote = ["dep:sha2", "dep:snow"]
 # testing::FakeDaemon: a fake daemon on a socket pair, for the tests of
 # programs that use this crate
 testing = []
 
 [dependencies]
 bedside-proto.workspace = true
-hmac = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 snow = { workspace = true, optional = true }
 

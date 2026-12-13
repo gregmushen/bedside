@@ -59,18 +59,12 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let since_t = parse_since_in(since, "7d", &zone)?;
     let flags = if privacy >= 1 { crate::proto::AGENTS_NO_DETAILS } else { 0 };
     // the days of the zone shown (`--tz`), summed by the daemon from its
-    // UTC buckets; `host`, or an older daemon: the daemon's own days
+    // UTC buckets; `host`: the daemon's own days
     let view = crate::agentzone::view();
-    let ranged = !live && view.zone().is_some() && src.serves_agent_ranges();
-    let older = !live && view.zone().is_some() && !ranged;
+    let ranged = !live && view.zone().is_some();
     let mut text = if ranged {
         use crate::proto::usage;
-        let req = usage::AgentsRequest {
-            flags: flags | usage::RANGES,
-            by: usage::BY_KEY,
-            ranges: crate::agentzone::day_ranges(&zone, since_t, sys::now()),
-            ..Default::default()
-        };
+        let req = usage::AgentsRequest { flags, by: usage::BY_KEY, ranges: crate::agentzone::day_ranges(&zone, since_t, sys::now()), ..Default::default() };
         src.agents_request(&req)?
     } else {
         src.agents_json(if live { 0 } else { since_t }, flags)?
@@ -140,9 +134,8 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
     let offline = matches!(v.get("offline"), Some(Value::Bool(true)));
-    let shown = match (&view, older) {
-        (_, true) => " (days of the host's zone: its daemon cannot sum other zones)".to_string(),
-        (crate::agentzone::View::Zone(crate::tz::Zone::Local), _) => String::new(),
+    let shown = match &view {
+        crate::agentzone::View::Zone(crate::tz::Zone::Local) => String::new(),
         _ => format!(" ({})", zone.label()),
     };
     let _ = writeln!(

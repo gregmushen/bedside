@@ -1508,7 +1508,7 @@ impl Tracker {
         out.push_str("],\"days\":");
         let table = if req.since > 0 { self.day_table(req.since) } else { BTreeMap::new() };
         write_days(out, &table, details);
-        if flags & crate::proto::usage::RANGES != 0 {
+        if !req.ranges.is_empty() {
             out.push_str(",\"ranges\":");
             self.write_ranges(out, req.by, &req.ranges, details);
             // the first bucket kept (a range reaching back further has no more)
@@ -3111,7 +3111,7 @@ pub fn offline_answer(data_dir: &Path, now: i64, req: &crate::proto::usage::Agen
     write_limits(&mut o, &st.limits, now);
     o.push_str(",\"spark\":[],\"days\":");
     write_days(&mut o, &table, true);
-    if req.flags & crate::proto::usage::RANGES != 0 {
+    if !req.ranges.is_empty() {
         o.push_str(",\"ranges\":");
         write_ranges(&mut o, &usage, req.by, &req.ranges, true);
         if let Some(((b, ..), _)) = usage.first_key_value() {

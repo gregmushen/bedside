@@ -84,8 +84,7 @@ pub struct FsReading {
     pub used: f64,
     /// the filesystem's size
     pub size: f64,
-    /// free to users (`fs.<label>.avail`, or size − used from a daemon
-    /// up to 0.3.0)
+    /// free to users (`fs.<label>.avail`)
     pub avail: f64,
 }
 
@@ -110,7 +109,7 @@ fn read_gpu(get: impl Fn(&str) -> Option<f64>, g: &Gpu) -> GpuReading {
 
 fn read_fs(get: impl Fn(&str) -> Option<f64>, label: &str) -> Option<FsReading> {
     let (used, size) = (get(&series::fs_used(label))?, get(&series::fs_size(label))?);
-    let avail = get(&series::fs_avail(label)).unwrap_or((size - used).max(0.0));
+    let avail = get(&series::fs_avail(label))?;
     Some(FsReading { used, size, avail })
 }
 
@@ -176,13 +175,13 @@ mod tests {
     use crate::*;
     use std::time::{Duration, UNIX_EPOCH};
 
-    /// The same readings from an NVIDIA, an AMD and an Apple GPU, from
-    /// `gpu_series` and from the prefixes of an older daemon; memory,
-    /// load, a filesystem with and without `avail`.
+    /// The same readings from an NVIDIA, an AMD and an Apple GPU, named by
+    /// `gpu_series`; memory, load, a filesystem with and without `avail`
+    /// (without: no reading).
     #[test]
     fn typed_readings() {
         let (c, mut d) = FakeDaemon::pair().unwrap();
-        d.info("interval=2\ngpu.g0=RTX\ngpu.a0=Radeon\ngpu.m0=M4 GPU\ngpu_series.m0=apple,m0.u,m0.mem,,p.gpu,\nfs.root=/\nfs.old=/old\nhome_fs=root\n")
+        d.info("interval=2\ngpu.g0=RTX\ngpu_series.g0=nvidia,g0.u,g0.mem,g0.memt,g0.pw,g0.t\ngpu.a0=Radeon\ngpu_series.a0=amd,a0.u,a0.vram,a0.vramt,a0.pw,a0.t\ngpu.m0=M4 GPU\ngpu_series.m0=apple,m0.u,m0.mem,,p.gpu,\nfs.root=/\nfs.old=/old\nhome_fs=root\n")
             .unwrap();
         let names = [
             ("cpu", 10),
@@ -238,10 +237,10 @@ mod tests {
         );
         let home = info.home_filesystem().unwrap();
         assert_eq!(x.fs(&home.label), Some(FsReading { used: 90.0, size: 100.0, avail: 9.0 }));
-        assert_eq!(x.fs("old"), Some(FsReading { used: 30.0, size: 50.0, avail: 20.0 }));
+        assert_eq!(x.fs("old"), None);
         assert_eq!(x.fs("nope"), None);
         let o = x.to_owned();
-        assert_eq!((o.cpu(), o.fs("old").map(|f| f.avail), o.system_time()), (Some(12.5), Some(20.0), UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
+        assert_eq!((o.cpu(), o.fs("root").map(|f| f.avail), o.system_time()), (Some(12.5), Some(9.0), UNIX_EPOCH + Duration::from_secs(1_800_000_000)));
     }
 
     /// A daemon that samples every 10 s: the subscription waits long enough.
@@ -273,7 +272,7 @@ mod tests {
         d.history(&r).unwrap();
         assert_eq!(c.agents(&AgentsRequest::new().without_details()).unwrap(), "{\"live\":[]}");
         let (ty, p) = d.request().unwrap();
-        assert_eq!((ty, p.as_slice()), (proto::req::AGENTS, &[0, 0, 0, 0, 0, 0, 0, 0, proto::AGENTS_NO_DETAILS][..]));
+        assert_eq!((ty, p.as_slice()), (proto::req::AGENTS, &[0, 0, 0, 0, 0, 0, 0, 0, proto::AGENTS_NO_DETAILS, 0, 0, 0, 0, 0][..]));
         let h =
             c.history_range(UNIX_EPOCH + Duration::from_millis(1_000_200)..UNIX_EPOCH + Duration::from_secs(1060), Duration::from_secs(30), &["cpu"]).unwrap();
         let (_, p) = d.request().unwrap();

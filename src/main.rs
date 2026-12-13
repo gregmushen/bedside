@@ -1,10 +1,9 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
 //!
 //! Optional parts are Cargo features (all on by default; docs/FEATURES.md):
-//! `agents`, `jobs`, `tui`, `net`, `storage`, `alerts`, `collector` and
-//! `encrypt`. A build without some of the first seven keeps shared code it
-//! no longer calls, which is not worth a warning (one without `encrypt`
-//! alone has none, so it is not listed below).
+//! `agents`, `jobs`, `tui`, `net`, `storage`, `alerts` and `collector`. A
+//! build without some of them keeps shared code it no longer calls, which
+//! is not worth a warning.
 #![cfg_attr(
     not(all(feature = "agents", feature = "jobs", feature = "tui", feature = "net", feature = "storage", feature = "alerts", feature = "collector")),
     allow(dead_code, unused_imports)
@@ -513,7 +512,7 @@ fn main() {
         };
         match cfg.hosts.iter_mut().find(|x| x.name == h) {
             Some(x) => x.token = t.to_string(),
-            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into(), ..Default::default() }),
+            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into() }),
         }
     }
     // the zone days and times are shown in (`--tz`, else the config's `tz`)

@@ -61,14 +61,11 @@ pub fn valid_env_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= MAX_ENV_NAME && name.bytes().all(|b| b.is_ascii_graphic() && b != b'=')
 }
 
-/// A `t` request frame. With `env` names, clients the daemon's `[api]
-/// proc_env` allows (by default local ones) also get those
-/// environment variables of each process ([`Listener::env`]); without,
-/// the frame has no payload, as before. Names that are not
-/// [`valid_env_name`]s are left out, and names past [`MAX_ENV_NAMES`].
-///
-/// The payload: u16 n, n × str16 name. A daemon older than it ignores the
-/// payload (its answer has no `env=` header: [`EnvStatus::NotAsked`]).
+/// A `t` request frame: u16 n, n × str16 name. With `env` names, clients
+/// the daemon's `[api] proc_env` allows (by default local ones) also get
+/// those environment variables of each process ([`Listener::env`]).
+/// Names that are not [`valid_env_name`]s are left out, and names past
+/// [`MAX_ENV_NAMES`].
 ///
 /// ```
 /// use bedside_proto::listening;
@@ -81,31 +78,32 @@ pub fn encode_request(b: &mut Vec<u8>, env: &[impl AsRef<str>]) {
     use crate::codec::Put as _;
     let at = crate::begin(b, crate::req::LISTENING);
     let names: Vec<&str> = env.iter().map(AsRef::as_ref).filter(|n| valid_env_name(n)).take(MAX_ENV_NAMES).collect();
-    if !names.is_empty() {
-        b.u16le(names.len() as u16);
-        for n in names {
-            crate::str16(b, n);
-        }
+    b.u16le(names.len() as u16);
+    for n in names {
+        crate::str16(b, n);
     }
     crate::end(b, at);
 }
 
 /// The environment variable names of a `t` payload (empty: none asked).
-/// Names that are not [`valid_env_name`]s, repeats, and names past
-/// [`MAX_ENV_NAMES`] are dropped; a payload that does not decode is
-/// Corrupt.
+/// Names that are not [`valid_env_name`]s and repeats are dropped; a
+/// payload that does not decode, has bytes after the names or more than
+/// [`MAX_ENV_NAMES`] of them is Corrupt.
 pub fn decode_request(payload: &[u8]) -> Result<Vec<String>, Corrupt> {
-    if payload.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut r = crate::codec::Reader::new(payload);
-    let n = r.u16le()?;
+    let n = r.u16le()? as usize;
+    if n > MAX_ENV_NAMES {
+        return Err(Corrupt);
+    }
     let mut names: Vec<String> = Vec::new();
     for _ in 0..n {
         let s = crate::read_str16(&mut r)?;
-        if names.len() < MAX_ENV_NAMES && valid_env_name(s) && !names.iter().any(|x| x == s) {
+        if valid_env_name(s) && !names.iter().any(|x| x == s) {
             names.push(s.to_string());
         }
+    }
+    if r.rest() != 0 {
+        return Err(Corrupt);
     }
     Ok(names)
 }
@@ -115,8 +113,7 @@ pub fn decode_request(payload: &[u8]) -> Result<Vec<String>, Corrupt> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EnvStatus {
-    /// none were asked for, or the daemon is older than the request's
-    /// names (no `env` header)
+    /// none were asked for (no `env` header)
     #[default]
     NotAsked,
     /// read where the daemon could (`env=sent`): [`Listener::env`] is None
@@ -484,7 +481,7 @@ mod tests {
         assert!(s.contains("\t-\t\n"), "read, none set: an empty column: {s}");
         let back = parse(s.as_bytes()).unwrap();
         assert_eq!(back, l);
-        // an older daemon: no header, no column
+        // none asked for: no header, no column
         let old = parse(b"t=1\n\ntcp\t::1\t80\t9\t1\t501\tweb\t-\n").unwrap();
         assert_eq!((old.env, old.listeners[0].env.as_ref()), (EnvStatus::NotAsked, None));
         for (v, want) in [("withheld", EnvStatus::Withheld), ("unsupported", EnvStatus::Unsupported), ("later", EnvStatus::Unsupported)] {
@@ -502,7 +499,7 @@ mod tests {
         }
         let mut b = Vec::new();
         encode_request(&mut b, &[] as &[&str]);
-        assert_eq!(b, [1, 0, 0, 0, b't'], "no names: no payload, as before");
+        assert_eq!(b, [3, 0, 0, 0, b't', 0, 0], "no names: a count of 0");
         let many: Vec<String> = (0..40).map(|i| format!("V{i}")).collect();
         let mut b = Vec::new();
         encode_request(&mut b, &many);
@@ -519,8 +516,10 @@ mod tests {
             crate::str16(&mut p, n);
         }
         assert_eq!(decode_request(&p).unwrap(), vec!["A".to_string()]);
-        assert_eq!(decode_request(&[]).unwrap(), Vec::<String>::new());
-        assert_eq!(decode_request(&[2, 0, 1]), Err(Corrupt));
+        assert_eq!(decode_request(&[0, 0]).unwrap(), Vec::<String>::new());
+        for bad in [&[][..], &[0], &[2, 0, 1], &[0, 0, 0], &[33, 0]] {
+            assert_eq!(decode_request(bad), Err(Corrupt), "{bad:?}");
+        }
     }
 
     #[test]

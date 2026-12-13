@@ -4,7 +4,9 @@
 //!
 //! When running, the helper listens on `/var/run/bedside-helper.sock` (mode
 //! `0660`, verified via `getpeereid`) and serves only these read-only queries:
-//! - `V\n` -> version/health check (`ok 1\n\n`)
+//! - `V\n` -> version/health check (`ok 2\n\n`, [`HELPER_VERSION`]); the
+//!   client asks once per connection and treats a helper of another
+//!   version as absent
 //! - `P\n` -> all-UID process rusage snapshot (`proc_pid_rusage` v6/v4)
 //! - `M <0|1> <pid1,pid2,...>\n` -> metadata (`proc_name`, `BsdShortInfo`,
 //!   optional `KERN_PROCARGS2`) for up to 500 PIDs
@@ -19,11 +21,16 @@
 //!
 //! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
-#![allow(dead_code)]
+// the protocol's parsers and constants are built everywhere (and tested
+// everywhere), but only macOS uses them
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
+/// The helper's protocol version, in its `V` answer: 2 since bedside
+/// 0.4.0 (every query above).
+pub const HELPER_VERSION: u32 = 2;
 pub const MAX_META_PIDS: usize = 500;
 /// Longest answer the client reads.
 const MAX_RESP: usize = 2 << 20;
@@ -123,7 +130,7 @@ pub fn format_env_row(out: &mut String, pid: i32, env: &[(String, String)]) {
 pub type Envs = HashMap<i32, Vec<(String, String)>>;
 
 /// The `E` answer: pid → the variables it has; None when it is not one
-/// (an older helper answers `err unknown`). A pid the helper could not
+/// (an error). A pid the helper could not
 /// read, or would not, has no row.
 pub fn parse_env_response(text: &str) -> Option<Envs> {
     if text.starts_with("err ") {
@@ -293,11 +300,13 @@ mod imp {
         last_try_ns: u64,
         active: bool,
         buf: Vec<u8>,
+        /// a helper of another version was logged (once)
+        version_logged: bool,
     }
 
     impl Client {
         pub fn new(path: String) -> Self {
-            Client { path, stream: None, last_try_ns: 0, active: false, buf: Vec::with_capacity(64 * 1024) }
+            Client { path, stream: None, last_try_ns: 0, active: false, buf: Vec::with_capacity(64 * 1024), version_logged: false }
         }
 
         pub fn default_path() -> Self {
@@ -315,9 +324,28 @@ mod imp {
                     return false;
                 }
                 self.last_try_ns = now;
-                let Ok(s) = UnixStream::connect(&self.path) else {
+                let Ok(mut s) = UnixStream::connect(&self.path) else {
                     return false;
                 };
+                // one version check a connection: a helper of another
+                // version (installed by another bedside) is not used
+                match helper_version(&mut s, timeout_ms) {
+                    // no answer in time: try again later
+                    Err(()) => return false,
+                    Ok(Some(HELPER_VERSION)) => {}
+                    Ok(v) => {
+                        if !self.version_logged {
+                            self.version_logged = true;
+                            let v = v.map_or("no".to_string(), |v| v.to_string());
+                            crate::elog!(
+                                "macOS helper at {}: {v} version, not {HELPER_VERSION}; not used (restart it on this bedside: sudo launchctl kickstart -k system/{})",
+                                self.path,
+                                crate::service::HELPER_LABEL
+                            );
+                        }
+                        return false;
+                    }
+                }
                 self.stream = Some(s);
             }
             if let Some(s) = self.stream.as_mut() {
@@ -409,32 +437,47 @@ mod imp {
         }
 
         /// The variables `names` of each of `pids` that the helper would
-        /// read: None without a helper, Some(None) from one older than the
-        /// `E` query.
-        pub fn env(&mut self, pids: &[i32], names: &[String]) -> Option<Option<Envs>> {
+        /// read: None without a helper (or from one that failed).
+        pub fn env(&mut self, pids: &[i32], names: &[String]) -> Option<Envs> {
             let mut all = HashMap::new();
             for c in pids.chunks(env_chunk(names)) {
                 let text = self.call(env_request(c, names).as_bytes(), 1000)?;
-                match parse_env_response(&text) {
-                    Some(m) => all.extend(m),
-                    None => return Some(None),
-                }
+                all.extend(parse_env_response(&text)?);
             }
-            Some(Some(all))
+            Some(all)
         }
 
         /// Every process's listening sockets and the processes the helper
-        /// could not read: None without a helper, Some(None) from a helper
-        /// older than the `S` query (it answers `err unknown`).
-        pub fn listening(&mut self) -> Option<Option<(Vec<crate::listening::Sock>, u32)>> {
+        /// could not read: None without a helper (or from one that failed).
+        pub fn listening(&mut self) -> Option<(Vec<crate::listening::Sock>, u32)> {
             let text = self.call(b"S\n", 1000)?;
-            Some(crate::listening::parse_helper(&text))
+            crate::listening::parse_helper(&text)
         }
 
         pub fn wifi(&mut self) -> Option<WifiInfo> {
             let text = self.call(b"W\n", 1800)?;
             Some(parse_wifi_response(&text))
         }
+    }
+
+    /// The version in the `V` answer on a fresh connection to the helper
+    /// (Ok(None): an answer without one, as from a helper that closes the
+    /// connection on `V`; Err: no answer in time).
+    fn helper_version(s: &mut UnixStream, timeout_ms: u64) -> Result<Option<u32>, ()> {
+        let _ = s.set_read_timeout(Some(Duration::from_millis(timeout_ms)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
+        s.write_all(b"V\n").map_err(|_| ())?;
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 64];
+        while !buf.ends_with(b"\n\n") && buf != b"\n" && buf.len() < 256 {
+            match s.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(std::str::from_utf8(&buf).ok().and_then(|t| t.trim_end().strip_prefix("ok ")?.parse().ok()))
     }
 
     /// The helper's Wi-Fi PHY readings, asked for on a thread of its own:
@@ -520,7 +563,11 @@ mod imp {
 
     /// Quick one-shot check whether a helper responds on the configured socket.
     pub fn probe_path(path: &str) -> bool {
-        Client::new(path.to_string()).ping()
+        // a one-shot client: a helper of another version is logged by the
+        // daemon's own client, not at every probe
+        let mut c = Client::new(path.to_string());
+        c.version_logged = true;
+        c.ping()
     }
 
     pub fn probe_default() -> bool {
@@ -558,7 +605,7 @@ mod imp {
             out.clear();
             let line = line.trim_end_matches(['\r', '\n']);
             if line == "V" {
-                out.push_str("ok 1\n\n");
+                let _ = write!(out, "ok {HELPER_VERSION}\n\n");
                 return;
             }
             if line == "P" {
@@ -761,6 +808,8 @@ mod imp {
         last_ns: u64,
         /// the client's effective uid
         uid: u32,
+        /// what the last poll said of it (0 for one accepted since)
+        revents: libc::c_short,
     }
 
     /// Run the read-only helper loop until SIGTERM/SIGINT (or `stop` flag in tests).
@@ -815,6 +864,11 @@ mod imp {
                 break;
             }
             let now = sys::mono_ns();
+            // each client keeps its own poll result: accepting, evicting
+            // and dropping below move clients, never their results
+            for (c, p) in clients.iter_mut().zip(&pfds[1..]) {
+                c.revents = p.revents;
+            }
             if (pfds[0].revents & libc::POLLIN) != 0 {
                 while let Ok((s, _)) = listener.accept() {
                     let Some(uid) = peer_allowed(s.as_raw_fd(), allow_uid, allow_gid) else {
@@ -826,12 +880,12 @@ mod imp {
                     if clients.len() >= 8 {
                         clients.remove(0);
                     }
-                    clients.push(ClientSlot { stream: s, buf: Vec::with_capacity(256), last_ns: now, uid });
+                    clients.push(ClientSlot { stream: s, buf: Vec::with_capacity(256), last_ns: now, uid, revents: 0 });
                 }
             }
             let mut i = 0;
             while i < clients.len() {
-                let rev = pfds.get(i + 1).map_or(0, |p| p.revents);
+                let rev = clients[i].revents;
                 let mut drop_it = (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 || now.saturating_sub(clients[i].last_ns) > 60_000_000_000;
                 if (rev & libc::POLLIN) != 0 {
                     match clients[i].stream.read(&mut tmp) {
@@ -998,11 +1052,11 @@ BLUETOOTH
         assert!(!meta[0].name.is_empty());
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();
-        let (socks, _unreadable) = cl.listening().flatten().expect("S response");
+        let (socks, _unreadable) = cl.listening().expect("S response");
         assert!(socks.iter().any(|s| s.port == port && s.pid == Some(me as u32)), "{socks:?}");
         // environments: the peer's own processes only (launchd is root's)
         let names = vec!["PATH".to_string(), "BEDSIDE_NOT_SET_ANYWHERE".to_string()];
-        let env = cl.env(&[me, 1], &names).flatten().expect("E response");
+        let env = cl.env(&[me, 1], &names).expect("E response");
         assert_eq!(env.keys().copied().collect::<Vec<_>>(), [me], "{env:?}");
         assert_eq!(env[&me].iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["PATH"]);
         // as it was at exec, at most MAX_ENV_VALUE bytes of it
@@ -1023,10 +1077,13 @@ BLUETOOTH
         let dir = crate::store::TmpDir::new("hlpw");
         let sock = dir.0.join("h.sock");
         let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
-        // accepts, reads the request and answers after 1.5 s
+        // accepts, answers the version check, reads the request and
+        // answers after 1.5 s
         let h = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
             let mut b = [0u8; 16];
+            let _ = c.read(&mut b);
+            let _ = std::io::Write::write_all(&mut c, format!("ok {HELPER_VERSION}\n\n").as_bytes());
             let _ = c.read(&mut b);
             std::thread::sleep(std::time::Duration::from_millis(1500));
             let _ = std::io::Write::write_all(&mut c, b"rssi=-60\nnoise=-90\ntx_rate=866.0\n\n");

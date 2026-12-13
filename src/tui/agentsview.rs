@@ -163,9 +163,8 @@ pub struct View {
 
 impl View {
     /// Ask for the live list at most every 2 s (without details at
-    /// privacy 1 and above), the periods in the zone shown (`--tz`) where
-    /// the daemon sums ranges (`ranges_ok`).
-    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8, ranges_ok: bool) {
+    /// privacy 1 and above), the periods in the zone shown (`--tz`).
+    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8) {
         let now = sys::mono_ns();
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
@@ -173,7 +172,7 @@ impl View {
         self.last_req_ns = now;
         let mut b = Vec::new();
         let flags = o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 };
-        crate::agentzone::encode_periods(&mut b, flags, o.agent_days, ranges_ok, &crate::agentzone::view(), sys::now());
+        crate::agentzone::encode_periods(&mut b, flags, o.agent_days, &crate::agentzone::view(), sys::now());
         let _ = cn.send(&b);
     }
 

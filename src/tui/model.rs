@@ -299,11 +299,15 @@ impl Dir {
         Ok(())
     }
 
-    /// Apply an 'L' frame: i64 time, u16 count, i32 values. Returns the time.
+    /// Apply an 'L' frame: i64 Unix milliseconds, u16 count, i32 values.
+    /// Returns the time in whole Unix seconds.
     pub(super) fn on_live(&mut self, p: &[u8]) -> Result<i64, crate::codec::Corrupt> {
         let mut r = crate::codec::Reader::new(p);
-        let t = r.i64le()?;
+        let t = r.i64le()?.div_euclid(1000);
         let n = r.u16le()?;
+        if r.rest() != 4 * n as usize {
+            return Err(crate::codec::Corrupt);
+        }
         for i in 0..n as usize {
             let v = r.i32le()?;
             if let Some(slot) = self.vals.get_mut(i) {

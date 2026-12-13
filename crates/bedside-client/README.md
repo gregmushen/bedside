@@ -40,12 +40,10 @@ available, swap), `load()`, `gpus(&info)` / `gpu(&gpu)` (`GpuReading`:
 usage, memory used and total, power, temperature), `fs(label)` (used,
 size, available), and `system_time()`.
 
-Sample times: `time()` is Unix seconds, as in 0.3.0. `subscribe()` asks
-the daemon for milliseconds too (bedside after 0.3.0), so the samples of a
-daemon that samples more than once a second (`interval = 0.25`) have
-distinct times: `time_ms()` (Unix milliseconds), `subsec_millis()`
-(`None` from a daemon of 0.3.0 or older, which sends whole seconds), and
-`system_time()` to the millisecond. Older daemons ignore the request.
+Sample times are to the millisecond, so the samples of a daemon that
+samples more than once a second (`interval = 0.25`) have distinct times:
+`time()` (Unix seconds, rounded down), `time_ms()` (Unix milliseconds),
+`subsec_millis()`, and `system_time()`.
 
 History takes and gives times as `SystemTime` too:
 `Client::history_range(start..end, step, names)`, and on the answer
@@ -85,9 +83,8 @@ answer is skipped).
 
 `Client::listening()` (and `Subscription::listening()`) lists the host's
 listening TCP and UDP sockets with the process holding each (pid, name,
-parent, and the command line over the local socket), from daemons whose
-info has `listening=1` (`Info::serves_listening()`); an older daemon
-answers `ServerError::UnknownRequest`. `listening_report()` gives the
+parent, and the command line over the local socket), .
+`listening_report()` gives the
 same list with whether the daemon could look into every process
 (`Listening::complete`); `listening_report_with_timeout()` waits as long
 as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
@@ -97,8 +94,7 @@ withheld or not supported on the host).
 
 `Client::processes(SortKey::Cpu, 20)` (and `Subscription::processes()`)
 gives the host's top processes as `Process` values: rates, totals, the
-command line over the local socket, and (daemons after 0.3.0) the start
-time, process group and terminal foreground group, to tell a process
+command line over the local socket, and the start time, process group and terminal foreground group, to tell a process
 from a later one with the same pid. `processes_report()` adds the
 answer's header (`Processes`).
 
@@ -124,10 +120,12 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   a listener beyond loopback) it needs a token: run
   `bedside token add NAME` on that host and put the line it prints in a
   file of mode 0600 (`file:PATH`) or a variable (`env:VAR`). The token
-  proves itself with HMAC-SHA256 over a fresh nonce; no secret crosses the
-  wire. The data itself is encrypted only with the `encrypt` feature
-  (below) and a daemon that offers it; otherwise use a tailnet or another
-  encrypted link, or SSH (below).
+  keys a Noise handshake (`NNpsk0`) and the session after it is
+  encrypted (ChaCha20-Poly1305): no secret crosses the wire, and the
+  daemon proves it holds the secret too. A client with a token refuses a
+  daemon that asks for none rather than talk in the clear
+  (`AuthError::NotEncrypted`). Without auth (`auth = "off"`), TCP is
+  plain: use it on a tailnet or another encrypted link, or SSH (below).
 - **A command:** `Client::over_command(Command)` runs a command that
   carries the protocol on its stdin and stdout, such as
   `ssh HOST bedside connect --stdio`: no TCP listener and no token, as SSH
@@ -139,6 +137,13 @@ cargo run --example remote_viewer -p bedside-client -- --ssh nas
   `~/.local/bin`. A command that exits is `ConnError::Exited(status)`: 127
   means bedside is not installed on that host (or not on its `PATH`), 69
   that no daemon runs there, 255 that ssh itself failed.
+
+Every connection starts with a hello that carries the protocol version
+(`proto::VERSION`, 4 since bedside 0.4.0). A daemon of another protocol
+version fails the connection with `ConnError::Version { daemon }`, whose
+text says which side to upgrade; a bedside 0.3.x daemon is told apart
+too, and a 0.3.x client gets an "upgrade bedside" error from a 0.4
+daemon.
 
 Addresses are typed: `Addr::Local(path)` or `Addr::Tcp(host, port)`,
 parsed from text with the rules above (`"nas".parse::<Addr>()`); a token
@@ -163,7 +168,7 @@ the connection down. Errors are a `ConnError`: `Io` (with its
 `io::Error` as `source()`), `Timeout`, `Closed`, `Exited(ExitStatus)`,
 `Corrupt { what }`, `Server(ServerError)` for the daemon's `E` answers
 (`BadRange`, `TooLarge`, `NoAgents`, ...; `Other` for names it does not
-know) and `Auth(AuthError)` (a rejected token, a rate limit, a key file
+know), `Version { daemon }` (another protocol version) and `Auth(AuthError)` (a rejected token, a rate limit, a key file
 that is not private: `auth::KeyError`). An error that wraps another
 shows its own text and returns the other from `source()`, as `std` and
 `thiserror` errors do: print the chain (`anyhow`'s `{:#}`) for the whole
@@ -176,21 +181,13 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
 
 ## Features
 
-- `remote` (default): TCP and the token handshake; adds `hmac` and `sha2`.
-  Without it, only the local daemon, and the only dependency is `libc`
-  (Unix).
-- `encrypt` (off by default): encrypted TCP sessions, keyed by the token
-  (a Noise `NNpsk0` handshake, then ChaCha20-Poly1305 records; adds
-  `snow` with X25519 and ChaCha20-Poly1305). Ask for one with
-  `Client::connect_encrypted(&addr, Some(&token), Encrypt::On)` (encrypt
-  where the daemon offers it) or `Encrypt::Required` (fail with
-  `AuthError::NotEncrypted` where it does not), or
-  `auth::Handshake::with_encrypt` in an event loop (call `finish` after it
-  is done). Without a setting, a build with the feature asks for
-  encryption and gets it from a daemon that offers it (bedside after
-  0.3.0 does by default), and goes on plain with one that does not;
-  `Encrypt::Off` sends the same bytes as 0.3.0.
-  docs/PROTOCOL.md, "Encryption", has the wire format.
+- `remote` (default): TCP with a token, over an encrypted session (a
+  Noise `NNpsk0` handshake keyed by the token, then ChaCha20-Poly1305
+  records; adds `snow` with X25519 and ChaCha20-Poly1305, and `sha2`). In
+  an event loop, `auth::Handshake` runs the handshake frame by frame (call
+  `finish` after it is done). docs/PROTOCOL.md, "Encryption", has the
+  wire format. Without it, only the local daemon, a command such as ssh,
+  and TCP without auth, and the only dependency is `libc` (Unix).
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:
   `info`, `directory`, `sample`, `history`, `error`, `request` (what the
@@ -214,11 +211,12 @@ Series names, units and scales are listed in
 
 bedside-client is released with bedside, with the same version number. Its
 API may change between minor versions until 1.0. Daemons of other versions
-work as long as they speak the same protocol (the `proto` info key): within
-a protocol version daemons only add info keys, series, requests and
-fields, which a client ignores until it knows them; a client should refuse
-a daemon whose `proto` differs from `proto::VERSION`
-([docs/PROTOCOL.md, "Compatibility"](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#compatibility)).
+work as long as they speak the same protocol (`proto::VERSION`; 4 since
+0.4.0): the hello every connection starts with checks it, and a daemon of
+another protocol is `ConnError::Version`. Within a protocol version
+daemons only add info keys, series and fields of text and JSON answers,
+which a client ignores until it knows them
+([docs/PROTOCOL.md, "Versions"](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md#versions)).
 A subscriber that sees the directory grow (a new GPU or filesystem) asks
 for the info again (`Subscription::info()`) to learn its names.
 

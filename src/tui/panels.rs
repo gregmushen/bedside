@@ -200,8 +200,9 @@ impl PanelState {
         let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { (interval_s as u64).max(2).max(scan_s) * 1_000_000_000 };
         if self.want_procs && !self.paused && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
             self.p_req_ns = now;
-            let mut b = [0u8; 8];
-            b[..4].copy_from_slice(&4u32.to_le_bytes());
+            // key, n, no pid list
+            let mut b = [0u8; 10];
+            b[..4].copy_from_slice(&6u32.to_le_bytes());
             b[4] = b'p';
             b[5] = self.key as u8;
             b[6..8].copy_from_slice(&(self.want_rows() as u16).to_le_bytes());
@@ -1678,20 +1679,21 @@ mod tests {
         b.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         let mut buf = [0u8; 64];
         assert!(std::io::Read::read(&mut b, &mut buf).is_err());
-        // the info offers both: `p` (key, n) and `n`
+        // the info offers both: `p` (key, n, no pids) and `n`
         info.set(b"host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n");
         st.on_key(b'm', &info);
         st.maybe_request(&mut cn, &info, 1);
         b.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
         let mut got = Vec::new();
-        while got.len() < 13 {
+        while got.len() < 15 {
             let n = std::io::Read::read(&mut b, &mut buf).unwrap();
             got.extend_from_slice(&buf[..n]);
         }
-        assert_eq!(&got[..5], &[4, 0, 0, 0, b'p']);
+        assert_eq!(&got[..5], &[6, 0, 0, 0, b'p']);
         assert_eq!(got[5], Key::Mem as u8);
         assert!(u16::from_le_bytes([got[6], got[7]]) >= 40);
-        assert_eq!(&got[8..13], &[1, 0, 0, 0, b'n']);
+        assert_eq!(&got[8..10], &[0, 0], "no pid list");
+        assert_eq!(&got[10..15], &[1, 0, 0, 0, b'n']);
         // answers
         st.on_procs(b"sort=mem\nkeys=cpu,mem\nprocs=2\nwindow=2.00\n\n7\troot\t1.5\t4096\t-\t-\t-\t-\t-\tinit\t/sbin/init\n");
         st.on_sensors(b"t=1\n\nfans\tFan 1\trpm\t1200\t5000\n");

@@ -121,9 +121,9 @@ extracting it clears that.
 Each release also has a smaller build for every target,
 `bedside-lite-<version>-<target>.tar.gz` (`.zip` on Windows), listed in the
 same `SHA256SUMS`. It is bedside built with
-`--no-default-features --features storage,net,alerts,encrypt`
+`--no-default-features --features storage,net,alerts`
 (docs/FEATURES.md): the collector and daemon with the on-disk store, the
-local API, the TCP API with token authentication and optional encryption
+local API, the TCP API with token authentication and encryption
 (docs/SECURITY.md, "Encryption"), and alert rules with their notifications
 (docs/ALERTS.md), plus `status`, `reload`, `show`, `tail`, `summary`,
 `export`, `ports`, `fsck`, `token`, `discover`, `service`, `alerts` and
@@ -155,15 +155,15 @@ same in both):
 in `alerts`; docs/FEATURES.md has more feature sets.) Alerts add about
 0.08 MB to it: on macOS, Apple silicon, 1.11 MB with `storage,net` and
 1.19 MB with `storage,net,alerts` (main after 0.3.0, rustc 1.96.1).
-Encryption (`encrypt`, in the lite build since 2026-12-12) adds 66 KB on
-macOS, Apple silicon, and 132 KB on Linux, x86_64, to the lite and the
-full build alike (docs/FEATURES.md, "Encryption in the default set").
+Encryption (part of `net` since 0.4.0) adds 66 KB on macOS, Apple
+silicon, and 132 KB on Linux, x86_64, to the lite and the full build
+alike (docs/FEATURES.md, "Encryption in `net`").
 
 The archive's directory is `bedside-lite-<version>-<target>` and the binary
 in it is still `bedside`, so it installs the same way as above and in
 place of the full one. Package managers (Homebrew, Scoop, apt, dnf, pacman)
 and `install.sh` always install the full build. From source:
-`cargo install bedside --no-default-features --features storage,net,alerts,encrypt`.
+`cargo install bedside --no-default-features --features storage,net,alerts`.
 
 ## Build from source
 
@@ -206,8 +206,10 @@ Crates it depends on:
 - `libc`, for system calls.
 - `bedside-proto` and `bedside-client`, this workspace's library crates
   (the wire protocol and the client), published with it.
-- `hmac` and `sha2`, for the TCP API's token authentication (the `net`
-  feature).
+- `getrandom`, for the OS random source (the TCP API's nonces, new
+  tokens).
+- `snow` and `sha2`, for the TCP API's token handshake and encryption
+  (the `net` feature).
 
 Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
 and the macOS framework bindings. [the Rust port's DEV-NOTES](https://github.com/theontho/bedside-testlangs/blob/main/testlangs/rust/docs/DEV-NOTES.md)
@@ -311,8 +313,9 @@ daemon user's own processes (hiding system daemons like `WindowServer` and
 `kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
 metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`). The same limit hides other
 users' sockets from `bedside ports`; through the helper it lists them all
-(a helper older than that request is skipped, so update and restart it
-with the daemon).
+(a helper of another version is not used, and the daemon logs once that
+it should be restarted: update and restart it with the daemon, `sudo
+launchctl kickstart -k system/com.theontho.bedside-helper`).
 
 `bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
 listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via

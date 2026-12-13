@@ -1,11 +1,10 @@
-//! Encrypted sessions over TCP (the `encrypt` feature; docs/PROTOCOL.md,
+//! Encrypted sessions over TCP (the `remote` feature; docs/PROTOCOL.md,
 //! "Encryption").
 //!
-//! After the daemon's challenge, a client that asked for encryption (and
-//! was offered it) answers with a Noise handshake instead of the HMAC:
+//! A daemon that requires a token is answered with a Noise handshake:
 //! `Noise_NNpsk0_25519_ChaChaPoly_SHA256`, with the token's secret as the
 //! pre-shared key and a prologue that binds the handshake to the
-//! connection's nonce and to the capabilities both sides announced
+//! connection's nonce and to the protocol versions both sides announced
 //! ([`bedside_proto::auth::noise_prologue`]). The two messages
 //! authenticate both sides (each proves it holds the secret), and the
 //! ephemeral X25519 keys give every session its own keys, so a secret that
@@ -275,7 +274,7 @@ mod tests {
     }
 
     fn pair() -> (Channel, Channel) {
-        let p = noise_prologue(1, &[2; 34], "laptop");
+        let p = noise_prologue(&[4, 0, 0, 0], &[2; 37], "laptop");
         let (i, m1) = Initiator::start(&S, &p).unwrap();
         assert_eq!(m1.len(), NOISE_MSG1_LEN);
         let (m2, server) = respond(&S, &p, &m1).unwrap();
@@ -381,16 +380,20 @@ mod tests {
     }
 
     /// The wrong secret, a changed prologue (another connection's nonce,
-    /// stripped capabilities, another name) or a changed message fails the
+    /// another version, another name) or a changed message fails the
     /// handshake on the side that checks it.
     #[test]
     fn handshake_binds_secret_and_prologue() {
-        let p = noise_prologue(1, &[2; 34], "laptop");
+        let p = noise_prologue(&[4, 0, 0, 0], &[2; 37], "laptop");
         let (_, m1) = Initiator::start(&S, &p).unwrap();
         let mut wrong = S;
         wrong[0] ^= 1;
         assert_eq!(respond(&wrong, &p, &m1).unwrap_err(), SecureError::Decrypt);
-        for other in [noise_prologue(0, &[2; 34], "laptop"), noise_prologue(1, &[3; 34], "laptop"), noise_prologue(1, &[2; 34], "laptoq")] {
+        for other in [
+            noise_prologue(&[5, 0, 0, 0], &[2; 37], "laptop"),
+            noise_prologue(&[4, 0, 0, 0], &[3; 37], "laptop"),
+            noise_prologue(&[4, 0, 0, 0], &[2; 37], "laptoq"),
+        ] {
             assert_eq!(respond(&S, &other, &m1).unwrap_err(), SecureError::Decrypt);
         }
         for i in 0..m1.len() {
@@ -420,10 +423,9 @@ mod tests {
     #[test]
     fn test_vector() {
         let secret: Secret = core::array::from_fn(|i| i as u8);
-        let mut challenge = vec![2u8];
+        let mut challenge = vec![4u8, 0, 0, 0, 2];
         challenge.extend((0..32).map(|i| 0xa0 + i as u8));
-        challenge.push(1);
-        let p = noise_prologue(1, &challenge, "laptop");
+        let p = noise_prologue(&[4, 0, 0, 0], &challenge, "laptop");
         let ei: [u8; 32] = core::array::from_fn(|i| 0x10 + i as u8);
         let er: [u8; 32] = core::array::from_fn(|i| 0x50 + i as u8);
         let (i, m1) = Initiator::start_fixed(&secret, &p, &ei).unwrap();
@@ -439,8 +441,8 @@ mod tests {
         assert_eq!(hex(&s2c), S2C);
     }
 
-    const M1: &str = "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff666395d57fa64bf22b1165e7a14a0fe68c";
-    const M2: &str = "392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1ca1d5a6c78144411055505b148ad2356f";
+    const M1: &str = "d89e3bad79437dbed9f843418304f460ff05c7fe81fe4a9577a804cb9367ff669dd66392a4794671d3ccb18cf6ff07a6";
+    const M2: &str = "392d174a38b3b1beafaf1fe824870841c5fa531bc6eafdb6402c124664488c1cdf7a1aadd90ecd84e1079a656076b305";
     const C2S: &str = "1500bb7c5ff2fee86bc8d9f087f3bc72720498ae926448";
     const S2C: &str = "19003b60d3786cbfe0dd592c851fc0f7b203b61aed763b24fed76e";
 }

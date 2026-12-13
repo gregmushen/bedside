@@ -174,6 +174,28 @@ impl<'c> State<'c> {
         self.auth_err = Some(why);
     }
 
+    /// The daemon speaks another protocol version: no automatic retries
+    /// (it will not change by itself); `r` tries again.
+    fn wrong_version(&mut self, e: &ConnError) {
+        self.conn = None;
+        self.reconnect_at_ns = 0;
+        self.backoff_ms = 0;
+        let name = self.host_name().into_owned();
+        self.set_status(format_args!("{name}: {e} (r retries)"));
+        // sampling here while no daemon answered: one does now, so stop
+        // and say which to upgrade
+        if self.local.take().is_some() {
+            self.have_data = false;
+        }
+        if !self.have_data {
+            self.info.set(b"");
+            self.dir.clear();
+        }
+        if let ConnError::Version { daemon } = e {
+            self.version_err = Some(*daemon);
+        }
+    }
+
     /// A retry after a lost or failed connection (the status line says so):
     /// keep saying it until data arrives, not a plain "loading…".
     fn is_retry(&self) -> bool {
@@ -183,6 +205,7 @@ impl<'c> State<'c> {
     /// Subscribe on a fresh connection.
     fn connected(&mut self, mut cn: Conn, retry: bool) {
         self.auth_err = None;
+        self.version_err = None;
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         self.last_frame_ns = sys::mono_ns();
@@ -206,13 +229,14 @@ impl<'c> State<'c> {
         self.conn = None;
         let retry = self.is_retry();
         let since = self.switch_state();
-        let (addr, token, enc) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone(), self.hosts[self.host_i].encrypt);
+        let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
         self.auth_err = None;
+        self.version_err = None;
         // found on the network, wants a token, has none: not connected
         if self.no_token.contains(&self.host_i) {
             return self.auth_failed("found on the network with no token; its fleet card says how to add one".into());
         }
-        match crate::auth::open(&addr, &token, enc, 3000) {
+        match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.start_prefill(since);
@@ -231,6 +255,7 @@ impl<'c> State<'c> {
                 self.end_prefill();
             }
             Err(ConnError::Auth(why)) => self.auth_failed(proto::why(&why)),
+            Err(e @ ConnError::Version { .. }) => self.wrong_version(&e),
             Err(_) => self.connect_failed(),
         }
     }
@@ -245,7 +270,7 @@ impl<'c> State<'c> {
         }
     }
 
-    fn start_local(&mut self) {
+    pub(super) fn start_local(&mut self) {
         if self.local.is_some() {
             return;
         }
@@ -341,8 +366,8 @@ impl<'c> State<'c> {
     }
 
     /// The history query's answer.
-    fn prefill_answer(&mut self, ty: u8, payload: &[u8]) {
-        if let Ok(f) = proto::decode_any(ty, payload) {
+    fn prefill_answer(&mut self, payload: &[u8]) {
+        if let Ok(f) = proto::decode_history(payload) {
             for i in 0..f.nb as usize {
                 let look = f.at(i);
                 let d = self.derive(&look);
@@ -392,8 +417,8 @@ impl<'c> State<'c> {
                 }
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::AGENTS => self.agents.on_agents(&p, self.look.opts().agent_days),
-                resp::RESULT | resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(ty, &p),
-                resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
+                resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(&p),
+                resp::COMPACT => self.on_result(&p),
                 // the history query failed: go on without it
                 resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
@@ -489,14 +514,14 @@ impl App<'_> {
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
-        let (addr, token, enc) =
-            (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone(), self.st.hosts[self.st.host_i].encrypt);
+        let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
         self.st.auth_err = None;
+        self.st.version_err = None;
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         std::thread::spawn(move || {
             // after a newer switch nobody listens: the connection is dropped
-            if tx.send(crate::auth::open(&addr, &token, enc, 3000)).is_ok()
+            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
                 && let Some(mut w) = wake
             {
                 let _ = io::Write::write(&mut w, b"c");
@@ -524,6 +549,7 @@ impl App<'_> {
                 self.st.start_prefill(op.since);
             }
             Err(ConnError::Auth(why)) => self.st.auth_failed(proto::why(&why)),
+            Err(e @ ConnError::Version { .. }) => self.st.wrong_version(&e),
             Err(_) => self.st.connect_failed(),
         }
         true

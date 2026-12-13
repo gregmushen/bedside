@@ -11,6 +11,13 @@ use crate::sys::LocalStream;
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
+/// The coding-agents request (`g`, [`usage::AgentsRequest`]) without
+/// ranges: per-day rows from `since` (0: none), `flags` (`AGENTS_*`), and
+/// the last `days` days as a period (0: none) with `AGENTS_PERIODS`.
+pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
+    usage::encode(b, &usage::AgentsRequest { since, flags, days, ..Default::default() });
+}
+
 /// A timeout of `n` milliseconds, as the client calls take it.
 pub fn ms(n: u64) -> Option<Duration> {
     Some(Duration::from_millis(n))
@@ -56,9 +63,32 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
     bedside_client::transport::connect(&a)
 }
 
-/// A connection to `addr` ([`connect`]), no handshake.
-pub fn open(addr: &str) -> io::Result<Conn> {
+/// A connection to `addr` ([`connect`]), before the handshake.
+pub fn open_raw(addr: &str) -> io::Result<Conn> {
     connect(addr).map(Conn::new)
+}
+
+/// A connection to `addr` ([`connect`]) after the hello every connection
+/// starts with, without a token (the local socket needs none): ready for
+/// requests. A daemon of another protocol version is an error that says
+/// which side to upgrade.
+pub fn open(addr: &str) -> io::Result<Conn> {
+    let cn = open_raw(addr)?;
+    bedside_client::auth::run(cn, bedside_client::auth::Handshake::with_key(None), ms(5000)).map_err(io::Error::from)
+}
+
+/// An error of [`open`] that says a daemon answered in another protocol
+/// version: one runs there, so this is not "no daemon".
+pub fn is_version_error(e: &io::Error) -> bool {
+    e.get_ref().and_then(|e| e.downcast_ref::<bedside_client::ConnError>()).is_some_and(|e| matches!(e, bedside_client::ConnError::Version { .. }))
+}
+
+#[cfg(test)]
+#[test]
+fn version_errors_are_told_from_absence() {
+    assert!(is_version_error(&io::Error::from(bedside_client::ConnError::Version { daemon: 3 })));
+    assert!(!is_version_error(&io::Error::from(bedside_client::ConnError::Closed)));
+    assert!(!is_version_error(&io::Error::from(io::ErrorKind::NotFound)));
 }
 
 /// `bedside connect --stdio`: carry the protocol between stdin/stdout and the

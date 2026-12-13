@@ -1,101 +1,79 @@
-//! Authentication for the TCP API (protocol version 2): per-client tokens
-//! and an HMAC-SHA256 challenge-response. See docs/PROTOCOL.md
-//! "Authentication".
+//! Authentication for the TCP API: per-client tokens that key an
+//! encrypted session. See docs/PROTOCOL.md, "Handshake" and "Encryption".
 //!
 //! - The daemon keeps one line per client in its tokens file
 //!   (`NAME SECRET`, the secret 64 hex digits = 256 bits), mode 0600.
-//! - A client asks for a challenge (`a`); the daemon answers `A` with its
-//!   mode and a fresh 32-byte nonce for this connection. The client answers
-//!   `h` with its name and `HMAC-SHA256(secret, nonce || "bedside-auth-v1")`;
-//!   the daemon checks it in constant time and answers `K`, or `E` and closes.
-//! - No secret crosses the wire, and a response is good for one nonce, so
+//! - Every connection starts with a hello (`a`, the protocol version);
+//!   the daemon answers `A` with its version, its mode and, when it
+//!   requires a token, a fresh 32-byte nonce for this connection. The
+//!   client answers `x`: its name and the first message of a Noise
+//!   handshake (`NNpsk0`) keyed by the token's secret, bound to the hello
+//!   and the challenge; the daemon answers `X`, and everything after it is
+//!   encrypted both ways.
+//! - No secret crosses the wire, and a handshake is good for one nonce, so
 //!   one seen on the network cannot be replayed on another connection.
-//! - The Unix socket never needs a token: its file mode limits it to the user.
+//! - The local socket never needs a token: its file mode limits it to the
+//!   user.
 //!
 //! This module is the daemon's half: the tokens file, the rate limiter and
 //! `bedside token`. The messages and token format are bedside-proto's
-//! (`bedside_proto::auth`), the client half and the HMAC bedside-client's
-//! (`bedside_client::auth`); both are re-exported here.
+//! (`bedside_proto::auth`), the client half and the sessions
+//! bedside-client's (`bedside_client::auth`, `bedside_client::secure`);
+//! both are re-exported here.
 use crate::sys::MetadataExt;
 use crate::{elog, sys};
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-// the messages, constants and token format: bedside-proto; the client half
-// and the HMAC: bedside-client (one implementation for bedside's own
-// clients and other programs)
+// the messages, constants and token format: bedside-proto; the client half:
+// bedside-client (one implementation for bedside's own clients and other
+// programs)
 use crate::proto::{Conn, ConnError};
+#[cfg(feature = "net")]
+pub use bedside_client::auth::fingerprint;
 use bedside_client::auth::read_private;
 pub use bedside_client::auth::{Handshake as ClientHs, KeyError};
-#[cfg(feature = "net")]
-pub use bedside_client::auth::{fingerprint, verify};
-// what only the tests (here and the daemon's) use
-#[cfg(all(test, feature = "net"))]
-pub use bedside_client::auth::{Done, Key, mac};
+#[cfg(all(any(test, fuzzing), feature = "net"))]
+pub use bedside_proto::auth::encode_key_exchange;
 pub use bedside_proto::auth::{
-    Encrypt, MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, caps, encode_challenge, encode_challenge_caps, err, hex, parse_hello, parse_response, req,
-    resp, unhex, valid_name,
+    MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hello_version, hex, req, resp, unhex, valid_name, version_error,
 };
-#[cfg(test)]
-pub use bedside_proto::auth::{MAC_LEN, encode_response, parse_challenge};
-#[cfg(all(any(test, fuzzing), feature = "encrypt"))]
-pub use bedside_proto::auth::{encode_hello, encode_key_exchange, parse_challenge_full};
-#[cfg(feature = "encrypt")]
+#[cfg(any(test, fuzzing))]
+pub use bedside_proto::auth::{encode_hello, parse_challenge};
+#[cfg(feature = "net")]
 pub use bedside_proto::auth::{noise_prologue, parse_key_exchange};
 
-/// The client handshake for a host's `token` setting ("" = none) and its
-/// `encrypt` setting.
-pub fn client_hs(token: &str, encrypt: Encrypt) -> Result<ClientHs, KeyError> {
+/// The client handshake for a host's `token` setting ("" = none).
+pub fn client_hs(token: &str) -> Result<ClientHs, KeyError> {
     if token.is_empty() {
-        return Ok(ClientHs::with_key(None).with_encrypt(encrypt));
+        return Ok(ClientHs::with_key(None));
     }
-    Ok(ClientHs::new(Some(&token.parse()?))?.with_encrypt(encrypt))
+    ClientHs::new(Some(&token.parse()?))
 }
 
-/// Connect to `addr` and, over TCP, authenticate with `token` ("" = none;
-/// see bedside_client::auth::TokenSpec), encrypted as `encrypt` says,
-/// within `timeout_ms`. The local socket needs no token (and its settings
-/// are not read).
-pub fn open(addr: &str, token: &str, encrypt: Encrypt, timeout_ms: u64) -> Result<Conn, ConnError> {
-    let cn = crate::proto::open(addr)?;
-    if !cn.stream().is_tcp() {
-        return Ok(cn);
-    }
-    let hs = client_hs(token, encrypt).map_err(|e| ConnError::Auth(e.into()))?;
+/// Connect to `addr` and run the handshake: over TCP with `token` ("" =
+/// none; see bedside_client::auth::TokenSpec), which sets up an encrypted
+/// session, within `timeout_ms`. The local socket needs no token (and the
+/// setting is not read there).
+pub fn open(addr: &str, token: &str, timeout_ms: u64) -> Result<Conn, ConnError> {
+    let cn = crate::proto::open_raw(addr)?;
+    let hs = if cn.stream().is_tcp() { client_hs(token).map_err(|e| ConnError::Auth(e.into()))? } else { ClientHs::with_key(None) };
     bedside_client::auth::run(cn, hs, crate::proto::ms(timeout_ms))
 }
 
 // ----------------------------------------------------------------- crypto
 
-// Without the `net` feature there is no TCP API and no remote host, so
-// nothing is ever authenticated: no MAC is computed and none verifies.
-
-#[cfg(not(feature = "net"))]
-pub fn verify(_secret: &Secret, _nonce: &Nonce, _tag: &[u8]) -> bool {
-    false
-}
-
 /// Short public fingerprint of a secret (for `token list`; not the secret).
+/// Without the `net` feature there is no TCP API, and no hash.
 #[cfg(not(feature = "net"))]
 pub fn fingerprint(_secret: &Secret) -> String {
     "-".into()
 }
 
-/// Fill `buf` from the OS random source (getentropy: Linux 3.17+/glibc
-/// 2.25+, macOS 10.12+; at most 256 bytes per call).
+/// Fill `buf` from the system's random source.
 pub fn random(buf: &mut [u8]) -> io::Result<()> {
-    #[cfg(windows)]
-    return if crate::win::random(buf) { Ok(()) } else { Err(io::Error::other("BCryptGenRandom failed")) };
-    #[cfg(unix)]
-    for chunk in buf.chunks_mut(256) {
-        // SAFETY: chunk is a valid writable buffer of chunk.len() <= 256 bytes.
-        if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    #[cfg(unix)]
-    Ok(())
+    getrandom::fill(buf).map_err(|e| io::Error::other(format!("no random bytes from the system: {e}")))
 }
 
 // ------------------------------------------------------------ tokens file
@@ -194,18 +172,6 @@ impl Tokens {
 
     pub fn len(&self) -> usize {
         self.list.len()
-    }
-
-    /// Check a response to `nonce`. An unknown name costs the same HMAC as
-    /// a known one, so timing does not reveal which names exist.
-    pub fn check(&self, name: &str, nonce: &Nonce, tag: &[u8]) -> bool {
-        match self.find(name) {
-            Some(s) => verify(s, nonce, tag),
-            None => {
-                let _ = verify(&[0u8; SECRET_LEN], nonce, tag);
-                false
-            }
-        }
     }
 }
 
@@ -446,18 +412,16 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-// the handshake and token checks need the HMAC (the `net` feature)
+// the token checks need the fingerprint and the handshake (the `net` feature)
 #[cfg(all(test, feature = "net"))]
 mod tests {
     use super::*;
-    use crate::proto;
     #[cfg(unix)]
     use bedside_client::auth::load_key;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     const S1: Secret = [7u8; 32];
-    const N1: Nonce = [1u8; 32];
 
     #[test]
     fn random_nonces_differ() {
@@ -543,19 +507,19 @@ mod tests {
         write_tokens(&p, &[Token { name: "a".into(), secret: S1, extra: String::new() }, Token { name: "b".into(), secret: s2, extra: String::new() }])
             .unwrap();
         let mut t = Tokens::load(&p).unwrap();
-        assert!(t.check("a", &N1, &mac(&S1, &N1)));
+        assert!(t.find("a") == Some(&S1));
         assert!(!t.refresh().unwrap(), "unchanged");
         token_cmd(&p, &["revoke".into(), "a".into()]).unwrap();
         assert!(t.refresh().unwrap());
-        assert!(!t.check("a", &N1, &mac(&S1, &N1)), "revoked");
-        assert!(t.check("b", &N1, &mac(&s2, &N1)));
+        assert!(t.find("a").is_none(), "revoked");
+        assert!(t.find("b") == Some(&s2));
         assert!(token_cmd(&p, &["revoke".into(), "a".into()]).is_err());
         set_mode(&p, 0o644);
         assert!(t.refresh().is_err());
-        assert!(!t.check("b", &N1, &mac(&s2, &N1)), "public file: nobody");
+        assert!(t.find("b").is_none(), "public file: nobody");
         set_mode(&p, 0o600);
         assert!(t.refresh().is_ok());
-        assert!(t.check("b", &N1, &mac(&s2, &N1)));
+        assert!(t.find("b") == Some(&s2));
         std::fs::remove_file(&p).unwrap();
         assert!(t.refresh().unwrap());
         assert_eq!(t.len(), 0);
@@ -628,123 +592,5 @@ mod tests {
             l.fail(ip, now + i as u64);
         }
         assert!(l.len() <= MAX_ENTRIES);
-    }
-
-    fn key() -> Key {
-        Key { name: "laptop".into(), secret: S1 }
-    }
-
-    fn challenge(mode: Mode, nonce: Option<&Nonce>) -> Vec<u8> {
-        let mut b = Vec::new();
-        encode_challenge(&mut b, mode, nonce);
-        b[5..].to_vec()
-    }
-
-    #[test]
-    fn client_handshake_steps() {
-        // required, with a key: h, then K
-        let mut hs = ClientHs::with_key(Some(key()));
-        let mut out = Vec::new();
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut out), Ok(None)));
-        assert_eq!(out[4], req::RESPONSE);
-        let (name, tag) = parse_response(&out[5..]).unwrap();
-        assert_eq!(name, "laptop");
-        assert!(verify(&S1, &N1, tag));
-        // live frames in between are ignored
-        assert!(matches!(hs.on_frame(b'L', b"", &mut Vec::new()), Ok(None)));
-        assert!(matches!(hs.on_frame(resp::OK, b"laptop", &mut Vec::new()), Ok(Some(Done::Authenticated))));
-        // rejected
-        let mut hs = ClientHs::with_key(Some(key()));
-        hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).unwrap();
-        assert!(hs.on_frame(proto::resp::ERR, b"AuthFailed", &mut Vec::new()).unwrap_err().to_string().contains("rejected"));
-        // no key: required fails
-        let mut hs = ClientHs::with_key(None);
-        assert!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).is_err());
-        // auth off: no h even with a key
-        let mut hs = ClientHs::with_key(Some(key()));
-        let mut out = Vec::new();
-        assert!(matches!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Ok(Some(Done::Open))));
-        assert!(out.is_empty());
-        // any error, before or after h, is a failure
-        let mut hs = ClientHs::with_key(Some(key()));
-        assert!(hs.on_frame(proto::resp::ERR, b"UnknownRequest", &mut Vec::new()).is_err());
-        let mut hs = ClientHs::with_key(Some(key()));
-        hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).unwrap();
-        assert!(hs.on_frame(proto::resp::ERR, b"Whatever", &mut Vec::new()).is_err());
-        // a malformed challenge
-        let mut hs = ClientHs::with_key(Some(key()));
-        assert!(hs.on_frame(resp::CHALLENGE, &[2, 1, 2], &mut Vec::new()).is_err());
-        assert!(hs.on_frame(resp::CHALLENGE, &[9], &mut Vec::new()).is_err());
-        // mode 1 (the former "optional") is not a mode
-        let mut one = challenge(Mode::Required, Some(&N1));
-        one[0] = 1;
-        assert!(ClientHs::with_key(Some(key())).on_frame(resp::CHALLENGE, &one, &mut Vec::new()).is_err());
-    }
-
-    #[test]
-    fn handshake_frames_round_trip() {
-        let mut b = Vec::new();
-        encode_response(&mut b, "gpu-box", &[3u8; 32]);
-        let (n, t) = parse_response(&b[5..]).unwrap();
-        assert_eq!((n, t), ("gpu-box", &[3u8; 32][..]));
-        assert!(parse_response(&b[5..b.len() - 1]).is_err());
-        let mut long = b[5..].to_vec();
-        long.push(0);
-        assert!(parse_response(&long).is_err(), "trailing bytes");
-        assert_eq!(parse_challenge(&challenge(Mode::Required, Some(&N1))).unwrap(), (Mode::Required, Some(N1)));
-        assert_eq!(parse_challenge(&[0]).unwrap(), (Mode::Off, None));
-        assert!(parse_challenge(&[]).is_err());
-        assert!(parse_challenge(&[1; 32]).is_err(), "short nonce");
-    }
-
-    /// Fuzz the handshake parsers (as the chunk fuzzers do): random and
-    /// mutated payloads never panic, and only well-formed ones parse.
-    #[test]
-    fn fuzz_handshake_parsers() {
-        let mut rng = crate::codec::Rng(0xA17E);
-        let mut good = Vec::new();
-        encode_response(&mut good, "laptop", &mac(&S1, &N1));
-        let good = good[5..].to_vec();
-        let goodc = challenge(Mode::Required, Some(&N1));
-        for i in 0..200_000u32 {
-            let base: &[u8] = if i % 3 == 0 {
-                &good
-            } else if i % 3 == 1 {
-                &goodc
-            } else {
-                &[]
-            };
-            let mut p: Vec<u8> = if base.is_empty() || rng.below(4) == 0 {
-                let n = rng.below(80) as usize;
-                (0..n).map(|_| rng.next() as u8).collect()
-            } else {
-                let mut p = base.to_vec();
-                for _ in 0..1 + rng.below(3) {
-                    match rng.below(3) {
-                        0 if !p.is_empty() => {
-                            let k = rng.below(p.len() as u64) as usize;
-                            p[k] = rng.next() as u8;
-                        }
-                        1 if !p.is_empty() => {
-                            let k = rng.below(p.len() as u64) as usize;
-                            p.truncate(k);
-                        }
-                        _ => p.push(rng.next() as u8),
-                    }
-                }
-                p
-            };
-            if let Ok((name, tag)) = parse_response(&p) {
-                assert_eq!(tag.len(), MAC_LEN);
-                assert_eq!(p.len(), 2 + name.len() + MAC_LEN);
-            }
-            if let Ok((m, n)) = parse_challenge(&p) {
-                assert_eq!(n.is_some(), m != Mode::Off);
-            }
-            let mut hs = ClientHs::with_key(Some(key()));
-            let ty = [resp::CHALLENGE, resp::OK, proto::resp::ERR, b'L'][rng.below(4) as usize];
-            let _ = hs.on_frame(ty, &p, &mut Vec::new());
-            p.clear();
-        }
     }
 }

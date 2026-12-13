@@ -1070,11 +1070,13 @@ impl Tracker {
     /// of jobs that ended at or after `since` (none when `since` is 0).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn write_json(&self, out: &mut String, since: i64) {
-        self.write_json_with_agents(out, since, &[]);
+        self.write_json_with_agents(out, since, &[], true);
     }
 
     /// Same as `write_json`, tagging live jobs matched to an agent session.
-    pub fn write_json_with_agents(&self, out: &mut String, since: i64, agents: &[AgentLink]) {
+    /// Without `details` (`[api] agent_details`) every job's agent-coord
+    /// agent (`as`) and repository (`repo`) are empty.
+    pub fn write_json_with_agents(&self, out: &mut String, since: i64, agents: &[AgentLink], details: bool) {
         let now = sys::now();
         out.push_str("{\"live\":[");
         for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
@@ -1082,12 +1084,20 @@ impl Tracker {
                 out.push(',');
             }
             let al = agents.iter().find(|a| !a.lease.is_empty() && a.lease == j.lease.id);
-            live_json_with_agent(out, j, now, al);
+            live_json_with_agent(out, j, now, al, details);
         }
         out.push_str("],\"done\":[");
         // from memory; only a request reaching back past 25 h reads the files
-        if since > 0 && !self.recent.write(since, out) {
-            append_summaries(&self.files.dir, since, out);
+        if since > 0 {
+            let mut done = String::new();
+            if !self.recent.write(since, &mut done) {
+                append_summaries(&self.files.dir, since, &mut done);
+            }
+            if details {
+                out.push_str(&done);
+            } else {
+                withhold_agent(&done, out);
+            }
         }
         // agent-coord is optional: say whether its state file exists
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
@@ -1098,7 +1108,7 @@ impl Tracker {
     /// place of every finished one, their totals by label since `since`
     /// (`groups`), and `oldest`, the end of the oldest finished job kept
     /// when the files keep less than asked.
-    pub fn write_groups_json(&mut self, out: &mut String, since: i64, agents: &[AgentLink]) {
+    pub fn write_groups_json(&mut self, out: &mut String, since: i64, agents: &[AgentLink], details: bool) {
         let now = sys::now();
         out.push_str("{\"live\":[");
         for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
@@ -1106,7 +1116,7 @@ impl Tracker {
                 out.push(',');
             }
             let al = agents.iter().find(|a| !a.lease.is_empty() && a.lease == j.lease.id);
-            live_json_with_agent(out, j, now, al);
+            live_json_with_agent(out, j, now, al, details);
         }
         let _ = write!(out, "],\"from\":{since}");
         let fresh = matches!(&self.groups_cache, Some((s, at, _)) if (s - since).abs() < 300 && now - at < 60);
@@ -1615,7 +1625,9 @@ fn cores_p95(j: &Job) -> f64 {
     j.cores_max
 }
 
-fn common_json(b: &mut String, j: &Job, now: i64) {
+/// `details`: the agent-coord agent (`as`) and repository (`repo`), else
+/// both empty.
+fn common_json(b: &mut String, j: &Job, now: i64, details: bool) {
     b.push_str("{\"v\":1,\"lease\":");
     json::write_str(b, &j.lease.id);
     b.push_str(",\"unit\":");
@@ -1623,9 +1635,9 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     b.push_str(",\"label\":");
     json::write_str(b, &j.lease.label);
     b.push_str(",\"as\":");
-    json::write_str(b, &j.lease.agent);
+    json::write_str(b, if details { &j.lease.agent } else { "" });
     b.push_str(",\"repo\":");
-    json::write_str(b, &j.lease.repo);
+    json::write_str(b, if details { &j.lease.repo } else { "" });
     b.push_str(",\"locks\":");
     json::write_str(b, &j.lease.locks);
     kv(b, "start", format_args!("{}", j.start));
@@ -1678,18 +1690,18 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
 }
 
 fn summary_json(b: &mut String, j: &Job, now: i64) {
-    common_json(b, j, now);
+    common_json(b, j, now, true);
     kv(b, "end", format_args!("{now}"));
     b.push('}');
 }
 
 #[cfg(test)]
 fn live_json(b: &mut String, j: &Job, now: i64) {
-    live_json_with_agent(b, j, now, None);
+    live_json_with_agent(b, j, now, None, true);
 }
 
-fn live_json_with_agent(b: &mut String, j: &Job, now: i64, agent: Option<&AgentLink>) {
-    common_json(b, j, now);
+fn live_json_with_agent(b: &mut String, j: &Job, now: i64, agent: Option<&AgentLink>, details: bool) {
+    common_json(b, j, now, details);
     if let Some(a) = agent {
         if !a.kind.is_empty() {
             b.push_str(",\"agent_kind\":");
@@ -1868,6 +1880,36 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
         first = false;
         out.push_str(line);
     });
+}
+
+/// Finished jobs' summaries (`common_json` objects, comma-separated) with
+/// the values of `as` and `repo` emptied. A quote outside a JSON string is
+/// never escaped, so `,"as":"` matches only the key itself, and the first
+/// one is the summary's own (its nested objects come later).
+fn withhold_agent(summaries: &str, out: &mut String) {
+    let mut rest = summaries;
+    while !rest.is_empty() {
+        let mut cut = None;
+        for key in [",\"as\":\"", ",\"repo\":\""] {
+            if let Some(at) = rest.find(key).map(|i| i + key.len())
+                && cut.is_none_or(|c: usize| at < c)
+            {
+                cut = Some(at);
+            }
+        }
+        let Some(at) = cut else {
+            out.push_str(rest);
+            return;
+        };
+        out.push_str(&rest[..at]);
+        // skip the string's contents up to its closing quote
+        let s = &rest.as_bytes()[at..];
+        let mut i = 0;
+        while i < s.len() && s[i] != b'"' {
+            i += if s[i] == b'\\' { 2 } else { 1 };
+        }
+        rest = &rest[(at + i).min(rest.len())..];
+    }
 }
 
 /// Most labels a `groups` answer lists (the most energy first).
@@ -2234,6 +2276,47 @@ mod tests {
         j.last[s::CPU] = 150;
         live_json(&mut live, &j, 1100);
         assert!(live.contains(r#","now":{"cpu":1.5},"spark":[null,"#));
+    }
+
+    /// The safe view (`[api] agent_details`): a job's agent-coord agent
+    /// and repository are empty, live and finished; its label stays.
+    #[test]
+    fn agent_and_repo_are_withheld_without_details() {
+        let tmp = TmpDir::new("jobsdetails");
+        let mut cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        crate::config::finish(&mut cfg);
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        let lease = |id: &str| Lease { id: id.into(), label: "build \"as\":\"x".into(), agent: "wt-7".into(), repo: "me/secret".into(), ..Default::default() };
+        let done = Job::new(lease("L1"), "agent-coord-L1-1.scope", now - 100);
+        let mut line = String::new();
+        summary_json(&mut line, &done, now - 10);
+        t.recent.push(now - 10, line.clone());
+        t.recent.push(now - 5, line);
+        let mut live = Job::new(lease("L2"), "agent-coord-L2-1.scope", now - 50);
+        live.alive = true;
+        t.jobs.push(live);
+        for groups in [false, true] {
+            let (mut full, mut safe) = (String::new(), String::new());
+            if groups {
+                t.write_groups_json(&mut full, now - 3600, &[], true);
+                t.write_groups_json(&mut safe, now - 3600, &[], false);
+            } else {
+                t.write_json_with_agents(&mut full, now - 3600, &[], true);
+                t.write_json_with_agents(&mut safe, now - 3600, &[], false);
+            }
+            assert!(full.contains("wt-7") && full.contains("me/secret"), "{full}");
+            assert!(!safe.contains("wt-7") && !safe.contains("me/secret"), "{safe}");
+            let v = crate::json::parse(&safe).unwrap();
+            let jobs: Vec<&crate::json::Value> = ["live", "done"].iter().filter_map(|k| v.get(k)?.as_arr()).flatten().collect();
+            assert_eq!(jobs.len(), if groups { 1 } else { 3 }, "{safe}");
+            for j in jobs {
+                assert_eq!((j.str_of("label"), j.str_of("as"), j.str_of("repo")), ("build \"as\":\"x", "", ""));
+            }
+        }
+        let mut out = String::new();
+        withhold_agent(r#"{"as":"a\\","repo":"r\"x","k":1},{"label":"l","as":"","repo":"r"}"#, &mut out);
+        assert_eq!(out, r#"{"as":"a\\","repo":"","k":1},{"label":"l","as":"","repo":""}"#, "a leading key is not a summary's");
     }
 
     /// Totals by label: summed per label (the most energy first), the

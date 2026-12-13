@@ -130,7 +130,6 @@ socket = "/run/user/1000/bedside.sock"   # default: $XDG_RUNTIME_DIR/bedside.soc
 listen = ["100.64.0.1:7777"]  # TCP listeners (none by default); retried every 30 s until they bind
 auth = "required"             # "required" or "off"; see below
 tokens = "~/.config/bedside/tokens"      # client tokens (bedside token add NAME), mode 0600
-encrypt = "on"                # TCP encryption (encrypt feature): "on", "required" or "off"
 proc_args = "auto"            # process command lines: "auto", "local", "all" or "none"
 proc_env = "auto"             # environment variables a listening request names: the same values
 agent_details = "auto"        # agent session ids, repos, paths and titles: the same values
@@ -142,32 +141,33 @@ agent_details = "auto"        # agent session ids, repos, paths and titles: the 
 | `listen` | none | Addresses the read-only TCP API listens on (port 7777 by convention). Each is retried every 30 s until it binds |
 | `auth` | unset | `"required"`: TCP clients must hold a token. `"off"`: no tokens. Unset: required when the tokens file exists; without one, a listener reachable from the network stops the daemon with a config error and a loopback-only one runs with a warning. Anything else is an error |
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
-| `encrypt` | `"on"` | Encrypted TCP connections, keyed by the tokens (builds with the `encrypt` feature; docs/SECURITY.md, "Encryption"). `"on"`: clients that ask for it are encrypted, others are served plain. `"required"`: only encrypted clients. `"off"`: none. Encryption needs `auth = "required"`: the default is inert without it, and in a build without the feature, with no warning; written out, `"on"` or `"required"` with auth off stops the daemon, `"on"` in a build without the feature is a warning and stays off, and `"required"` there stops the daemon |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
-| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert); the others get kinds, models and totals. See the table below |
+| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert), and the agent-coord agent and repository of each job (the jobs view and finished-job alerts; the job's label is always sent); the others get kinds, models and totals. See the table below |
 
 Who gets the details under each value of `proc_args`, `proc_env` and
 `agent_details` (each is set on its own). A local client is one of the
 local socket or named pipe, `bedside connect --stdio` included (SSH
-authenticates and encrypts that hop). A TCP client is *encrypted* when
-it authenticated with a token over an encrypted session (`encrypt`;
-docs/SECURITY.md, "Encryption"); what counts is the session the
-connection actually set up, so a plain client of an `encrypt = "on"`
-daemon is not. Any other value is a config error.
+authenticates and encrypts that hop). A TCP client with a token is
+always on an encrypted session (docs/SECURITY.md, "Encryption"). Any
+other value is a config error.
 
-| Value | Local | TCP, token, encrypted | TCP, token, plain | TCP, `auth = "off"` |
-|---|---|---|---|---|
-| `"auto"` (default) | yes | yes | no | no |
-| `"local"` | yes | no | no | no |
-| `"all"` | yes | yes | yes | yes; `proc_env`: no |
-| `"none"` | no | no | no | no |
+| Value | Local | TCP, token (encrypted) | TCP, `auth = "off"` |
+|---|---|---|---|
+| `"auto"` (default) | yes | yes | no |
+| `"local"` | yes | no | no |
+| `"all"` | yes | yes | yes; `proc_env`: no |
+| `"none"` | no | no | no |
 
-`"all"` is the owner's explicit choice to send the details in the clear;
-even then environment variables, which hold secrets more often than
-command lines, never go to a client that did not authenticate. A build
-without the `encrypt` feature has no encrypted sessions, so under
-`"auto"` every TCP client gets the safe view.
+`"all"` is the owner's explicit choice to send the details in the clear
+to clients of `auth = "off"`; even then environment variables, which hold
+secrets more often than command lines, never go to a client that did not
+authenticate.
+
+`encrypt`, the setting of bedside 0.3, was removed in 0.4.0: a TCP
+connection with a token is always encrypted, one without never is. A
+config with `encrypt` (here or on a host) does not load; delete the
+line.
 
 ## `[hosts]`
 
@@ -178,18 +178,13 @@ An address without a port gets 7777; a path is a Unix socket.
 [hosts]
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
-lab = { addr = "lab.lan:7777", token = "file:~/.config/bedside/keys/lab", encrypt = "required" }
 ```
 
 `token` is `"file:PATH"` (a file holding `NAME SECRET`, readable only by
-you) or `"env:VAR"`. `encrypt` (builds with the `encrypt` feature;
-docs/SECURITY.md, "Encryption") is `"on"` (the default: encrypt where
-the daemon offers it, else the plain token handshake), `"required"`
-(refuse a daemon that does not offer it; the only setting that protects
-against an impostor daemon) or `"off"`; it needs a token, and without
-one (or the feature) the default does nothing. `--host ADDRESS` and
-hosts found on the network use the default too. The
-collector uses a host's `[hosts]` setting. An entry that is this machine is skipped. See
+you) or `"env:VAR"`. A host with a token is read over an encrypted
+session, and refused if its daemon asks for no token (it would serve the
+token's holder in the clear). The collector uses a host's `[hosts]`
+setting. An entry that is this machine is skipped. See
 docs/FLEET.md and docs/SECURITY.md.
 
 ## `[cache]`

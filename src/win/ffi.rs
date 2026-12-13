@@ -537,12 +537,6 @@ pub const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
 pub const UDP_TABLE_OWNER_PID: u32 = 1;
 pub const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
-#[link(name = "bcrypt")]
-unsafe extern "system" {
-    pub fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, n: u32, flags: u32) -> i32;
-}
-pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-
 #[link(name = "ws2_32")]
 unsafe extern "system" {
     pub fn WSAStartup(ver: u16, data: *mut u8) -> i32;
