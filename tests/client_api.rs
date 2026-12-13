@@ -62,6 +62,21 @@ fn start_daemon(dir: &Path) -> Daemon {
     d
 }
 
+/// A port that was free a moment ago, for a daemon's `[api] listen`. The
+/// probe's socket can outlive this call: macOS has no SOCK_CLOEXEC, so a
+/// child another test thread spawns between the probe's socket() and its
+/// close-on-exec flag inherits the socket and holds the port while it runs
+/// (#209). [`listening`] says whether the daemon got it.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Whether the daemon in `dir`, already answering on its local socket (so
+/// past binding its TCP ports), took every port it was given.
+fn listening(dir: &Path) -> bool {
+    !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on")
+}
+
 fn sock(dir: &Path) -> String {
     dir.join("sock").to_str().unwrap().to_string()
 }
@@ -325,12 +340,21 @@ fn storage_settings_over_the_socket_not_tcp() {
     use std::io::{Read, Write};
     let s = scratch("storage");
     let file = s.0.join("config.toml");
-    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    if cfg!(feature = "net") {
-        std::fs::write(&file, format!("# scratch\nagents = false\njobs = false\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
-    }
-    let before = std::fs::read_to_string(&file).unwrap();
-    let _d = start_daemon(&s.0);
+    // a port the daemon could not take (see free_port): another
+    let mut tries = 0;
+    let (port, before, _d) = loop {
+        let port = free_port();
+        if cfg!(feature = "net") {
+            std::fs::write(&file, format!("# scratch\nagents = false\njobs = false\n[api]\nlisten = [\"127.0.0.1:{port}\"]\nauth = \"off\"\n")).unwrap();
+        }
+        let before = std::fs::read_to_string(&file).unwrap();
+        let d = start_daemon(&s.0);
+        if listening(&s.0) {
+            break (port, before, d);
+        }
+        tries += 1;
+        assert!(tries < 10, "no free port in 10 tries: {}", std::fs::read_to_string(s.0.join("daemon.log")).unwrap_or_default());
+    };
     let mut c = Client::open(&sock(&s.0), None).unwrap();
     let info = c.info().unwrap();
     if !cfg!(feature = "storage") {
