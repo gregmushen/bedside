@@ -382,8 +382,9 @@ impl std::error::Error for Malformed {}
 struct Fields<'a>(Vec<(&'a str, &'a str)>);
 
 impl<'a> Fields<'a> {
+    /// The last of a key's values, as the alerts parser takes it.
     fn get(&self, key: &str) -> Option<&'a str> {
-        self.0.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+        self.0.iter().rev().find(|(k, _)| *k == key).map(|(_, v)| *v)
     }
 
     /// A text field: None when absent or empty.
@@ -509,6 +510,12 @@ pub struct Frame {
     pub events: Vec<Event>,
     /// the lines that did not read, in order: for the client to log
     pub malformed: Vec<Malformed>,
+    /// what [`parse_bounded`] did not keep: the events past its bound
+    /// (each counted as one, a [`EventKind::Resync`] as the events it
+    /// stood for), so that a client owes them as one resync
+    pub dropped: u64,
+    /// the malformed lines past [`parse_bounded`]'s bound
+    pub malformed_dropped: u64,
 }
 
 /// Parse a `H` payload: the header `t=<unix ms>`, then one event a line
@@ -516,14 +523,26 @@ pub struct Frame {
 /// UTF-8 or does not start with the header; a line that does not read is
 /// kept in [`Frame::malformed`], and the others still count.
 pub fn parse(payload: &[u8]) -> Result<Frame, Corrupt> {
+    parse_bounded(payload, usize::MAX, usize::MAX)
+}
+
+/// [`parse`], keeping at most `max_events` events and `max_malformed`
+/// malformed lines: the rest are counted ([`Frame::dropped`],
+/// [`Frame::malformed_dropped`]) but not held, so a large frame costs a
+/// client no more memory than the bounds.
+pub fn parse_bounded(payload: &[u8], max_events: usize, max_malformed: usize) -> Result<Frame, Corrupt> {
     let text = std::str::from_utf8(payload).map_err(|_| Corrupt)?;
     let mut lines = text.lines();
     let t_ms = lines.next().and_then(|l| l.strip_prefix("t=")).and_then(|t| t.trim().parse().ok()).ok_or(Corrupt)?;
     let mut out = Frame { t_ms, ..Frame::default() };
     for line in lines.filter(|l| !l.is_empty()) {
-        match parse_line(line) {
+        let line = line.trim_end_matches('\r');
+        match parse_fields(line) {
+            Ok(EventKind::Resync { dropped }) if out.events.len() >= max_events => out.dropped = out.dropped.saturating_add(dropped),
+            Ok(_) if out.events.len() >= max_events => out.dropped = out.dropped.saturating_add(1),
             Ok(kind) => out.events.push(Event { t_ms, kind }),
-            Err(m) => out.malformed.push(m),
+            Err(_) if out.malformed.len() >= max_malformed => out.malformed_dropped += 1,
+            Err(why) => out.malformed.push(Malformed::new(line, why)),
         }
     }
     Ok(out)
@@ -676,6 +695,22 @@ mod tests {
         let mut s = String::new();
         write_line(&mut s, &EventKind::AgentWaiting(agent(false)));
         assert!(!s.contains("session=") && !s.contains("cwd=") && !s.contains("details"), "{s}");
+    }
+
+    #[test]
+    fn bounded_parse_counts_what_it_does_not_keep() {
+        let mut text = String::from("t=1\n");
+        for _ in 0..5 {
+            text.push_str("x\nev=job.started\tlabel=a\n");
+        }
+        text.push_str("ev=resync\tdropped=7\n");
+        let f = parse_bounded(text.as_bytes(), 2, 1).unwrap();
+        assert_eq!((f.events.len(), f.dropped, f.malformed.len(), f.malformed_dropped), (2, 3 + 7, 1, 4));
+        let all = parse(text.as_bytes()).unwrap();
+        assert_eq!((all.events.len(), all.dropped, all.malformed.len()), (6, 0, 5));
+        // a repeated key: the last counts, in the check as in the alert
+        assert_eq!(parse_line("ev=alert.fired\tstate=active\tsince=1\tsince=oops").map_err(|m| m.why), Err("bad since"));
+        assert!(parse_line("ev=alert.fired\tstate=active\tsince=oops\tsince=1").is_ok());
     }
 
     #[test]

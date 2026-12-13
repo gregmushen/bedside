@@ -210,7 +210,9 @@ impl FakeDaemon {
     /// The payload is checked as a daemon checks it, with the same
     /// decoders ([`proto::check_request`]): a request a daemon would refuse
     /// (a payload that is not the request's fields, a query out of range,
-    /// a type no daemon knows) is answered with the `E` a daemon sends, and
+    /// a type no daemon knows) is answered with the `E` a daemon sends (one
+    /// over [`proto::MAX_REQUEST`] by closing the connection, as a daemon
+    /// does), and
     /// returned as an `InvalidData` error whose inner error is a
     /// [`RejectedRequest`], so a test of a client that sends a malformed
     /// request fails here rather than against a real daemon.
@@ -236,6 +238,13 @@ impl FakeDaemon {
     /// [`FakeDaemon::request`], waiting up to `timeout` (None: no limit).
     pub fn request_timeout(&mut self, timeout: Option<Duration>) -> io::Result<(u8, Vec<u8>)> {
         let (ty, payload) = self.raw_request_timeout(timeout)?;
+        // a daemon reads no request over MAX_REQUEST: it closes the
+        // connection
+        if 1 + payload.len() > proto::MAX_REQUEST as usize {
+            self.close()?;
+            let error = proto::err::TOO_LARGE;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload, error }));
+        }
         if let Err(error) = proto::check_request(ty, &payload) {
             self.error(error)?;
             return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload, error }));
@@ -304,7 +313,9 @@ pub struct RejectedRequest {
     /// its payload
     pub payload: Vec<u8>,
     /// the error a daemon answers it with ([`proto::err`]), which the fake
-    /// daemon sent
+    /// daemon sent; [`proto::err::TOO_LARGE`] for a request over
+    /// [`proto::MAX_REQUEST`], which a daemon answers by closing the
+    /// connection (and so did the fake daemon)
     pub error: &'static str,
 }
 
@@ -408,6 +419,16 @@ mod tests {
         assert!(matches!(c.request(&twice, resp::JOBS), Err(ConnError::Server(crate::ServerError::Corrupt))));
         let e = h.join().unwrap().unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // over MAX_REQUEST: the connection is closed, as a daemon does
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut big = Vec::new();
+        proto::frame(&mut big, req::INFO, &vec![0; proto::MAX_REQUEST as usize]);
+        let h = std::thread::spawn(move || c.conn().send(&big).map(|_| c));
+        let e = d.request().unwrap_err();
+        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+        assert_eq!(r.error, proto::err::TOO_LARGE);
+        let mut c = h.join().unwrap().unwrap();
+        assert!(c.info().unwrap_err().is_closed());
         // raw_request takes it as it is
         let (mut c, mut d) = FakeDaemon::pair().unwrap();
         c.conn().send(&b).unwrap();

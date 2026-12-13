@@ -342,15 +342,8 @@ fn event_lines(p: &[u8]) -> usize {
 /// The events a dropped `H` payload stood for: one each, and what each
 /// resync in it counted.
 fn lost_in(p: &[u8]) -> u64 {
-    match proto::events::parse(p) {
-        Ok(f) => f
-            .events
-            .iter()
-            .map(|e| match e.kind {
-                EventKind::Resync { dropped } => dropped,
-                _ => 1,
-            })
-            .sum(),
+    match proto::events::parse_bounded(p, 0, 0) {
+        Ok(f) => f.dropped,
         Err(_) => event_lines(p) as u64,
     }
 }
@@ -1090,11 +1083,12 @@ impl Subscription {
     /// Keep the events of a `H` payload; past [`MAX_EVENTS`] those waiting
     /// are dropped for one [`EventKind::Resync`].
     fn keep_events(&mut self, payload: &[u8]) {
-        let (t_ms, mut new, bad) = match proto::events::parse(payload) {
-            Ok(f) => (f.t_ms, f.events, f.malformed),
+        // (what is past the bounds is counted, not held)
+        let (t_ms, mut new, bad, past) = match proto::events::parse_bounded(payload, MAX_EVENTS, MAX_MALFORMED) {
+            Ok(f) => (f.t_ms, f.events, f.malformed, f.dropped),
             Err(_) => {
                 let first = String::from_utf8_lossy(payload.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
-                (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")])
+                (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")], 0)
             }
         };
         for m in bad {
@@ -1103,7 +1097,7 @@ impl Subscription {
             }
             self.malformed.push_back(m);
         }
-        let mut lost = std::mem::take(&mut self.pend.events_lost);
+        let mut lost = std::mem::take(&mut self.pend.events_lost).saturating_add(past);
         if self.events.len() + new.len() + usize::from(lost > 0) > MAX_EVENTS {
             for e in self.events.drain(..).chain(new.drain(..)) {
                 lost += match e.kind {
