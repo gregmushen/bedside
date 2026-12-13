@@ -515,10 +515,23 @@ impl Client {
     /// ```
     pub fn over_command(cmd: std::process::Command) -> Result<Client, ConnError> {
         let s = transport::ChildStream::spawn(cmd).map_err(error::spawn_failed)?;
+        Client::over_child(s)
+    }
+
+    /// [`Client::over_command`] on a child started: send the hello.
+    fn over_child(s: transport::ChildStream) -> Result<Client, ConnError> {
         let mut conn = Conn::new(transport::Stream::Child(s));
         let mut b = Vec::with_capacity(9);
         proto::auth::encode_hello(&mut b);
-        conn.send_req(&b)?;
+        // a command that ended (or closed its input) before the hello was
+        // written shows on the first request, as when it ends a moment later:
+        // its write fails the same way, and its read finds the end
+        match conn.send_req(&b) {
+            Err(ConnError::Exited(_)) => {}
+            Err(ConnError::Io(e))
+                if matches!(e.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+            r => r?,
+        }
         let mut c = Client::from_conn(conn);
         c.pend.hello = true;
         Ok(c)
@@ -1788,24 +1801,27 @@ mod tests {
     fn a_child_that_exits_shows_its_status() {
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
-        // a child that is gone before the hello is written ends that
-        // (over_command), else the first request (#197)
-        let e = match Client::over_command(cmd) {
-            Ok(mut c) => c.info().err().unwrap(),
-            Err(e) => e,
-        };
+        let mut c = Client::over_command(cmd).unwrap();
+        let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         assert_eq!(e.to_string(), "the connection command ended (exit status: 127)");
+        // also when it ended before the hello was written (the shell is
+        // quick): over_command does not fail, the first request does (#197)
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exit 127"]);
+        let child = transport::ChildStream::spawn(cmd).unwrap();
+        while child.try_wait().unwrap().is_none() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut c = Client::over_child(child).unwrap();
+        let e = c.info().err().unwrap();
+        assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         // also when the request is written after the child is gone
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "exit 127"]);
-        let e = match Client::over_command(cmd) {
-            Ok(mut c) => {
-                std::thread::sleep(Duration::from_millis(100));
-                c.info().err().unwrap()
-            }
-            Err(e) => e,
-        };
+        let mut c = Client::over_command(cmd).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let e = c.info().err().unwrap();
         assert!(matches!(&e, ConnError::Exited(st) if st.code() == Some(127)), "{e:?}");
         // a child still running is not Exited: it closed its output but
         // lives on (Closed; on Linux the socket closed with our request
@@ -1818,6 +1834,14 @@ mod tests {
         let reset = |e: &std::io::Error| matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe);
         assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
         assert!(t0.elapsed() < Duration::from_secs(2));
+        // and when it had closed them before the hello was written
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec >&- <&-; sleep 5"]);
+        let child = transport::ChildStream::spawn(cmd).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let mut c = Client::over_child(child).unwrap();
+        let e = c.info().err().unwrap();
+        assert!(matches!(&e, ConnError::Closed) || matches!(&e, ConnError::Io(io) if reset(io)), "{e:?}");
     }
 
     fn text_answer(out: &mut Vec<u8>, ty: u8, text: &[u8]) {
