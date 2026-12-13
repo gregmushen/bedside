@@ -708,6 +708,39 @@ pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
     (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle))
 }
 
+/// The Raspberry Pi's sensors (rpi4-hermes: cpu_thermal temp1_input 36511,
+/// V3D gpu_stats, rpi_volt in0_lcrit_alarm 0) as its daemon lists them: the
+/// under-voltage row fits the narrowest box column with its whole label
+/// (it used to read "Under-voltage (Pi fir 0").
+#[test]
+fn pi_under_voltage_reads_no_now_or_ago() {
+    let cfg = Config::default();
+    for (alarm, age, want) in [(false, None, "no"), (true, Some(0), "now"), (false, Some(720), "12m ago")] {
+        let mut st = fake_state(&cfg, false);
+        st.info.set(b"host=rpi4-hermes\nos=linux\ncpu=Cortex-A72\ncores=4\nboard=Raspberry Pi 4 Model B Rev 1.2\ngpu.v0=V3D\ngpu_series.v0=broadcom,v0.u,,,,\nboot=1700000000\nif.wlan0=wifi\nsensors=1\n");
+        // the cpu box and the sensors box, as on a small terminal
+        for b in [BOX_MEM, BOX_DISKS, BOX_NET, BOX_POWER, BOX_PROCS] {
+            st.panel_show[b] = Some(false);
+        }
+        st.panel_show[BOX_SENSORS] = Some(true);
+        let mut b = String::from("t=1000\n\n");
+        crate::sensors::write_row(&mut b, "cpu", "cpu_thermal temp1", "C", Some(36.511), None);
+        crate::sensors::write_row(&mut b, "gpu", "V3D busy", "%", Some(0.0), Some(100.0));
+        crate::sensors::write_under_voltage(&mut b, alarm, age);
+        st.pv.on_sensors(b.as_bytes());
+        let mut s = Screen::default();
+        for (w, h) in [(80, 24), (100, 30), (120, 40), (160, 50)] {
+            s.resize(w, h);
+            s.clear();
+            st.draw(&mut s);
+            let row = (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).find(|l| l.contains("Under-voltage"));
+            let row = row.unwrap_or_else(|| panic!("no under-voltage row at {w}x{h}"));
+            let after = row.split("Under-voltage").nth(1).unwrap();
+            assert!(after.trim_start().starts_with(want), "{w}x{h}: {row:?}");
+        }
+    }
+}
+
 fn dummy_conn() -> Conn {
     let (a, _b) = LocalStream::pair().unwrap();
     Conn::new(Stream::Local(a))
