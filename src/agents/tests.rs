@@ -2778,3 +2778,16 @@ fn counted_usage_reaches_the_change_journal() {
     assert_eq!(tr.usage.values().map(|r| r.reqs).sum::<u64>(), 3);
     assert_eq!(j.borrow().since(&c).unwrap()[Store::Agents as usize], now - 7200);
 }
+
+/// A smaller cost correction that comes off earlier buckets reaches the
+/// change journal from the earliest bucket it changed.
+#[test]
+fn a_cost_taken_back_from_earlier_buckets_reaches_the_journal() {
+    let mut usage: BTreeMap<BucketKey, DayRow> = BTreeMap::new();
+    let key = |b: i64| (b, Kind::Claude, "m".to_string(), "/r".to_string());
+    let cost = |c: f64| DayRow { u: parse::Usage { cost: Some(c), ..Default::default() }, ..Default::default() };
+    usage.insert(key(0), cost(5.0));
+    usage.insert(key(900), cost(1.0));
+    assert_eq!(take_back_cost(&mut usage, 900, "m", "/r", 3.0), Some(0));
+    assert_eq!(take_back_cost(&mut usage, 900, "x", "/r", 3.0), None);
+}

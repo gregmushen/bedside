@@ -162,7 +162,12 @@ impl Journal {
             self.rewrite();
             return;
         }
-        let Some(p) = self.path.as_ref().filter(|_| !self.failed) else { return };
+        if self.failed {
+            // the file still names the old id: it must go first
+            self.drop_file();
+            return;
+        }
+        let Some(p) = self.path.as_ref() else { return };
         let r = sys::open_append(p).and_then(|mut f| {
             f.write_all(text.as_bytes())?;
             sys::fsync(&f)
@@ -192,11 +197,24 @@ impl Journal {
 
     /// The file could not be written: go on in memory under a new id, so
     /// that no cursor handed out from now on is taken for one of the file's
-    /// after a restart (whose lines would miss these).
+    /// after a restart (whose lines would miss these), and remove the file,
+    /// so that no cursor handed out before is either: the next start begins
+    /// a new journal (every cursor syncs in full once). A removal that
+    /// fails too is tried again at each later write into the past.
     fn fail(&mut self, e: &io::Error) {
         elog!("{}: {e}; the change journal is kept in memory until the daemon restarts", self.path.as_ref().map_or(String::new(), |p| p.display().to_string()));
         self.failed = true;
         self.id = new_id();
+        self.drop_file();
+    }
+
+    fn drop_file(&mut self) {
+        let Some(p) = &self.path else { return };
+        match std::fs::remove_file(p) {
+            Ok(()) => self.path = None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.path = None,
+            Err(e) => elog!("{}: {e}; cannot remove it either (retried at the next change)", p.display()),
+        }
     }
 
     /// A cursor for what has been written up to now.
@@ -442,6 +460,28 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             fuzz_input(&path, T);
         }
+    }
+
+    /// A journal that cannot be written goes on in memory under a new id
+    /// and removes its file: no cursor, from before or after, is followed
+    /// after a restart.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_cannot_be_written_is_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TmpDir::new("changes-fail");
+        let path = dir.0.join(FILE);
+        let mut j = Journal::open(Some(path.clone()), T);
+        let before = j.cursor();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        j.note(Store::Agents, T - 600, T - 600, T);
+        assert!(j.failed && !path.exists(), "removed");
+        let after = j.cursor();
+        assert_eq!(j.since(&after).unwrap(), [T, T, T], "followed while it runs");
+        assert_eq!(j.since(&before), None, "another id now");
+        drop(j);
+        let j = Journal::open(Some(path), T + 10);
+        assert_eq!((j.since(&before), j.since(&after)), (None, None));
     }
 
     #[test]

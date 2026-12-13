@@ -1346,7 +1346,10 @@ impl Tracker {
                         let row = self.usage.entry((bucket_of(ts), Kind::Claude, model, repo.clone())).or_default();
                         row.u.cost = Some(row.u.cost.unwrap_or(0.0) + delta);
                     } else {
-                        take_back_cost(&mut self.usage, bucket_of(ts), &model, &repo, -delta);
+                        // it may come off earlier buckets: those changed too
+                        if let Some(b) = take_back_cost(&mut self.usage, bucket_of(ts), &model, &repo, -delta) {
+                            self.touch(b);
+                        }
                     }
                 }
             }
@@ -2419,7 +2422,8 @@ pub fn old_day_rows(dir: &Path) -> BTreeMap<DayKey, DayRow> {
 /// smaller than one credited earlier (in a bucket before the session's
 /// last response now) comes off where that credit went, not as a
 /// negative cost in a later bucket (which a restart would not read).
-fn take_back_cost(usage: &mut BTreeMap<BucketKey, DayRow>, bucket: i64, model: &str, repo: &str, mut usd: f64) {
+/// Returns the earliest bucket it changed.
+fn take_back_cost(usage: &mut BTreeMap<BucketKey, DayRow>, bucket: i64, model: &str, repo: &str, mut usd: f64) -> Option<i64> {
     let mut keys: Vec<BucketKey> = Vec::new();
     let mut found = 0.0;
     for (key, row) in usage.range(..=(bucket, Kind::Claude, model.to_string(), repo.to_string())).rev() {
@@ -2435,13 +2439,16 @@ fn take_back_cost(usage: &mut BTreeMap<BucketKey, DayRow>, bucket: i64, model: &
             keys.push(key.clone());
         }
     }
+    let mut earliest = None;
     for key in keys {
         let Some(row) = usage.get_mut(&key) else { continue };
         let Some(c) = row.u.cost else { continue };
         let take = c.min(usd);
         row.u.cost = Some(c - take);
         usd -= take;
+        earliest = Some(key.0);
     }
+    earliest
 }
 
 /// Add the older per-day rows `old` of the days and kinds `usage` (counted

@@ -970,9 +970,14 @@ impl Tracker {
         self.changes = Some(j);
     }
 
-    /// The end of the oldest finished job kept (`y`).
+    /// The end of the oldest finished job kept (`y`): in the month files,
+    /// or in memory (`j` answers those too, also when writing them failed).
     pub fn oldest(&self) -> Option<i64> {
-        oldest_kept(&self.files.dir)
+        let mem = self.recent.lines.iter().map(|(end, _)| *end).min();
+        match (oldest_kept(&self.files.dir), mem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// The jobs that ended since the last call (`jobs.done` alert rules).

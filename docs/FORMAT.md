@@ -636,7 +636,10 @@ newline (a torn append) is dropped and the file rewritten at the next
 start. A file that does not read (another header, a bad line) or is gone
 starts a journal with a new id: every older cursor gets a full answer. A
 daemon built without storage keeps the journal in memory only (a new id
-at every start). The file is never needed to read the data.
+at every start). When a line cannot be written, the daemon goes on in
+memory under a new id and removes the file (retrying at later writes
+while that fails), so that no cursor is followed across the gap after a
+restart. The file is never needed to read the data.
 
 ## Alerts history (`alerts`)
 
