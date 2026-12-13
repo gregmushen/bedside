@@ -118,9 +118,17 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         let mut buf = vec![0u8; 64 << 10];
         loop {
             match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // a signal is no end of input: ending here closed the
+                // client's connection before its answers came (#225)
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    crate::elog!("connect --stdio: reading stdin: {e}");
+                    break;
+                }
                 Ok(n) => {
-                    if up.write_all(&buf[..n]).is_err() {
+                    if let Err(e) = up.write_all(&buf[..n]) {
+                        crate::elog!("connect --stdio: writing to the daemon: {e}");
                         break;
                     }
                 }
