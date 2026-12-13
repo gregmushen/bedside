@@ -32,7 +32,8 @@ pub(super) const HOLD_OUT: usize = 256 << 10;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct View {
     /// `agent_details`: where a session runs, its id and title (also in
-    /// a waiting session's alert), a job's agent and repository
+    /// a waiting session's alert), a job's agent, repository, label and
+    /// a service's unit name
     pub(super) details: bool,
     /// `proc_args`: a listening process's command line
     pub(super) args: bool,
@@ -416,9 +417,12 @@ fn for_view(e: &EventKind, view: View) -> std::borrow::Cow<'_, EventKind> {
                 _ => EventKind::AgentEnded(b),
             })
         }
-        // as in `j`'s safe view: the label stays
-        EventKind::JobStarted(j) | EventKind::JobEnded(j) if !view.details && (!j.agent.is_empty() || !j.repo.is_empty()) => {
-            let b = Job { agent: String::new(), repo: String::new(), ..j.clone() };
+        // as in `j`'s safe view: "job N" for the label, no agent or
+        // repository, and no service's name for the unit
+        EventKind::JobStarted(j) | EventKind::JobEnded(j) if !view.details => {
+            let label = crate::links::job_label(if j.lease.is_empty() { &j.unit } else { &j.lease });
+            let unit = crate::links::job_unit_safe(&j.unit).to_string();
+            let b = Job { label, unit, agent: String::new(), repo: String::new(), ..j.clone() };
             Cow::Owned(if matches!(e, EventKind::JobStarted(_)) { EventKind::JobStarted(b) } else { EventKind::JobEnded(b) })
         }
         EventKind::ListenerOpened(l) | EventKind::ListenerClosed(l) if !view.args && l.args.is_some() => {

@@ -941,8 +941,10 @@ pub fn for_client(a: &Alert, details: bool) -> Option<Alert> {
 const JOB_AGENT: &str = "; leased by ";
 
 /// An alert without agent details (`[api] agent_details`): a `jobs.done`
-/// alert without the agent-coord agent that held the job (its label
-/// stays); an `agents.waiting` alert with subject `agents.KIND`, and "KIND
+/// alert without the agent-coord agent that held the job, and with the
+/// job's safe-view label ("job 3 finished after 1h (L7)",
+/// `links::job_label`) in place of its own, written from the lease and the
+/// run time alone; an `agents.waiting` alert with subject `agents.KIND`, and "KIND
 /// session waiting for input for 5m" in place of the place and title
 /// (cleared: and of the subject). None: not such an alert (one of a rule
 /// since removed is told by its subject and message).
@@ -950,8 +952,17 @@ fn without_details(a: &Alert) -> Option<Alert> {
     if let Some(lease) = a.subject.strip_prefix("jobs.")
         && a.msg.starts_with("job ")
     {
-        // one we cannot take apart may hold an agent anywhere: withheld
-        let msg = split_job_msg(lease, &a.msg).map_or_else(|| format!("job {lease} finished"), |(m, _)| m);
+        // written anew from the alert's own fields (the lease, the run
+        // time): nothing is read from the message, whose label and agent
+        // are free text and may mimic any part of it (a run time, "; it
+        // used the GPU", "; leased by "). So the GPU is not told here
+        // (`j` has each job's GPU time).
+        let mut msg = crate::links::job_label(lease);
+        msg.push_str(" finished");
+        if let Some(v) = a.value.filter(|v| v.is_finite() && *v >= 0.0) {
+            let _ = write!(msg, " after {}", crate::textfmt::span(v as i64));
+        }
+        let _ = write!(msg, " ({lease})");
         return Some(Alert { msg, ..a.clone() });
     }
     let mut parts = a.subject.split('.');
