@@ -134,7 +134,8 @@ impl<'c> State<'c> {
         v.memory = self.live_only_storage();
         if v.memory.is_none() && cfg!(feature = "storage") {
             self.storage_source(&mut v);
-            let every = self.info.get("interval").and_then(|i| i.trim().parse::<f64>().ok()).filter(|&i| i > 0.0);
+            // the stored spacing: a sub-second sampling period stores one a second
+            let every = self.info.get("interval").and_then(|i| i.trim().parse::<f64>().ok()).filter(|&i| i > 0.0).map(|i| i.max(1.0));
             if let Some(i) = v.input.as_mut().filter(|i| i.raw_every <= 0.0) {
                 i.raw_every = every.unwrap_or_else(|| crate::storageplan::raw_every(self.cfg));
             }

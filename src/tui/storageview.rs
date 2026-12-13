@@ -329,7 +329,14 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         }
         c
     });
-    let p = sp::plan(input, &ch);
+    let mut p = sp::plan(input, &ch);
+    if v.choice.is_none() {
+        // read-only: whose each row is as the daemon says, not as replanned
+        let set = Choice::current(input).set;
+        for (r, s) in p.rows.iter_mut().zip(set) {
+            r.set = s;
+        }
+    }
     let rec = sp::recommend(input);
     let names = sp::tier_names(input);
     let wide = w >= 70;

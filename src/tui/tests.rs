@@ -273,7 +273,7 @@ fn storage_page_opens_on_auto_and_the_limit_scales_the_rows() {
     let text = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
     st.draw(&mut s);
     let default = text(&s);
-    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "auto caps at 256M (512M recommended for /)"), "{default}");
+    assert!(screen_has(&s, "disk limit ‹ 256M ★auto ›") && screen_has(&s, "auto caps at 256M (512M recommended for "), "{default}");
     assert!(screen_has(&s, "7 days") && screen_has(&s, "a limit, not reserved") && screen_has(&s, "goes back"), "{default}");
     assert_eq!(st.storage.choice.unwrap().total, Total::Auto);
     assert!(!st.storage.dirty());

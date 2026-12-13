@@ -121,10 +121,10 @@ pub fn ret_notches(c: usize) -> &'static [i64] {
     }
 }
 
-/// Seconds between raw samples of a config (`interval`, or its
-/// sub-second `subsec_ms`).
+/// Seconds between the raw samples a config stores (`interval`: a
+/// sub-second sampling period still stores one a second).
 pub fn raw_every(cfg: &crate::config::Config) -> f64 {
-    if cfg.subsec_ms > 0 { cfg.subsec_ms as f64 / 1000.0 } else { cfg.interval as f64 }
+    cfg.interval.max(1) as f64
 }
 
 /// The default retentions (seconds): raw, 1m, 15m, jobs.
@@ -619,7 +619,8 @@ impl Choice {
     fn freeze(&mut self, p: &Plan) {
         for (c, r) in p.rows.iter().enumerate() {
             match r.budget {
-                Some(b) if r.days + 0.5 < r.retention as f64 / DAY as f64 => {
+                // any row its budget holds short of its retention keeps that size
+                Some(b) if (b as f64) < r.rate * r.retention as f64 / DAY as f64 => {
                     self.pinned[c] = Some(Some(b));
                     self.retention[c] = Some(CEILING_DAYS[c] * DAY);
                 }
@@ -705,7 +706,9 @@ impl Choice {
             return None;
         };
         let rates = p0.rows.map(|r| r.rate);
-        let lo: [f64; 4] = std::array::from_fn(|c| (rates[c] * FLOOR_DAYS[c] as f64).min(o.sizes[c]));
+        // a minimum as written (whole units, up), so rows at it add up to
+        // no more than the edge
+        let lo: [f64; 4] = std::array::from_fn(|c| (round_unit(rates[c] * FLOOR_DAYS[c] as f64, true) as f64).min(o.sizes[c]));
         let hi: [f64; 4] = std::array::from_fn(|c| (rates[c] * CEILING_DAYS[c] as f64).max(o.sizes[c]));
         let base: f64 = o.sizes.iter().sum();
         let (sizes, mut limit, edge) = if base <= 0.0 || o.limit <= 0.0 {
@@ -741,9 +744,9 @@ impl Choice {
                 // whole MiB (KiB under 10 MiB), as written: what is shown
                 // is applied; at its ceiling a row needs no size of its own
                 let at_ceiling = sizes[c] >= rates[c] * CEILING_DAYS[c] as f64 * (1.0 - 1e-9);
-                // (down, so the rows stay within the limit; up at a minimum)
-                let at_floor = sizes[c] <= lo[c] * (1.0 + 1e-9);
-                ch.pinned[c] = Some((!at_ceiling).then(|| round_unit(sizes[c], at_floor)));
+                // (down, so the rows stay within the limit; a minimum is
+                // whole units already)
+                ch.pinned[c] = Some((!at_ceiling).then(|| round_unit(sizes[c] * (1.0 + 1e-12), false)));
                 ch.retention[c] = Some(CEILING_DAYS[c] * DAY);
             }
         }
@@ -870,12 +873,18 @@ pub fn total_changes(input: &Input, p: &Plan, ch: &Choice) -> bool {
 pub fn changes(input: &Input, choice: &Choice) -> bool {
     let p = plan(input, choice);
     let (st, m) = p.storage(choice);
-    if m != input.marks || choice.total != Choice::current(input).total {
+    let now = Choice::current(input);
+    if choice.total != now.total {
         return true;
     }
     let cur = input.current();
     if choice.total != Total::Auto {
-        return st != cur;
+        // as written: the values, and which rows were set (not how each
+        // line of a hand-written file is marked)
+        return st != cur || choice.set != now.set;
+    }
+    if m != input.marks {
+        return true;
     }
     (0..4).any(|c| !m.budget[c] && st.budgets.cat[c] != cur.budgets.cat[c] || !m.retention[c] && st.retention[c] != cur.retention[c])
 }
@@ -887,12 +896,6 @@ fn round_unit(b: f64, up: bool) -> u64 {
     ((n * unit) as u64).max(1024)
 }
 
-/// A budget as written to the config file: whole MiB, or KiB under 10 MiB.
-fn round_write(b: u64) -> u64 {
-    let unit = if b >= 10 * MB { MB } else { 1024 };
-    ((b + unit / 2) / unit * unit).max(1024)
-}
-
 impl Plan {
     /// The settings to write, and whose each is: under ★auto the
     /// planner's carry the mark; under a size every row is written as it
@@ -902,8 +905,7 @@ impl Plan {
             let st = Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget), total: None } };
             return (st, StorageAuto { total: true, budget: self.rows.map(|r| r.auto), retention: self.rows.map(|r| r.ret_auto) });
         }
-        let st =
-            Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget.map(round_write)), total: self.total } };
+        let st = Storage { retention: self.rows.map(|r| r.retention), budgets: Budgets { cat: self.rows.map(|r| r.budget), total: self.total } };
         let marks = self.rows.map(|r| !r.set);
         (st, StorageAuto { total: false, budget: marks, retention: marks })
     }
@@ -1662,6 +1664,47 @@ mod tests {
         ch.set_limit(&i, Total::Size(64 * MB));
         ch.set_limit(&i, Total::Size(t));
         assert_eq!(ch, start);
+    }
+
+    /// What an edit does not touch stays as it is: a row its budget
+    /// limits keeps its size, a hand-written file under a size is not
+    /// "changed" by opening it, and sizes it holds are not rounded; rows
+    /// at their minimum (whole units) still fit the limit.
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn untouched_rows_and_configs_stay_as_they_are() {
+        let i = host(None);
+        let def = default_retention();
+        // raw 30 d with an 89M budget (29.7 d): editing 1m keeps raw's 89M
+        let mut st = Storage { retention: def, budgets: Budgets { cat: [Some(89 * MB), None, None, None], total: Some(GB) } };
+        let mut ch = Choice::configured(&st, StorageAuto { total: false, ..StorageAuto::default() });
+        ch.edit_row(&i, 1, RowVal::Days(365 * DAY));
+        let p = plan(&i, &ch);
+        assert_eq!((p.rows[0].budget, p.rows[0].proj), (Some(89 * MB), 89.0 * MB as f64));
+        // `[retention] raw = 7` and `total = "1G"`: as written, nothing to write
+        st.budgets.cat[0] = None;
+        st.retention[0] = 7 * DAY;
+        let mut j = i.clone();
+        j.marks = StorageAuto { total: false, budget: [true; 4], retention: [false, true, true, true] };
+        j.set_current(&st);
+        assert!(!changes(&j, &Choice::current(&j)));
+        // a 10.5M budget of the file's own stays 10.5M
+        st.budgets.cat[0] = Some(10 * MB + MB / 2);
+        j.set_current(&st);
+        let ch = Choice::current(&j);
+        assert!(!changes(&j, &ch));
+        assert_eq!(plan(&j, &ch).storage(&ch).0.budgets.cat[0], Some(10 * MB + MB / 2));
+        // [40, 50, 30, 8] MiB under 128M growing [3.1, 0.3, 0.02, 0.04]
+        // MiB a day, to 60M: the budgets add up to no more than it
+        let mut k = Input::from_usage(usage([3.1, 0.3, 0.02, 0.04].map(|d| Some(d * MB as f64)), [30, 730, 3650, 180]), false, NOW);
+        let st = Storage { retention: CEILING_DAYS.map(|d| d * DAY), budgets: Budgets { cat: [40, 50, 30, 8].map(|m| Some(m * MB)), total: Some(128 * MB) } };
+        k.set_current(&st);
+        let mut ch = Choice::current(&k);
+        ch.set_limit(&k, Total::Size(60 * MB));
+        let p = plan(&k, &ch);
+        let sum: u64 = p.rows.iter().map(|r| r.budget.unwrap()).sum();
+        assert!(sum <= p.total.unwrap(), "{sum} {:?}", p.total);
+        assert!(p.over_limit().is_none());
     }
 
     /// `a` on a row: under ★auto the planner's again; under a size the

@@ -372,7 +372,9 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
     let u = budget::usage(&cfg.data_dir, &tiers, st.retention[3], &st.budgets, now);
     // whose each row is, in the storage page's words
     let set: [bool; 4] = crate::storageplan::Choice::configured(&st, auto).set;
-    let every = get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).unwrap_or_else(|| crate::storageplan::raw_every(cfg));
+    // the stored spacing: a sub-second sampling period stores one a second
+    let every =
+        get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).map_or_else(|| crate::storageplan::raw_every(cfg), |v| v.max(1.0));
     let names = crate::storageplan::names_every(every);
     storage_table(o, &u, &names, &set);
 }
@@ -382,13 +384,18 @@ fn storage_table(o: &mut String, u: &[budget::Usage; 5], names: &[String; 4], se
     for (i, x) in u[..4].iter().enumerate() {
         let _ = writeln!(
             o,
-            "{:<13} {:>6} {:>11} {:>12} {:>17}  {}d {}",
+            "{:<13} {:>6} {:>11} {:>12} {:>17}  {} {}",
             names[i],
             x.files,
             crate::textfmt::human_bytes(x.bytes as f64),
             x.per_day.map_or("-".into(), crate::textfmt::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
-            x.retention.div_euclid(86400),
+            // as the storage page says it: the retention, or less when the
+            // budget holds less
+            crate::storageplan::goes_back_text(match (x.budget, x.per_day) {
+                (Some(b), Some(d)) if d > 0.0 => (b as f64 / d).min(x.retention as f64 / 86400.0),
+                _ => x.retention as f64 / 86400.0,
+            }),
             if set[i] { "set" } else { "auto" }
         );
     }
@@ -646,8 +653,12 @@ mod tests {
         storage_table(&mut o, &[raw, m1, m1, jobs, total], &names, &[true, false, false, true]);
         let lines: Vec<&str> = o.lines().collect();
         assert_eq!(lines[0], "detail         files        size      per day            oldest  goes back");
-        assert!(lines[1].starts_with("every 2 s         73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d set"), "{}", lines[1]);
-        assert!(lines[2].starts_with("every minute       0         0 B            -                 -  730d auto"), "{}", lines[2]);
+        assert!(
+            lines[1].starts_with("every 2 s         73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  25 days set"),
+            "the 50M budget holds 25 of its 30 days: {}",
+            lines[1]
+        );
+        assert!(lines[2].starts_with("every minute       0         0 B            -                 -  2 years auto"), "{}", lines[2]);
         assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
         assert_eq!(lines[7], "  1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
