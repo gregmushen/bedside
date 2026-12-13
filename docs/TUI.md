@@ -5,7 +5,7 @@ one with `--host`); while no daemon runs it samples the machine by itself.
 It has these views:
 
 - **the host view** (below): CPU, memory, disks, network, power,
-  processes, sensors and GPUs of one host, live or zoomed out to a month,
+  processes, sensors and GPUs of one host, live or zoomed out to a year,
   with scrollback;
 - **the fleet view** (`f`, `--fleet`): every host at once, as cards or a
   table, and a period view of energy, cost and tokens per host
@@ -41,12 +41,12 @@ row back to the view.
 | `?` | help and options over any view: the keys of the view shown and the options (saved on change); in it `0` `1` `2` pick a panel preset (defaults, CPU and processes, everything but processes) and `S` opens the storage page |
 | `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
 | `+` / `z` | zoom in |
-| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
+| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo → 3mo → 1y; the months and the year come from the 15-minute tier). Not past the level that already shows all of the host's history: the status line says when it starts, and a window that starts before the data says `since 11-04` in its label |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
 | `j` | jobs view (in it, `↑` `↓` select a job and `Enter` opens its graphs and totals, `Esc` goes back; `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
-| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
+| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); each totals row ends with its sessions, requests and active hours (`4 sessions  8.2k reqs · 32h active`; the requests and hours go first when narrow); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
 | `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
@@ -89,16 +89,28 @@ the only view.
   with the CPU model and clock, holds:
   - the CPU row and per-core rows with history and %, plus temperatures
     where the host reports them per core;
-  - load, GPU rows and the GPU detail line (NVIDIA clock and throttle
-    reason, power against the limit, AMD shared memory). A GPU row is
-    labelled with its model where there is room (`RTX 3090`, `Apple M1
-    Pro GPU`, shortened to `M1 Pro GPU` when tight, in place of the row's
-    small histories), else `GPU` / `GPU0`;
+  - load, with the runnable and blocked tasks on Linux (`run 45 blk 1`),
+    GPU rows and the GPU detail line (NVIDIA clock and throttle reason,
+    power against the limit, AMD shared memory). A GPU row is labelled
+    with its model where there is room (`RTX 3090`, `Apple M1 Pro GPU`,
+    shortened to `M1 Pro GPU` when tight, in place of the row's small
+    histories), else `GPU` / `GPU0`;
+  - on Linux hosts with PSI, a pressure line under the load: the share of
+    time tasks stalled on CPU, memory and I/O, the largest stall in ms/s,
+    and the non-zero "full" shares (every task stalled), as far as they
+    fit (`pressure  cpu 2%  mem 0%  io 0%  stall cpu 2ms/s`); hosts
+    without PSI (macOS) have none;
+  - where the CPU time goes: `usr 5%  sys 22%  nice 63%  iow 1%` (`nice`:
+    niced user time; `iow` Linux only). The graph's `cpu_graph_upper` and
+    `cpu_graph_lower` draw any one of them;
   - E/P averages and the busiest core.
 
   With the GPU box on, the GPU rows and the mirrored GPU graph move there.
   The top border shows the host, clock, total power, battery and the sample
-  interval, and `!2 alerts` while the host has active alerts.
+  interval, and `!2 alerts` while the host has active alerts. Rows the
+  cores leave free take the pressure line, then the CPU split; a box
+  without spare rows drops them (in the narrow layout, while the graph
+  keeps three rows).
 - **gpu** (`8`, off by default; GPU hosts only): one section per GPU with
   its name, utilization, temperature and power, a utilization history
   graph, a memory meter with its history, and a line of clocks, fan,
@@ -108,9 +120,15 @@ the only view.
   row.
 - **mem:** a stacked bar and a stacked braille graph. macOS kinds are
   app/wired/comp/cache, Linux ones used/kernel/zram/cache, plus free and
-  available. `mem_graphs = "split"` gives one graph per kind.
+  available. Under the legend, paging: pages swapped in and out a second,
+  major faults (macOS: page-ins), the compressor against what it holds
+  (`comp 6.7G (15G, 2.2×)`; Linux `zram`) and macOS decompressions
+  (`dcmp 120/s`), from the left as far as they fit, wrapping onto a
+  second row in a tall box. `mem_graphs = "split"` gives one graph per
+  kind.
 - **disks:** I/O rates, an `IO%` sparkline and Used/Free meters per
-  filesystem, plus swap and disks without a filesystem.
+  filesystem, plus swap (with pages in and out a second) and disks without
+  a filesystem.
 - **net:** download above the centre line and upload below it, with a rates
   box.
 - **power:** total watts and what they cover, the battery, a power graph,

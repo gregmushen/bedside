@@ -19,11 +19,13 @@ struct DiskEnt<'a> {
     rd: f64,
     wr: f64,
     util: Option<f64>,
+    /// swap: pages in and out a second
+    paging: Option<(f64, f64)>,
 }
 
 impl<'a> DiskEnt<'a> {
     fn new(label: &'a str, kind: DiskKind) -> Self {
-        DiskEnt { label: Cow::Borrowed(label), kind, size: 0.0, used: 0.0, ms: MaxSrc::default(), has_io: false, rd: 0.0, wr: 0.0, util: None }
+        DiskEnt { label: Cow::Borrowed(label), kind, size: 0.0, used: 0.0, ms: MaxSrc::default(), has_io: false, rd: 0.0, wr: 0.0, util: None, paging: None }
     }
     /// Rows this entry takes in layout mode m (4: name, IO, Used, Free;
     /// 3: no Free; 2: name with rates, Used; 1: one line).
@@ -135,6 +137,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         let mut e = DiskEnt::new("swap", DiskKind::Swap);
         e.size = swap_total;
         e.used = d.get("swap.used").unwrap_or(0.0);
+        e.paging = d.get("swap.in").zip(d.get("swap.out"));
         ents.push(e);
     }
     // disks under no listed filesystem get an I/O entry
@@ -219,7 +222,13 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     let size_s = if e.kind == DiskKind::Bare { sf!(24, "") } else { cx.mib(e.size) };
     let mut x = e.label.len().min(lw);
     let end = w.saturating_sub(ulen(&size_s) + 1);
-    let rates = if e.has_io && cx.o.io_stat { sf!(48, " ▼{} ▲{} ", cx.human(e.rd * 1024.0, ""), cx.human(e.wr * 1024.0, "")) } else { sf!(48, "") };
+    let rates = if let Some((pi, po)) = e.paging {
+        sf!(48, " in {}/s out {}/s ", rate_n(pi), rate_n(po))
+    } else if e.has_io && cx.o.io_stat {
+        sf!(48, " ▼{} ▲{} ", cx.human(e.rd * 1024.0, ""), cx.human(e.wr * 1024.0, ""))
+    } else {
+        sf!(48, "")
+    };
     let rx = end.saturating_sub(ulen(&rates));
     while x < w.saturating_sub(ulen(&size_s)) {
         g.put(s, x, 0, '─', cx.div_st());

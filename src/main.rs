@@ -88,7 +88,7 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        own selection (config: mouse = false)
               [--interval SECONDS]                     sampling period when no daemon runs
               [--dump WxH | --dump-ansi WxH]           one frame as text (with colours), then exit;
-              [--zoom N] [--jobs | --agents | --ports] with the zoom level (0 live .. 4 1mo), the
+              [--zoom N] [--jobs | --agents | --ports] with the zoom level (0 live .. 6 1y), the
               [--keys STR] [--scroll ROWS]             jobs, agents or ports view, keys pressed
                                                        first and the page scrolled
               [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
@@ -179,7 +179,7 @@ const U32: u64 = u32::MAX as u64;
 const ZOOM_MAX: u64 = tui::ZOOM_LEVELS as u64 - 1;
 // the same range, so command lines parse alike in every build
 #[cfg(not(feature = "tui"))]
-const ZOOM_MAX: u64 = 4;
+const ZOOM_MAX: u64 = 6;
 
 /// The Cargo feature each command needs, besides the always-built core.
 const NEEDS: &[(&str, &[&str])] = &[

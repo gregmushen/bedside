@@ -136,6 +136,10 @@ struct Today {
     out: f64,
     cost: Option<f64>,
     sessions: f64,
+    /// requests to the model and minutes with activity (None: an older
+    /// daemon that does not send them)
+    reqs: Option<f64>,
+    active_min: Option<f64>,
     /// models of this kind whose tokens have no price (newer daemons)
     unpriced: Vec<String>,
 }
@@ -647,7 +651,17 @@ impl View {
                 );
                 let mut x = s.text(0, y, &head, Style::PLAIN, w);
                 x += s.text(x, y, mark, Style::DIM, w.saturating_sub(x));
-                s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
+                x += s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
+                // requests and active hours where they fit whole (the
+                // first to go in a narrow window)
+                for (i, part) in totals_extras(t).iter().enumerate() {
+                    let sep = if i == 0 { "  " } else { " · " };
+                    if x + ulen(sep) + ulen(part) > w {
+                        break;
+                    }
+                    x += s.text(x, y, sep, Style::DIM, w - x);
+                    x += s.text(x, y, part, Style::PLAIN, w - x);
+                }
                 y += 1;
             }
         }
@@ -764,6 +778,8 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
             out: o.num_of("out").unwrap_or(0.0),
             cost: o.num_of("cost"),
             sessions: o.num_of("sessions").unwrap_or(0.0),
+            reqs: o.num_of("reqs"),
+            active_min: o.num_of("active_min"),
             unpriced: o.get("unpriced").and_then(Value::as_arr).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         };
         match list.iter_mut().find(|x| x.kind == t.kind) {
@@ -773,6 +789,8 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
                 x.cached += t.cached;
                 x.out += t.out;
                 x.sessions += t.sessions;
+                x.reqs = add_opt(x.reqs, t.reqs);
+                x.active_min = add_opt(x.active_min, t.active_min);
                 for m in t.unpriced {
                     if !x.unpriced.contains(&m) {
                         x.unpriced.push(m);
@@ -786,6 +804,29 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
             None => list.push(t),
         }
     }
+}
+
+/// A sum of counts some rows may lack (an older daemon in the fleet):
+/// unknown unless every row has it, so a partial sum is never shown as
+/// the whole.
+fn add_opt(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    Some(a? + b?)
+}
+
+/// "8.2k reqs", "32h active" (or "45m active") of a totals row.
+fn totals_extras(t: &Today) -> Vec<SBuf<32>> {
+    let mut v = Vec::new();
+    if let Some(r) = t.reqs {
+        v.push(sf!(32, "{} reqs", count(r)));
+    }
+    if let Some(m) = t.active_min.filter(|&m| m > 0.0) {
+        v.push(match m {
+            _ if m >= 600.0 => sf!(32, "{:.0}h active", m / 60.0),
+            _ if m >= 60.0 => sf!(32, "{:.1}h active", m / 60.0),
+            _ => sf!(32, "{m:.0}m active"),
+        });
+    }
+    v
 }
 
 /// Input tokens not read from the cache: fresh input and cache writes
@@ -1098,5 +1139,48 @@ mod tests {
         s.clear();
         View::default().draw(&Ctx::DEFAULT, &mut s, "h", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("loading"));
+    }
+
+    #[test]
+    fn totals_rows_show_requests_and_active_hours_where_they_fit() {
+        let ans = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":5600000,"cost":12.5,"sessions":4,"reqs":8200,"active_min":1920}],
+          "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5600000,"cost":12.5,"sessions":4,"reqs":8200,"active_min":1920}]},
+                     {"name":"7d","kinds":[{"kind":"claude","tok":9000000,"sessions":9,"reqs":12000,"active_min":45},{"kind":"pi","tok":3}]}],
+          "limits":[],"spark":[]}"#;
+        let mut v = View::default();
+        v.on_agents(ans, 0);
+        let mut s = Screen::default();
+        let draw = |v: &View, s: &mut Screen| {
+            s.clear();
+            v.draw(&Ctx::DEFAULT, s, "box", true, Some(true), &Zoom::default());
+            (0..s.h).map(|y| row(s, y) + "\n").collect::<String>()
+        };
+        s.resize(140, 12);
+        let all = draw(&v, &mut s);
+        assert!(all.contains("4 sessions  8.2k reqs · 32h active"), "{all}");
+        v.on_key(b'd');
+        let all = draw(&v, &mut s);
+        // under an hour in minutes; a kind without them (an older daemon) has none
+        assert!(all.contains("9 sessions  12.0k reqs · 45m active"), "{all}");
+        assert!(all.lines().any(|l| l.starts_with("pi ") && !l.contains("reqs")), "{all}");
+        // narrow: the extras go first, whole
+        v.on_key(b'd');
+        s.resize(110, 12);
+        let all = draw(&v, &mut s);
+        assert!(all.contains("4 sessions  8.2k reqs") && !all.contains("active"), "{all}");
+        s.resize(100, 12);
+        let all = draw(&v, &mut s);
+        assert!(all.contains("4 sessions") && !all.contains("reqs"), "{all}");
+        // fleet: summed across hosts
+        let mut f = View::default();
+        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)], 0);
+        s.resize(140, 12);
+        assert!(draw(&f, &mut s).contains("8 sessions  16.4k reqs · 64h active"));
+        // with a host whose daemon does not send them: unknown, not a partial sum
+        let old = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":5,"sessions":1}],
+          "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5,"sessions":1}]}],"limits":[],"spark":[]}"#;
+        f.set_fleet(&[("a".into(), ans), ("old".into(), old)], 0);
+        let all = draw(&f, &mut s);
+        assert!(all.contains("5 sessions") && !all.contains("reqs") && !all.contains("active"), "{all}");
     }
 }

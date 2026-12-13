@@ -1418,6 +1418,188 @@ fn panel_choices_are_saved_as_panels_in_btop_and_read_back() {
     assert!(!loaded.btop_entries.iter().any(|(k, _)| k == "panels"), "{:?}", loaded.btop_entries);
 }
 
+/// Add series with their values (`scale` as the daemon's directory has it).
+fn with_series(st: &mut State, extra: &[(&str, f64, u32)]) {
+    let mut list: Vec<(String, u32)> = st.dir.names.iter().cloned().zip(st.dir.scales.iter().copied()).collect();
+    let old: Vec<i64> = st.dir.vals.clone();
+    for (n, _, sc) in extra {
+        if !list.iter().any(|(x, _)| x == n) {
+            list.push((n.to_string(), *sc));
+        }
+    }
+    st.dir.set_all(list.iter().map(|(n, sc)| (n.as_str(), *sc)));
+    st.dir.vals[..old.len()].copy_from_slice(&old);
+    for (n, v, sc) in extra {
+        let i = st.dir.names.iter().position(|x| x == n).unwrap();
+        st.dir.scales[i] = (*sc).max(1);
+        st.dir.vals[i] = (v * *sc as f64).round() as i64;
+    }
+    st.tracks.sync(&st.dir.names);
+    for _ in 0..50 {
+        let dir = &st.dir;
+        st.tracks.push(&|n| dir.get(n));
+    }
+}
+
+/// The values gpu-box's daemon reported (`bedside export --since 2m --csv`,
+/// its last row): a 12-thread Linux host busy with niced work, with PSI,
+/// zram and swap.
+const GPU_BOX: &[(&str, f64, u32)] = &[
+    ("cpu", 89.7, 10),
+    ("cpu.usr", 5.0, 1),
+    ("cpu.sys", 22.0, 1),
+    ("cpu.iow", 1.0, 1),
+    ("cpu.nice", 63.0, 1),
+    ("load1", 64.04, 100),
+    ("load5", 40.38, 100),
+    ("load15", 23.02, 100),
+    ("procs.run", 45.0, 1),
+    ("procs.blk", 1.0, 1),
+    ("psi.cpu", 76.0, 1),
+    ("psi.cpu.f", 0.0, 1),
+    ("psi.mem", 3.0, 1),
+    ("psi.mem.f", 3.0, 1),
+    ("psi.io", 4.0, 1),
+    ("psi.io.f", 0.0, 1),
+    ("stall.cpu", 758.0, 1),
+    ("stall.cpu.f", 0.0, 1),
+    ("stall.mem", 32.0, 1),
+    ("stall.mem.f", 31.0, 1),
+    ("stall.io", 38.0, 1),
+    ("stall.io.f", 4.0, 1),
+    ("mem.total", 64233.0, 1),
+    ("mem.avail", 36547.0, 1),
+    ("mem.used", 27686.0, 1),
+    ("mem.cache", 37776.0, 1),
+    ("mem.free", 2651.0, 1),
+    ("mem.wired", 1032.0, 1),
+    ("mem.app", 25999.0, 1),
+    ("swap.used", 1539.0, 1),
+    ("swap.total", 72431.0, 1),
+    ("swap.in", 0.0, 1),
+    ("swap.out", 0.0, 1),
+    ("majflt", 1.0, 1),
+    ("zram.orig", 1339.0, 1),
+    ("zram.mem", 654.0, 1),
+];
+
+/// The Mac's (no PSI, no iowait): the compressor and its decompressions.
+const MAC: &[(&str, f64, u32)] = &[
+    ("cpu.usr", 22.0, 1),
+    ("cpu.sys", 12.0, 1),
+    ("cpu.nice", 0.0, 1),
+    ("mem.total", 32768.0, 1),
+    ("mem.comp", 7987.0, 1),
+    ("mem.comp.orig", 16691.0, 1),
+    ("mem.dcmp", 12000.0, 1),
+    ("swap.in", 0.0, 1),
+    ("swap.out", 0.0, 1),
+    ("majflt", 2100.0, 1),
+];
+
+fn rows_of(s: &Screen) -> Vec<String> {
+    (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().trim_end().to_string()).collect()
+}
+
+#[test]
+fn pressure_nice_and_paging_show_on_linux_and_fit_every_size() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    with_series(&mut st, GPU_BOX);
+    let mut s = Screen::default();
+    for (w, h) in [(200, 50), (160, 50), (120, 40), (100, 30), (80, 24), (60, 40), (40, 30), (30, 12), (200, 10)] {
+        s.resize(w, h);
+        st.vscroll = 0;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped writes at {w}x{h}");
+        if std::env::var_os("BEDSIDE_TEST_DUMP").is_some() {
+            eprintln!("--- gpu-box {w}x{h}\n{}", rows_of(&s).join("\n"));
+        }
+    }
+    s.resize(200, 50);
+    s.clear();
+    st.draw(&mut s);
+    for want in [
+        "pressure  cpu 76%  mem 3%  io 4%  stall cpu 758ms/s",
+        "usr 5%  sys 22%  nice 63%  iow 1%",
+        "Load avg: 64.04 40.38 23.02  run 45 blk 1",
+        "swap in 0/s out 0/s  faults 1/s",
+        // what does not fit wraps onto a second row in a tall box
+        "│zram 654M (1.3G, 2.0×)",
+        "swap───",
+    ] {
+        assert!(screen_has(&s, want), "{want}\n{}", rows_of(&s).join("\n"));
+    }
+    // 80x24: the core panel has no room to spare, the extras go first
+    s.resize(80, 24);
+    s.clear();
+    st.draw(&mut s);
+    assert!(screen_has(&s, "Load avg: 64.04"), "{}", rows_of(&s).join("\n"));
+}
+
+#[test]
+fn a_host_without_psi_has_no_pressure_line_and_shows_its_compressor() {
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, true);
+    with_series(&mut st, MAC);
+    let mut s = Screen::default();
+    for (w, h) in [(200, 50), (120, 40), (80, 24), (60, 40), (40, 30)] {
+        s.resize(w, h);
+        st.vscroll = 0;
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0, "clipped writes at {w}x{h}");
+        assert!(!screen_has(&s, "pressure  cpu"), "no PSI: no pressure line at {w}x{h}");
+        assert!(!screen_has(&s, "iow"), "no iowait on macOS");
+    }
+    s.resize(200, 50);
+    s.clear();
+    st.draw(&mut s);
+    let all = rows_of(&s).join("\n");
+    assert!(screen_has(&s, "usr 22%  sys 12%  nice 0%"), "{all}");
+    assert!(screen_has(&s, "swap in 0/s out 0/s  faults 2.1k/s"), "{all}");
+    assert!(screen_has(&s, "comp 7.8G (16.3G, 2.1×)  dcmp 12k/s"), "{all}");
+    // a Linux host whose kernel has PSI off registers psi.* with no value
+    let mut st = fake_state(&cfg, false);
+    with_series(&mut st, &[("psi.cpu", 0.0, 1), ("psi.mem", 0.0, 1), ("psi.io", 0.0, 1)]);
+    for k in ["psi.cpu", "psi.mem", "psi.io"] {
+        let i = st.dir.names.iter().position(|x| x == k).unwrap();
+        st.dir.vals[i] = crate::series::MISSING;
+    }
+    assert!(!has_psi(&st) && pressure_parts(&st, &Ctx::DEFAULT).is_empty());
+}
+
+#[test]
+fn line_parts_drop_from_the_right_and_rates_stay_short() {
+    assert_eq!(
+        [0.0, 0.5, 7.0, 37.0, 999.0, 1234.0, 48_000.0, 3_100_000.0].map(|v| rate_n(v).to_string()),
+        ["0", "0.5", "7", "37", "999", "1.2k", "48k", "3.1M"]
+    );
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    with_series(&mut st, GPU_BOX);
+    let parts = pressure_parts(&st, &Ctx::DEFAULT);
+    let mut s = Screen::default();
+    s.resize(40, 1);
+    let r = Rect { x: 0, y: 0, w: 40, h: 1 };
+    let n = draw_parts(&mut s, Ctx::DEFAULT.reg(r), &parts, 2, false);
+    assert_eq!(n, 4, "pressure, cpu, mem, io fit 40 columns");
+    assert_eq!(rows_of(&s)[0], "pressure  cpu 76%  mem 3%  io 4%");
+    // wide: the largest stall and the "full" shares that are not zero
+    s.resize(100, 1);
+    s.clear();
+    let r = Rect { x: 0, y: 0, w: 100, h: 1 };
+    assert_eq!(draw_parts(&mut s, Ctx::DEFAULT.reg(r), &parts, 2, true), parts.len());
+    assert_eq!(rows_of(&s)[0].trim_start(), "pressure  cpu 76%  mem 3%  io 4%  stall cpu 758ms/s  full mem 3%");
+    // the CPU time split names nice and is the graph's choice too
+    assert_eq!(btheme::CpuStat::parse("nice"), Some(btheme::CpuStat::Nice));
+    assert_eq!(btheme::CpuStat::System.next(), btheme::CpuStat::Nice);
+    assert_eq!(btheme::CpuLower::parse("nice"), Some(btheme::CpuLower::Nice));
+}
+
 /// The screen's rows as text.
 fn screen_lines(s: &Screen) -> Vec<String> {
     (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()).collect()

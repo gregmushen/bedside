@@ -255,7 +255,10 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
     if st.zoomed() && !cx.bare {
         let (a, b) = (sys::fmt_local(st.z.start), sys::fmt_local(st.z.end));
-        let zl = sf!(80, "{} → {} ({})", a.get(5..).unwrap_or(""), b.get(5..).unwrap_or(""), st.z.tier);
+        // a window of months: the dates with the year, without the times
+        let (a, b) = if st.z.end - st.z.start > 40 * 86400 { (a.get(..10), b.get(..10)) } else { (a.get(5..), b.get(5..)) };
+        let since = st.zoom_since().map_or(sf!(32, ""), |s| sf!(32, " · {s}"));
+        let zl = sf!(96, "{} → {} ({}{since})", a.unwrap_or(""), b.unwrap_or(""), st.z.tier);
         tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true);
     }
     let nc = count_cores(st);
@@ -275,11 +278,19 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         if summary_on {
             lines += 1;
         }
+        // the pressure line, then the CPU split, while the graph keeps 3 rows
+        let press_on = has_psi(st) && in_.r.h >= lines + 4;
+        lines += usize::from(press_on);
+        let split_on = split_parts(st, cx).len() > 1 && in_.r.h >= lines + 4;
+        lines += usize::from(split_on);
         let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
         cpu_graph(st, s, in_.sub(0, 0, w, gh), ng, true);
         let mut y = gh;
         if y < in_.r.h {
             cpu_line(st, s, in_.sub(0, y, w, 1));
+            y += 1;
+        }
+        if split_on && y < in_.r.h && split_line(st, s, in_.sub(0, y, w, 1), false) {
             y += 1;
         }
         if y < in_.r.h {
@@ -301,6 +312,10 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         }
         if has_load && y < in_.r.h {
             load_line(st, s, in_.sub(0, y, w, 1), false);
+            y += 1;
+        }
+        if press_on && y < in_.r.h {
+            pressure_line(st, s, in_.sub(0, y, w, 1), false);
         }
         return;
     }
@@ -326,6 +341,12 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let min_ew = lw + 1 + 5 + if temp_on { 1 + 5 + 6 } else { 0 };
     cols = cols.min((max_panel.saturating_sub(1) / (min_ew + 1)).max(1));
     let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
+    // rows the cores leave go to the pressure line, then the CPU split
+    let mut spare = in_.r.h.saturating_sub(2 + core_rows + fixed_rows);
+    let press_on = spare > 0 && has_psi(st);
+    spare -= usize::from(press_on);
+    let split_on = spare > 0 && split_parts(st, cx).len() > 1;
+    let extra_rows = usize::from(press_on) + usize::from(split_on);
     // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
     let temp_w = if temp_on { 1 + 5 + 6 } else { 0 };
     let mut gw: usize = if temp_on { 10 } else { 16 };
@@ -341,7 +362,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     panel_w = max_panel.min(panel_w.max(44));
     let ew = (panel_w - 2 - (cols - 1)) / cols;
     let gw = ew.saturating_sub(lw + 1 + 5 + temp_w);
-    let panel_h = in_.r.h.min(2 + core_rows + fixed_rows);
+    let panel_h = in_.r.h.min(2 + core_rows + fixed_rows + extra_rows);
     let graph_w = in_.r.w - panel_w;
     cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng, false);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
@@ -371,6 +392,9 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     let mut y = 0;
     cpu_line(st, s, pin.sub(0, y, pin.r.w, 1));
     y += 1;
+    if split_on && y < pin.r.h && split_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
+        y += 1;
+    }
     {
         for i in 0..nc {
             let (Some(c), Some(row)) = (i.checked_div(core_rows), i.checked_rem(core_rows)) else { break };
@@ -387,6 +411,9 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
     }
     if has_load && y < pin.r.h {
         load_line(st, s, pin.sub(0, y, pin.r.w, 1), true);
+        y += 1;
+    }
+    if press_on && y < pin.r.h && pressure_line(st, s, pin.sub(0, y, pin.r.w, 1), true) {
         y += 1;
     }
     fit_gpu_labels(cx, &mut gr, pin.r.w);
@@ -652,6 +679,7 @@ fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {
         btheme::CpuStat::Total => pick(st, &st.h_cpu, &z.cpu[..z.n]),
         btheme::CpuStat::User => track(st, "cpu.usr"),
         btheme::CpuStat::System => track(st, "cpu.sys"),
+        btheme::CpuStat::Nice => track(st, "cpu.nice"),
         btheme::CpuStat::Iowait => track(st, "cpu.iow"),
     }
 }
@@ -707,6 +735,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
                 btheme::CpuLower::Total => btheme::CpuStat::Total,
                 btheme::CpuLower::User => btheme::CpuStat::User,
                 btheme::CpuLower::System => btheme::CpuStat::System,
+                btheme::CpuLower::Nice => btheme::CpuStat::Nice,
                 btheme::CpuLower::Iowait => btheme::CpuStat::Iowait,
                 _ => btheme::CpuStat::Total,
             };
@@ -932,17 +961,139 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
 }
 
-/// "Load avg: 9.32 9.42 9.36", right-aligned in the info box.
+/// "Load avg: 9.32 9.42 9.36  run 45 blk 1", right-aligned in the info box.
 fn load_line(st: &State, s: &mut Screen, g: Reg, right: bool) {
     let cx = g.cx;
+    let Some((txt, procs)) = load_text(st, g.r.w) else { return };
+    let l1 = st.dir.get("load1").unwrap_or(0.0);
+    let nc = st.info.num("cores").unwrap_or(1.0);
+    let x0 = if right { g.r.w.saturating_sub(10 + ulen(&txt) + ulen(&procs)) } else { 0 };
+    let x = x0 + g.text(s, x0, 0, "Load avg: ", PLAIN);
+    let x = x + g.text(s, x, 0, &txt, cx.pct_style(Some(100.0 * l1 / nc.max(1.0))));
+    if !procs.is_empty() {
+        g.text(s, x, 0, &procs, cx.gtext());
+    }
+}
+
+/// "Load avg: 9.32 9.42 9.36  run 45 blk 1": the load line with the
+/// runnable and blocked tasks (Linux) when they fit in `w`.
+fn load_text(st: &State, w: usize) -> Option<(crate::tui::SBuf<64>, crate::tui::SBuf<32>)> {
     let d = &st.dir;
-    let Some(l1) = d.get("load1") else { return };
+    let l1 = d.get("load1")?;
     let txt = match d.get("load5") {
         Some(l5) => sf!(64, "{l1:.2} {l5:.2} {:.2}", d.get("load15").unwrap_or(0.0)),
         None => sf!(64, "{l1:.2}"),
     };
-    let nc = st.info.num("cores").unwrap_or(1.0);
-    let x0 = if right { g.r.w.saturating_sub(10 + ulen(&txt)) } else { 0 };
-    let x = x0 + g.text(s, x0, 0, "Load avg: ", PLAIN);
-    g.text(s, x, 0, &txt, cx.pct_style(Some(100.0 * l1 / nc.max(1.0))));
+    let procs = match (d.get("procs.run"), d.get("procs.blk")) {
+        (Some(r), Some(b)) => sf!(32, "  run {r:.0} blk {b:.0}"),
+        (Some(r), None) => sf!(32, "  run {r:.0}"),
+        _ => sf!(32, ""),
+    };
+    let procs = if 10 + ulen(&txt) + ulen(&procs) <= w { procs } else { sf!(32, "") };
+    Some((txt, procs))
+}
+
+/// One part of a line of parts: its text and style.
+pub(super) type Part = (crate::tui::SBuf<40>, Style);
+
+/// Draw `parts` (each after a gap of `gap` cells) up to the first that does
+/// not fit, left-aligned or right-aligned in `g`'s row 0. How many it drew.
+pub(super) fn draw_parts(s: &mut Screen, g: Reg, parts: &[Part], gap: usize, right: bool) -> usize {
+    let mut n = 0;
+    let mut used = 0;
+    for (i, (p, _)) in parts.iter().enumerate() {
+        let need = ulen(p) + if i > 0 { gap } else { 0 };
+        if used + need > g.r.w {
+            break;
+        }
+        used += need;
+        n += 1;
+    }
+    let mut x = if right { g.r.w - used } else { 0 };
+    for (i, (p, sty)) in parts[..n].iter().enumerate() {
+        if i > 0 {
+            x += gap;
+        }
+        x += g.text(s, x, 0, p, *sty);
+    }
+    n
+}
+
+/// Whether the host reports PSI (Linux with pressure stall information):
+/// hosts without it (macOS, kernels with psi=0) get no pressure line.
+pub(super) fn has_psi(st: &State) -> bool {
+    let d = &st.dir;
+    d.get("psi.cpu").is_some() || d.get("psi.mem").is_some() || d.get("psi.io").is_some()
+}
+
+/// The pressure line's parts, most useful first: "pressure", "cpu 2%",
+/// "mem 0%", "io 0%", the largest stall "stall cpu 2ms/s", then the "full"
+/// shares (every task stalled) that are not zero.
+pub(super) fn pressure_parts(st: &State, cx: &Ctx) -> Vec<Part> {
+    let d = &st.dir;
+    let mut parts: Vec<Part> = Vec::new();
+    if !has_psi(st) {
+        return parts;
+    }
+    parts.push((sf!(40, "pressure"), PLAIN));
+    // the summary's default thresholds (psi.mem 10%, psi.io 20%); CPU
+    // stalls are routine on a busy host, worth a colour from half the time
+    let res = [("cpu", "psi.cpu", 50.0), ("mem", "psi.mem", 10.0), ("io", "psi.io", 20.0)];
+    for (name, key, warn) in res {
+        if let Some(v) = d.get(key) {
+            parts.push((sf!(40, "{name} {v:.0}%"), if v >= warn { cx.warn_st() } else { PLAIN }));
+        }
+    }
+    let stall = [("cpu", "stall.cpu"), ("mem", "stall.mem"), ("io", "stall.io")]
+        .iter()
+        .filter_map(|(n, k)| d.get(k).map(|v| (*n, v)))
+        .fold(None, |a: Option<(&str, f64)>, b| if a.is_some_and(|a| a.1 >= b.1) { a } else { Some(b) });
+    if let Some((n, v)) = stall {
+        parts.push((sf!(40, "stall {n} {v:.0}ms/s"), cx.gtext()));
+    }
+    let mut full = sf!(40, "full");
+    for (name, key) in [("cpu", "psi.cpu.f"), ("mem", "psi.mem.f"), ("io", "psi.io.f")] {
+        if let Some(v) = d.get(key).filter(|&v| v >= 1.0) {
+            let _ = write!(full, " {name} {v:.0}%");
+        }
+    }
+    if &*full != "full" {
+        parts.push((full, cx.gtext()));
+    }
+    parts
+}
+
+/// "pressure  cpu 2%  mem 0%  io 0%  stall cpu 2ms/s  full mem 1%"
+/// (Linux PSI), parts dropped from the right when narrow. False (nothing
+/// drawn) on hosts without PSI.
+fn pressure_line(st: &State, s: &mut Screen, g: Reg, right: bool) -> bool {
+    let parts = pressure_parts(st, g.cx);
+    if parts.len() < 2 {
+        return false;
+    }
+    draw_parts(s, g, &parts, 2, right);
+    true
+}
+
+/// The CPU time split: "usr 5%  sys 22%  nice 63%  iow 1%" (what the
+/// graph's `user`, `system`, `nice` and `iowait` choices draw). Empty
+/// without the split.
+pub(super) fn split_parts(st: &State, cx: &Ctx) -> Vec<Part> {
+    let d = &st.dir;
+    let mut parts: Vec<Part> = Vec::new();
+    for (name, key) in [("usr", "cpu.usr"), ("sys", "cpu.sys"), ("nice", "cpu.nice"), ("iow", "cpu.iow")] {
+        if let Some(v) = d.get(key) {
+            parts.push((sf!(40, "{name} {v:.0}%"), cx.pct_style(Some(v))));
+        }
+    }
+    parts
+}
+
+fn split_line(st: &State, s: &mut Screen, g: Reg, right: bool) -> bool {
+    let parts = split_parts(st, g.cx);
+    if parts.len() < 2 {
+        return false;
+    }
+    draw_parts(s, g, &parts, 2, right);
+    true
 }

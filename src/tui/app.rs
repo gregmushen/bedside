@@ -572,7 +572,7 @@ const BG_QUERY_NS: u64 = 5_000_000_000;
 /// How often `follow_btop` looks at btop's config and theme for changes.
 const BTOP_POLL_NS: u64 = 2_000_000_000;
 
-/// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
+/// Zoom levels `--zoom` accepts (0 = live .. 6 = 1 year).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
@@ -615,7 +615,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
     if let Some(d) = dump {
         if d.zoom > 0 {
-            app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
+            app.st.mode = Mode::ALL[(d.zoom as usize).min(Mode::ALL.len() - 1)];
         }
         app.st.show_jobs = d.jobs;
         app.st.show_agents = d.agents && !d.jobs;
