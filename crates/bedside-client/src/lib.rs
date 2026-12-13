@@ -1683,7 +1683,9 @@ mod tests {
     fn a_loss_count_comes_before_closed() {
         let (mut s, d) = subscribed();
         s.malformed_dropped = 3;
-        drop(d);
+        // the end of the stream (dropping the socket with the subscribe
+        // unread would reset it on Linux instead)
+        d.shutdown_write().unwrap();
         let got = s.drain_events().unwrap();
         assert_eq!((got.events.len(), got.malformed.len(), got.malformed_dropped), (0, 0, 3));
         assert!(s.drain_events().unwrap_err().is_closed());
