@@ -337,8 +337,9 @@ example `Delegate=cpu cpuset io memory pids` in a drop-in for
 
 ### `YYYY-MM.jsonl`: summaries
 
-One JSON object per finished job, appended when its cgroup (macOS: its
-process tree, or its lease) disappears (UTC month of the end time). Fields: `v` (1), `lease`, `unit`, `label`, `as`
+One JSON object per finished job, appended 10 s after its cgroup (macOS: its
+process tree, or its lease) disappears, in case it comes back (UTC month of
+the end time). Its `end` is when it was first seen gone, as in `job.ended`. Fields: `v` (1), `lease`, `unit`, `label`, `as`
 (requester), `repo`, `locks` (comma-separated), `start`, `end`, `wall` (s),
 `res_cores`, `res_mem` (bytes) — the reservation from agent-coord —
 `cpu_user_s`, `cpu_sys_s` (cgroup lifetime), `cpu_seen_s` (observed by
