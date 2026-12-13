@@ -78,7 +78,7 @@ pub const P_CPU: &str = "p.cpu";
 pub const P_GPU: &str = "p.gpu";
 /// Apple Neural Engine power: W (scale 10)
 pub const P_ANE: &str = "p.ane";
-/// Apple DRAM power: W (scale 10)
+/// RAPL or Apple DRAM power: W (scale 10)
 pub const P_DRAM: &str = "p.dram";
 /// Mac laptops: power from the adapter: W (scale 10)
 pub const P_IN: &str = "p.in";

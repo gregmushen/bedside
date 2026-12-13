@@ -25,7 +25,9 @@ every 30 s):
   per-process VRAM and SM use.
 - AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
   split.
-- CPU package power from RAPL, via the `bedside-rapl` helper.
+- RAPL package power and, when the first child zone is named `core` or
+  `dram`, CPU core or DRAM power. Reads counters directly when permitted
+  or via the [bedside-rapl helper](../INSTALL.md#cpu-power-on-linux-optional).
 - Process count and coding-agent process counts.
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor

@@ -1,4 +1,4 @@
-//! RAPL energy counters (CPU package and cores): read directly from powercap
+//! RAPL energy counters (CPU package and first child): read directly from powercap
 //! when readable, else through the `bedside-rapl` helper (docs/PROTOCOL.md,
 //! "RAPL helper"), which is installed separately with cap_dac_read_search.
 //!
@@ -87,6 +87,10 @@ fn helper_paths() -> Vec<PathBuf> {
 
 const ZONE_E: [&str; 2] = ["/sys/class/powercap/intel-rapl:0/energy_uj", "/sys/class/powercap/intel-rapl:0:0/energy_uj"];
 const ZONE_M: [&str; 2] = ["/sys/class/powercap/intel-rapl:0/max_energy_range_uj", "/sys/class/powercap/intel-rapl:0:0/max_energy_range_uj"];
+
+pub fn child_name() -> Option<String> {
+    crate::sys::read_small("/sys/class/powercap/intel-rapl:0:0/name")
+}
 
 fn read_counter(f: &File) -> Option<u64> {
     let mut b = [0u8; 32];
@@ -300,7 +304,7 @@ impl Rapl {
         true
     }
 
-    /// Current (pkg, core) energy counters in microjoules.
+    /// Current (pkg, child) energy counters in microjoules.
     fn read(&mut self, now_ns: u64) -> [Option<u64>; 2] {
         let mut out = [None, None];
         match self.mode {
@@ -329,7 +333,7 @@ impl Rapl {
         out
     }
 
-    /// Watts for (pkg, core) since the previous call.
+    /// Watts for (pkg, child) since the previous call.
     pub fn watts(&mut self, now_ns: u64) -> [Option<f64>; 2] {
         let e = self.read(now_ns);
         let mut out = [None, None];
