@@ -158,6 +158,17 @@ pub(super) fn mem_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
         }
         x += in_.text(s, x, ly, &txt, tst) + 1;
     }
+    // paging under the legend while the graph keeps 3 rows, on a second
+    // row what does not fit on the first while it keeps 8
+    let paging = paging_parts(st, cx);
+    if !paging.is_empty() && in_.r.h >= ly + 2 + 3 {
+        ly += 1;
+        let n = draw_parts(s, in_.sub(0, ly, in_.r.w, 1), &paging, 2, false);
+        if n > 0 && n < paging.len() && in_.r.h >= ly + 2 + 8 {
+            ly += 1;
+            draw_parts(s, in_.sub(0, ly, in_.r.w, 1), &paging[n..], 2, false);
+        }
+    }
     if in_.r.h < ly + 2 {
         return;
     }
@@ -383,4 +394,48 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
             in_.text_r(s, in_.r.w, y, &val, PLAIN);
         }
     }
+}
+
+/// A rate for a line of parts: "0", "0.5", "37", "1.2k", "48k", "3.1M".
+pub(super) fn rate_n(v: f64) -> crate::tui::SBuf<16> {
+    let a = v.abs();
+    if a >= 1e6 {
+        sf!(16, "{:.1}M", v / 1e6)
+    } else if a >= 1e4 {
+        sf!(16, "{:.0}k", v / 1e3)
+    } else if a >= 1e3 {
+        sf!(16, "{:.1}k", v / 1e3)
+    } else if a > 0.0 && a < 10.0 && v.fract() != 0.0 {
+        sf!(16, "{v:.1}")
+    } else {
+        sf!(16, "{v:.0}")
+    }
+}
+
+/// The memory box's paging line, most useful first: "swap in 0/s out 0/s"
+/// (pages a second), "faults 12/s" (major faults; macOS page-ins), the
+/// compressor against what it holds ("comp 6.7G (15G, 2.2×)"; Linux
+/// zram) and macOS decompressions ("dcmp 120/s"). Empty without any.
+pub(super) fn paging_parts(st: &State, cx: &Ctx) -> Vec<Part> {
+    let d = &st.dir;
+    let mut parts: Vec<Part> = Vec::new();
+    match (d.get("swap.in"), d.get("swap.out")) {
+        (Some(i), Some(o)) => parts.push((sf!(40, "swap in {}/s out {}/s", rate_n(i), rate_n(o)), if i + o > 0.0 { cx.warn_st() } else { PLAIN })),
+        (Some(i), None) => parts.push((sf!(40, "swap in {}/s", rate_n(i)), PLAIN)),
+        _ => {}
+    }
+    if let Some(f) = d.get("majflt") {
+        parts.push((sf!(40, "faults {}/s", rate_n(f)), PLAIN));
+    }
+    let comp = [("comp", "mem.comp", "mem.comp.orig"), ("zram", "zram.mem", "zram.orig")].into_iter().find_map(|(n, c, o)| Some((n, d.get(c)?, d.get(o)?)));
+    if let Some((n, c, o)) = comp
+        && c > 0.0
+        && o > 0.0
+    {
+        parts.push((sf!(40, "{n} {} ({}, {:.1}×)", cx.mib(c), cx.mib(o), o / c), cx.gtext()));
+    }
+    if let Some(v) = d.get("mem.dcmp") {
+        parts.push((sf!(40, "dcmp {}/s", rate_n(v)), cx.gtext()));
+    }
+    parts
 }

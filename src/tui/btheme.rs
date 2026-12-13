@@ -352,6 +352,8 @@ pub enum CpuStat {
     Total,
     User,
     System,
+    /// niced user time (`cpu.nice`)
+    Nice,
     Iowait,
 }
 
@@ -361,6 +363,7 @@ impl CpuStat {
             CpuStat::Total => "total",
             CpuStat::User => "user",
             CpuStat::System => "system",
+            CpuStat::Nice => "nice",
             CpuStat::Iowait => "iowait",
         }
     }
@@ -369,6 +372,7 @@ impl CpuStat {
             "total" => Some(CpuStat::Total),
             "user" | "usr" => Some(CpuStat::User),
             "system" | "sys" => Some(CpuStat::System),
+            "nice" => Some(CpuStat::Nice),
             "iowait" | "iow" => Some(CpuStat::Iowait),
             _ => None,
         }
@@ -377,7 +381,8 @@ impl CpuStat {
         match self {
             CpuStat::Total => CpuStat::User,
             CpuStat::User => CpuStat::System,
-            CpuStat::System => CpuStat::Iowait,
+            CpuStat::System => CpuStat::Nice,
+            CpuStat::Nice => CpuStat::Iowait,
             CpuStat::Iowait => CpuStat::Total,
         }
     }
@@ -391,6 +396,7 @@ pub enum CpuLower {
     Total,
     User,
     System,
+    Nice,
     Iowait,
 }
 
@@ -402,6 +408,7 @@ impl CpuLower {
             CpuLower::Total => "total",
             CpuLower::User => "user",
             CpuLower::System => "system",
+            CpuLower::Nice => "nice",
             CpuLower::Iowait => "iowait",
         }
     }
@@ -412,6 +419,7 @@ impl CpuLower {
             "total" => Some(CpuLower::Total),
             "user" | "usr" => Some(CpuLower::User),
             "system" | "sys" => Some(CpuLower::System),
+            "nice" => Some(CpuLower::Nice),
             "iowait" | "iow" => Some(CpuLower::Iowait),
             _ => None,
         }
@@ -422,7 +430,8 @@ impl CpuLower {
             CpuLower::Gpu => CpuLower::Total,
             CpuLower::Total => CpuLower::User,
             CpuLower::User => CpuLower::System,
-            CpuLower::System => CpuLower::Iowait,
+            CpuLower::System => CpuLower::Nice,
+            CpuLower::Nice => CpuLower::Iowait,
             CpuLower::Iowait => CpuLower::Auto,
         }
     }

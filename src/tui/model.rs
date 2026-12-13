@@ -145,6 +145,7 @@ impl Tracks {
             "cpu.usr"
                 | "cpu.sys"
                 | "cpu.iow"
+                | "cpu.nice"
                 | "mem.used"
                 | "mem.avail"
                 | "mem.cache"

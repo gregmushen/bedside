@@ -1327,3 +1327,94 @@ fn privacy_labels_keep_their_numbers_across_refreshes_and_views() {
     st.draw(&mut s);
     assert!(line_of(&frame_text(&s), " L1").is_some_and(|l| l.starts_with("job 1")));
 }
+
+#[test]
+fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
+    assert_eq!(Mode::Mo1.step(1), Mode::Mo3);
+    assert_eq!(Mode::Mo3.step(1), Mode::Y1);
+    assert_eq!(Mode::Y1.step(1), Mode::Y1);
+    assert_eq!([Mode::Mo3.name(), Mode::Y1.name()], ["3mo", "1y"]);
+    assert_eq!(ZOOM_LEVELS, 7);
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    // an older daemon (no changes answer): as far as the retention goes
+    st.on_keys(b"------");
+    assert_eq!(st.mode, Mode::Y1);
+    st.on_keys(b"-");
+    assert_eq!(st.mode, Mode::Y1);
+    // history from 40 days ago: 3 months shows all of it, a year is not offered
+    let mut text = String::new();
+    let mut c = proto::changes::Changes::default();
+    c.history_oldest = [Some(sys::now() - 10 * 86400), Some(sys::now() - 40 * 86400), None];
+    proto::changes::write(&mut text, &c);
+    st.on_changes(text.as_bytes());
+    st.mode = Mode::Mo1;
+    st.on_keys(b"-");
+    assert_eq!(st.mode, Mode::Mo3);
+    st.on_keys(b"-");
+    assert_eq!(st.mode, Mode::Mo3, "{}", st.status);
+    assert!(st.status.starts_with("history starts ") && st.status.ends_with("(40d): 3mo shows all of it"), "{}", st.status);
+    // scrolling back stops there too
+    for _ in 0..100 {
+        st.scroll(1);
+    }
+    assert!((st.offset - 40 * 86400).abs() <= 1, "{}", st.offset);
+    st.on_keys(b"+");
+    assert_eq!(st.mode, Mode::Mo1);
+}
+
+#[test]
+fn the_zoomed_window_says_when_its_data_starts() {
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.mode = Mode::Y1;
+    st.z.n = 100;
+    st.z.start = 1_790_000_000;
+    st.z.end = st.z.start + 365 * 86400;
+    for i in 0..100 {
+        st.z.cpu[i] = if i < 90 { f32::NAN } else { 10.0 };
+    }
+    // an older daemon: the window's first bucket with data
+    let first = st.z.start + (st.z.end - st.z.start) * 90 / 100;
+    let want = sf!(24, "since {}", sys::fmt_local(first).get(5..10).unwrap());
+    assert_eq!(st.zoom_since().as_deref(), Some(&*want));
+    // the daemon's oldest data
+    st.hist_oldest = Some(st.z.start + 200 * 86400);
+    let want = sf!(24, "since {}", sys::fmt_local(st.z.start + 200 * 86400).get(5..10).unwrap());
+    assert_eq!(st.zoom_since().as_deref(), Some(&*want));
+    // data from the window's start: nothing to say
+    st.hist_oldest = Some(st.z.start - 1);
+    assert!(st.zoom_since().is_none());
+    st.mode = Mode::Live;
+    assert!(st.zoom_since().is_none());
+}
+
+#[test]
+fn zooming_asks_once_per_connection_how_far_the_history_goes() {
+    use crate::proto::{Conn, Stream};
+    use std::io::Read as _;
+    let cfg = Config::default();
+    let mut st = State::new(&cfg);
+    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+    let (a, mut b) = LocalStream::pair().unwrap();
+    st.conn = Some(Conn::new(Stream::Local(a)));
+    st.mode = Mode::Mo3;
+    st.refresh_zoom(100);
+    let mut buf = vec![0u8; 1 << 16];
+    let n = b.read(&mut buf).unwrap();
+    assert!(n > 5 && buf[4] == proto::req::CHANGES, "the changes request first");
+    st.refresh_zoom(100);
+    let n = b.read(&mut buf).unwrap();
+    assert!(n > 5 && buf[4] == proto::req::QUERY, "then only the history");
+    // an answer from the daemon is taken
+    let mut w = Vec::new();
+    let at = proto::begin(&mut w, resp::CHANGES);
+    w.extend_from_slice(b"t=1800000000\nhistory.oldest.raw=1799000000\nhistory.oldest.15m=1790000000\n");
+    proto::end(&mut w, at);
+    std::io::Write::write_all(&mut b, &w).unwrap();
+    let cn = st.conn.as_mut().unwrap();
+    assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
+    st.drain_frames();
+    assert_eq!(st.hist_oldest, Some(1_790_000_000));
+}
