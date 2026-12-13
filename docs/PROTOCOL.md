@@ -831,8 +831,9 @@ battery  State  (empty unit)  charging        text value
 
 Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
 `power`, `other`, `voltage`, `current` (clients sort unknown groups last).
-Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, or empty
-for a text value. `max` is a meter's upper bound when known (critical
+Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
+(seconds since an alarm was last seen, 0 while it is on), or empty for a
+text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
 
 Sources:
@@ -843,6 +844,11 @@ Sources:
   −273 °C) are dropped. RAPL package/core power, NVIDIA temperature/fan/power
   (NVML), AMD APU power, and the first `power_supply` of type Battery (charge,
   state, health, cycles, power, voltage, current, temperature, time left).
+  On a Raspberry Pi, `power` `Under-voltage`: the firmware alarm
+  (`rpi_volt` `in0_lcrit_alarm`) as `ago` 0 while it is on, the seconds
+  since the daemon last saw it, or the text `no` when it has not seen it
+  since it started (the driver clears the firmware's since-boot bit at
+  every poll, so the daemon's own memory is all there is).
   Read at most every 2 s (drive sensors every 10 s) while asked.
 - **macOS**: every SMC key `T*`, `P*`, `V*`, `I*` of a numeric type, found by
   enumerating the SMC once (about 0.4 s, at the first `n`), grouped by the

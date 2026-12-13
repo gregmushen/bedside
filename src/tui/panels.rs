@@ -1419,6 +1419,14 @@ fn unit_text(cx: &btop::Ctx, e: &sensors::Entry) -> super::SBuf<24> {
         }
         "mAh" => sf!(24, "{:.0}mAh", v),
         "Wh" => sf!(24, "{:.1}Wh", v),
+        // seconds since an alarm was last seen, 0 while it is on
+        "ago" => match v.max(0.0) as u64 {
+            0 => sf!(24, "now"),
+            s @ ..60 => sf!(24, "{s}s ago"),
+            s @ ..3600 => sf!(24, "{}m ago", s / 60),
+            s @ ..86400 => sf!(24, "{}h ago", s / 3600),
+            s => sf!(24, "{}d ago", s / 86400),
+        },
         _ => sf!(24, "{:.0}", v),
     }
 }
@@ -1427,6 +1435,9 @@ fn value_style(cx: &btop::Ctx, e: &sensors::Entry) -> Style {
     let Some(v) = e.value else { return cx.inactive() };
     if e.unit == "C" {
         return cx.temp_style(v);
+    }
+    if e.unit == "ago" && v <= 0.0 {
+        return cx.warn_st();
     }
     if let Some(m) = e.max
         && m > 0.0

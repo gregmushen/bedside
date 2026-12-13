@@ -65,6 +65,20 @@ pub fn write_row(out: &mut String, group: &str, label: &str, unit: &str, value: 
     out.push('\n');
 }
 
+/// The Raspberry Pi firmware's under-voltage alarm: "now" (value 0 in unit
+/// `ago`), `age_s`, the seconds since the daemon last saw it, or "no" when
+/// it has not seen it since it started. (The firmware's own since-boot bit is no help:
+/// the rpi_volt driver clears it at every poll.)
+pub fn write_under_voltage(out: &mut String, alarm: bool, age_s: Option<u64>) {
+    let g = "power";
+    let label = "Under-voltage";
+    match (alarm, age_s) {
+        (true, _) => write_row(out, g, label, "ago", Some(0.0), None),
+        (false, Some(a)) => write_row(out, g, label, "ago", Some(a.max(1) as f64), None),
+        (false, None) => write_text(out, g, label, "no"),
+    }
+}
+
 /// A text value (unit empty): "battery TAB State TAB TAB charging".
 pub fn write_text(out: &mut String, group: &str, label: &str, text: &str) {
     field(out, group);
@@ -688,6 +702,21 @@ fn smc_power_name(key: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn under_voltage_row_says_no_now_or_when() {
+        let mut b = String::from("t=1\n\n");
+        write_under_voltage(&mut b, false, None);
+        write_under_voltage(&mut b, true, Some(0));
+        write_under_voltage(&mut b, false, Some(720));
+        // seen in this very second but already clear: not "now"
+        write_under_voltage(&mut b, false, Some(0));
+        assert_eq!(&b[5..], "power\tUnder-voltage\t\tno\npower\tUnder-voltage\tago\t0\npower\tUnder-voltage\tago\t720\npower\tUnder-voltage\tago\t1\n");
+        let rows = parse(b.as_bytes(), 8);
+        assert_eq!((rows[0].value, rows[0].text.as_str()), (None, "no"));
+        assert_eq!((rows[1].unit.as_str(), rows[1].value), ("ago", Some(0.0)));
+        assert_eq!(rows[2].value, Some(720.0));
+    }
 
     #[test]
     fn n_payload_round_trip() {

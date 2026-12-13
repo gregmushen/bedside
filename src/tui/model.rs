@@ -503,6 +503,22 @@ pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64
     any.then_some((rx, tx))
 }
 
+/// A GPU name without its vendor words, for tight places: "NVIDIA GeForce
+/// RTX 3090" → "RTX 3090", "Apple M1 Pro GPU" → "M1 Pro GPU", "AMD Radeon
+/// RX 7900 XTX" → "RX 7900 XTX". A word stays when what follows it would
+/// not name the GPU ("Radeon (integrated)", "Radeon").
+pub(crate) fn short_gpu_name(name: &str) -> &str {
+    const VENDOR: [&str; 7] = ["NVIDIA ", "GeForce ", "AMD ", "Radeon ", "Apple ", "Intel(R) ", "Intel "];
+    let mut s = name.trim();
+    while let Some(rest) = VENDOR.iter().find_map(|v| s.strip_prefix(v)).map(str::trim_start) {
+        if rest.is_empty() || rest.starts_with('(') {
+            break;
+        }
+        s = rest;
+    }
+    s
+}
+
 /// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
 pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
     info.as_str()
