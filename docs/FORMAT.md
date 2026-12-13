@@ -403,7 +403,9 @@ leaves the tree stops adding. CPU of children that exit between samples is
 counted exactly when a tree member reaps them (the reaper's
 `ri_child_user/system_time` grows by their total; the part already counted
 is subtracted, also when a child and its own children exit in the same
-2 s: what was counted of each goes to the nearest member still there).
+2 s: what was counted of each goes to the nearest member still there,
+and what a process orphaned and reaped by launchd had counted is not held
+against later children).
 Disk bytes and energy have no child totals, so a child's
 use after its last sample, and all of a child that lived less than one
 tick, is not counted (an undercount for jobs of many short processes).

@@ -1447,6 +1447,10 @@ struct Member {
     // child time has not absorbed yet
     cred_u: u64,
     cred_s: u64,
+    // the same for vanished grandchildren and further (their parent
+    // vanished too): used up in the sample that finds them gone, or dropped
+    pass_u: u64,
+    pass_s: u64,
     read_ok: bool,
 }
 
@@ -1465,6 +1469,9 @@ pub const MAX_MEMBERS: usize = 4096;
 pub struct Tree {
     members: Vec<Member>,
     next: Vec<Member>,
+    /// (pid, start) of every process in the table, sorted: built when a
+    /// member vanished, to tell an orphan that runs on from one that exited
+    live: Vec<(i32, u64)>,
     pub u: u64,
     pub s: u64,
     pub rd: u64,
@@ -1515,22 +1522,25 @@ impl Seen for IoMember {
 /// ancestor that was not in `last` (the root's parent, when the tree now
 /// follows it) inherits if it is in `now` and started no later than its
 /// child, so it is not a reused pid.
-fn heir<T: Seen>(last: &[T], now: &[T], gone: &T, outside: impl Fn(i32, u64) -> bool) -> Option<usize> {
+///
+/// The flag is true when the heir is `gone`'s own parent, false when the
+/// walk passed a vanished ancestor.
+fn heir<T: Seen>(last: &[T], now: &[T], gone: &T, outside: impl Fn(i32, u64) -> bool) -> Option<(usize, bool)> {
     let (pid, mut ppid, mut start) = gone.key();
     if outside(pid, start) {
         return None;
     }
     // bounded: a pid cycle in a racy snapshot cannot loop forever
-    for _ in 0..=last.len() {
+    for step in 0..=last.len() {
         let j = last.partition_point(|m| m.key().0 < ppid);
         let Some(a) = last.get(j).filter(|m| m.key().0 == ppid) else {
             let i = now.partition_point(|m| m.key().0 < ppid);
-            return now.get(i).filter(|m| m.key().0 == ppid && m.key().2 <= start).map(|_| i);
+            return now.get(i).filter(|m| m.key().0 == ppid && m.key().2 <= start).map(|_| (i, step == 0));
         };
         let (pid, up, a_start) = a.key();
         let i = now.partition_point(|m| m.key().0 < pid);
         if now.get(i).is_some_and(|m| m.key().0 == pid && m.key().2 == a_start) {
-            return Some(i);
+            return Some((i, step == 0));
         }
         if outside(pid, a_start) {
             return None;
@@ -1538,6 +1548,24 @@ fn heir<T: Seen>(last: &[T], now: &[T], gone: &T, outside: impl Fn(i32, u64) -> 
         (ppid, start) = (up, a_start);
     }
     None
+}
+
+/// What of `jump` (the growth of a member's child time) is new: the part
+/// not already counted as a credit. Credit from its own children (`cred`,
+/// last time's and this time's) is used first and kept until used up;
+/// credit passed from further down (`pass`) is used next, and what is left
+/// of it is dropped unless `keep` (the member's counters are held). The
+/// leftovers go to `out` (credit, pass).
+fn absorb(jump: u64, cred: [u64; 2], pass: [u64; 2], keep: bool, out: [&mut u64; 2]) -> u64 {
+    let cred = cred[0].saturating_add(cred[1]);
+    let pass = pass[0].saturating_add(pass[1]);
+    let take = jump.min(cred);
+    let rest = jump - take;
+    let take_pass = rest.min(pass);
+    let [c, p] = out;
+    *c = cred - take;
+    *p = if keep { pass - take_pass } else { 0 };
+    rest - take_pass
 }
 
 impl Tree {
@@ -1591,18 +1619,42 @@ impl Tree {
         }
         // members that vanished: their counted CPU (and what they held as
         // credit) goes to the credit of the nearest ancestor still here, the
-        // one whose child time it ends up in
+        // one whose child time it ends up in. The process table keeps a
+        // zombie until it is reaped, so a member is gone only once reaped:
+        // by its parent, whose child time has grown by now, or (orphaned)
+        // by launchd. Credit from past a vanished parent is therefore used
+        // up in this sample or dropped: what is left of it was reaped by
+        // launchd and will never show in the heir's child time.
+        let mut live_built = false;
         for o in &self.members {
             if find_in(&next, o.pid, o.start_us).is_some() {
                 continue;
             }
+            if !live_built {
+                self.live.clear();
+                self.live.extend(procs.iter().map(|p| (p.pid, p.start_us)));
+                self.live.sort_unstable();
+                live_built = true;
+            }
             // a process still running outside the tree (orphaned to
             // launchd): no member will reap it
-            let outside = |pid, start| procs.iter().any(|p| p.pid == pid && p.start_us == start);
-            if let Some(p) = heir(&self.members, &next, o, outside) {
+            let live = &self.live;
+            let outside = |pid, start| live.binary_search(&(pid, start)).is_ok();
+            if let Some((p, direct)) = heir(&self.members, &next, o, outside) {
                 let p = &mut next[p];
-                p.cred_u = p.cred_u.saturating_add(o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u));
-                p.cred_s = p.cred_s.saturating_add(o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
+                // its own time and its children's credit are in its
+                // parent's child time; what it held from further down
+                // (unreadable, so not used up) stays credit from further down
+                let (u, s) = (o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u), o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
+                p.pass_u = p.pass_u.saturating_add(o.pass_u);
+                p.pass_s = p.pass_s.saturating_add(o.pass_s);
+                if direct {
+                    p.cred_u = p.cred_u.saturating_add(u);
+                    p.cred_s = p.cred_s.saturating_add(s);
+                } else {
+                    p.pass_u = p.pass_u.saturating_add(u);
+                    p.pass_s = p.pass_s.saturating_add(s);
+                }
             }
         }
         let mut mem = 0u64;
@@ -1612,17 +1664,11 @@ impl Tree {
                 Some(i) => self.members[i],
                 None => Member::default(),
             };
-            let mut dcu = m.usage.cu.saturating_sub(o.usage.cu);
-            let cred = o.cred_u.saturating_add(m.cred_u);
-            let take = dcu.min(cred);
-            dcu -= take;
-            m.cred_u = cred - take;
+            // an unreadable member's counters are held: its credit waits
+            let keep = !m.read_ok;
+            let dcu = absorb(m.usage.cu.saturating_sub(o.usage.cu), [o.cred_u, m.cred_u], [o.pass_u, m.pass_u], keep, [&mut m.cred_u, &mut m.pass_u]);
             self.u = self.u.saturating_add(m.usage.u.saturating_sub(o.usage.u).saturating_add(dcu));
-            let mut dcs = m.usage.cs.saturating_sub(o.usage.cs);
-            let cred = o.cred_s.saturating_add(m.cred_s);
-            let take = dcs.min(cred);
-            dcs -= take;
-            m.cred_s = cred - take;
+            let dcs = absorb(m.usage.cs.saturating_sub(o.usage.cs), [o.cred_s, m.cred_s], [o.pass_s, m.pass_s], keep, [&mut m.cred_s, &mut m.pass_s]);
             self.s = self.s.saturating_add(m.usage.s.saturating_sub(o.usage.s).saturating_add(dcs));
             self.rd = self.rd.saturating_add(m.usage.rd.saturating_sub(o.usage.rd));
             self.wr = self.wr.saturating_add(m.usage.wr.saturating_sub(o.usage.wr));
@@ -1705,7 +1751,7 @@ impl ProcIo {
             }
             // a process moved to another cgroup cannot be told apart from
             // one that exited
-            if let Some(p) = heir(&self.members, &next, o, |_, _| false) {
+            if let Some((p, _)) = heir(&self.members, &next, o, |_, _| false) {
                 let p = &mut next[p];
                 for k in 0..2 {
                     p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
@@ -3243,6 +3289,110 @@ mod tests {
         assert_eq!(tr.u, 109_000);
     }
 
+    /// 11 exits without reaping 12, and launchd reaps the orphaned 12
+    /// before the next snapshot: 12's CPU never reaches the root, so the
+    /// root keeps no credit for it to suppress a later child's CPU with.
+    #[test]
+    fn tree_orphan_reaped_by_launchd_before_the_snapshot_leaves_no_credit() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(100_000, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        // 11 exits (reaped by 10), 12 is orphaned, exits and is reaped by
+        // launchd, all between two samples
+        u.insert(10, cpu(1_000, 2_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        // the root reaps an unrelated child that ran 3000: all of it counts
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+    }
+
+    /// A child's credit waits for its parent while the parent cannot be
+    /// read (its counters held): the reap jump shows when it can again.
+    #[test]
+    fn tree_credit_waits_for_an_unreadable_parent() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(100_000, 0));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7)]), 10, 5, |p| u.get(&p).copied()));
+        // 12 exits and 11 reaps it, 11 exits and 10 reaps it; 10 cannot be
+        // read this time
+        u.remove(&10);
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+        u.insert(10, cpu(1_000, 102_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 103_000);
+    }
+
+    /// In 10 -> 11 -> 12 -> 13, unreadable 11 reaps 12 while launchd reaps
+    /// the orphaned 13; then 10 reaps 11 before 11 is read again. 13's
+    /// credit, held by 11, stays credit from past a vanished parent: it is
+    /// not kept to hide a later child of 10.
+    #[test]
+    fn tree_held_credit_of_an_unreadable_member_that_exits_is_not_kept() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(3_000, 0));
+        u.insert(13, cpu(100_000, 0));
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7), pe(13, 12, 8)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        u.remove(&11);
+        u.remove(&12);
+        u.remove(&13);
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // 10 reaps 11 (its 2000 and the 3000 of 12 it reaped)
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // then an unrelated child that ran 3000: all of it counts
+        u.insert(10, cpu(1_000, 8_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 109_000);
+    }
+
+    /// The cost of one sample in which a 256-deep chain under the root
+    /// vanishes, with 1000 other processes in the table. Run with
+    /// `cargo test --release tree_sample_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn tree_sample_cost() {
+        let mut procs: Vec<ProcEntry> = (0..1000).map(|i| pe(5000 + i, 1, 1)).collect();
+        procs.push(pe(10, 1, 5));
+        for k in 0..256 {
+            procs.push(pe(11 + k, 10 + k, 6 + k as u64));
+        }
+        let full = tree_procs(procs.clone());
+        let mut gone = procs.clone();
+        gone.retain(|p| !(11..11 + 256).contains(&p.pid));
+        let gone = tree_procs(gone);
+        let read = |p: i32| Some(cpu(p as u64, 0));
+        let n = 20;
+        let mut spent = std::time::Duration::ZERO;
+        for _ in 0..n {
+            let mut tr = Tree::default();
+            assert!(tr.sample(&full, 10, 5, read));
+            let t = std::time::Instant::now();
+            assert!(tr.sample(&gone, 10, 5, read));
+            spent += t.elapsed();
+        }
+        println!("tree_sample_cost: {:.3} ms per sample with the chain vanishing", spent.as_secs_f64() * 1e3 / n as f64);
+    }
+
     /// A process of [`TreeSim`]: its counters as the kernel keeps them.
     #[derive(Clone, Copy)]
     struct SimProc {
@@ -3258,13 +3408,18 @@ mod tests {
     /// Random process trees under a root (pid 10) on a host of `NCORES`
     /// cores: forks, children that live less than a tick, subtrees that
     /// exit bottom up within one tick (each parent reaping its children),
-    /// orphans, and pids reused from a small pool. `real` is the CPU every
-    /// process of the tree really used while in it.
+    /// orphans (some reaped by launchd before the next snapshot), processes
+    /// that cannot be read at some samples, and pids reused from a small
+    /// pool. `real` is the CPU every process of the tree really used while
+    /// in it.
     struct TreeSim {
         rng: u64,
         procs: Vec<SimProc>,
         next_start: u64,
         orphans: bool,
+        /// some processes cannot be read at a sample (`hidden`)
+        unreadable: bool,
+        hidden: Vec<i32>,
         budget: u64,
         real: u64,
     }
@@ -3315,6 +3470,14 @@ mod tests {
             for k in kids {
                 if self.orphans && self.rand(3) == 0 {
                     self.procs.iter_mut().find(|p| p.pid == k).unwrap().ppid = 1;
+                    // and maybe exits and is reaped by launchd before the
+                    // next snapshot (its own children orphaned in turn)
+                    if self.rand(2) == 0 {
+                        self.procs.retain(|p| p.pid != k);
+                        for p in self.procs.iter_mut().filter(|p| p.ppid == k) {
+                            p.ppid = 1;
+                        }
+                    }
                 } else {
                     self.exit(k);
                 }
@@ -3371,12 +3534,26 @@ mod tests {
                 }
             }
         }
+        /// Which processes (not the root) cannot be read at the next sample.
+        fn hide(&mut self) {
+            self.hidden.clear();
+            if self.unreadable {
+                for i in 0..self.procs.len() {
+                    if self.procs[i].pid != 10 && self.rand(4) == 0 {
+                        self.hidden.push(self.procs[i].pid);
+                    }
+                }
+            }
+        }
         fn table(&self) -> Vec<ProcEntry> {
             let mut v: Vec<ProcEntry> = self.procs.iter().map(|p| pe(p.pid, p.ppid, p.start)).collect();
             v.push(pe(99, 1, 0));
             tree_procs(v)
         }
         fn usage(&self, pid: i32) -> Option<Usage> {
+            if self.hidden.contains(&pid) {
+                return None;
+            }
             let p = self.procs.iter().find(|p| p.pid == pid)?;
             Some(Usage { u: p.u, s: p.s, cu: p.cu, cs: p.cs, ..Default::default() })
         }
@@ -3384,23 +3561,30 @@ mod tests {
 
     /// Property: whatever the trees do, a tick never counts more CPU than
     /// the tree really used in it (so never more cores than the host has),
-    /// the total never exceeds what the processes really used, and when
-    /// everything is reaped inside the tree the total is exact.
+    /// the total never exceeds what the processes really used, when
+    /// everything is reaped inside the tree the total is exact, and no
+    /// credit is left over afterwards to hide a later child's CPU.
     #[test]
     fn tree_cpu_never_exceeds_what_the_processes_used() {
-        for seed in 0..300u64 {
-            for orphans in [false, true] {
-                let mut sim = TreeSim { rng: seed * 2 + orphans as u64, procs: Vec::new(), next_start: 100, orphans, budget: 0, real: 0 };
+        for seed in 0..1000u64 {
+            for (orphans, unreadable) in [(false, false), (true, false), (false, true), (true, true)] {
+                let rng = seed * 4 + orphans as u64 * 2 + unreadable as u64;
+                let mut sim = TreeSim { rng, procs: Vec::new(), next_start: 100, orphans, unreadable, hidden: Vec::new(), budget: 0, real: 0 };
                 sim.procs.push(SimProc { pid: 10, ppid: 1, start: 5, u: 0, s: 0, cu: 0, cs: 0 });
                 let mut tr = Tree::default();
                 assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
                 for t in 0..40 {
                     let (before, real0) = (tr.u + tr.s, sim.real);
                     sim.tick();
+                    sim.hide();
                     assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
-                    let (counted, used) = (tr.u + tr.s - before, sim.real - real0);
-                    assert!(counted <= used, "seed {seed} orphans {orphans} tick {t}: counted {counted} > used {used}");
-                    assert!(counted <= NCORES * TICK_NS, "seed {seed} tick {t}: {} cores", counted as f64 / TICK_NS as f64);
+                    // (a process read again after being unreadable adds the
+                    // ticks it missed at once)
+                    if !unreadable {
+                        let (counted, used) = (tr.u + tr.s - before, sim.real - real0);
+                        assert!(counted <= used, "seed {seed} orphans {orphans} tick {t}: counted {counted} > used {used}");
+                        assert!(counted <= NCORES * TICK_NS, "seed {seed} tick {t}: {} cores", counted as f64 / TICK_NS as f64);
+                    }
                     assert!(tr.u + tr.s <= sim.real, "seed {seed} tick {t}: total {} > real {}", tr.u + tr.s, sim.real);
                 }
                 // the root reaps all that is left of its tree
@@ -3408,10 +3592,16 @@ mod tests {
                 for k in kids {
                     sim.exit(k);
                 }
+                sim.hidden.clear();
                 assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
                 if !orphans {
-                    assert_eq!(tr.u + tr.s, sim.real, "seed {seed}");
+                    assert_eq!(tr.u + tr.s, sim.real, "seed {seed} unreadable {unreadable}");
                 }
+                // no credit is left over to hide a later child's CPU
+                let before = tr.u + tr.s;
+                sim.procs.iter_mut().find(|p| p.pid == 10).unwrap().cu += 3_000;
+                assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
+                assert_eq!(tr.u + tr.s - before, 3_000, "seed {seed} orphans {orphans} unreadable {unreadable}");
             }
         }
     }
