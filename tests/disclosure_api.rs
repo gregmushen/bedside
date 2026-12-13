@@ -391,7 +391,11 @@ fn setup_jobs(tag: &str, api: &str) -> Setup {
     // agent-coord scopes
     std::fs::create_dir_all(dir.join("cg")).unwrap();
     let cg = dir.join("cg").display().to_string().replace('\\', "/");
-    setup_with(&dir, &format!("jobs = true\nagent_coord_dir = \"{ac}\"\ncgroup_root = \"{cg}\""), &format!("{api}\n[alerts.rules]\ndone = \"jobs.done\"\n"))
+    setup_with(
+        &dir,
+        &format!("jobs = true\nagent_coord_dir = \"{ac}\"\ncgroup_root = \"{cg}\""),
+        &format!("{api}\n[alerts]\n# never a real desktop notification from a test\ndesktop = false\n[alerts.rules]\ndone = \"jobs.done\"\n"),
+    )
 }
 
 /// "YYYY-MM" of the Unix time `t` (UTC), as the month files are named.
