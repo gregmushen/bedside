@@ -1455,7 +1455,10 @@ mod tests {
         events_frame(&mut out, 105_000, &[job("L6")]);
         d.write_all(&out).unwrap();
         drop(d);
-        assert_eq!(s.events().unwrap().len(), 1);
+        let e = s.next_event(Some(Duration::from_secs(5))).unwrap();
+        assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease == "L6"));
+        // the end may take a moment to show
+        assert!(s.next_event(Some(Duration::from_secs(5))).unwrap_err().is_closed());
         assert!(s.events().unwrap_err().is_closed());
     }
 
