@@ -6,6 +6,7 @@
 //! days are right in any zone, DST changes included. `host` asks for the
 //! daemon's own days instead (the machine's zone, as it was at each date).
 use crate::json::Value;
+use crate::proto::agents::{Agents, Period};
 use crate::proto::usage::{self, AgentsRequest};
 use crate::tz::Zone;
 use std::sync::OnceLock;
@@ -109,36 +110,22 @@ fn period_name(i: usize, from: i64, to: i64) -> String {
 
 /// An answer to `encode_periods` with `ranges`, rewritten with `today`,
 /// `periods` and `oldest` in `view`'s zone in place of the daemon's, so
-/// the views read one form. None: nothing to rewrite (no ranges, `host`,
-/// not JSON); the answer is used as it is.
-pub fn localize(payload: &[u8], view: &View) -> Option<Vec<u8>> {
-    let z = view.zone()?;
-    let Ok(Value::Obj(kv)) = crate::json::parse(std::str::from_utf8(payload).ok()?) else { return None };
-    let ranges = kv.iter().find(|(k, _)| k == "ranges").and_then(|(_, v)| v.as_arr())?;
-    let rows = |r: &Value| r.get("rows").cloned().unwrap_or(Value::Arr(Vec::new()));
-    let span = |r: &Value| (r.num_of("from").unwrap_or(0.0) as i64, r.num_of("to").unwrap_or(0.0) as i64);
-    let periods: Vec<Value> = ranges
-        .iter()
+/// the views read one form. False: nothing to rewrite (no ranges, or
+/// `host`); the answer stays as it is.
+pub fn localize(a: &mut Agents, view: &View) -> bool {
+    let Some(z) = view.zone() else { return false };
+    if a.ranges.is_empty() {
+        return false;
+    }
+    let ranges = std::mem::take(&mut a.ranges);
+    a.today = ranges.first().map(|r| r.rows.clone()).unwrap_or_default();
+    a.periods = ranges
+        .into_iter()
         .enumerate()
-        .map(|(i, r)| {
-            let (from, to) = span(r);
-            Value::Obj(vec![("name".into(), Value::Str(period_name(i, from, to))), ("from".into(), Value::Str(z.date(from))), ("kinds".into(), rows(r))])
-        })
+        .map(|(i, r)| Period::default().with_name(period_name(i, r.from, r.to)).with_from(z.date(r.from)).with_kinds(r.rows))
         .collect();
-    let today = ranges.first().map(rows);
-    let oldest = kv.iter().find(|(k, _)| k == "oldest_t").and_then(|(_, v)| v.as_f64()).map(|t| Value::Str(z.date(t as i64)));
-    let mut out: Vec<(String, Value)> =
-        kv.iter().filter(|(k, _)| !matches!(k.as_str(), "today" | "periods" | "oldest" | "ranges" | "oldest_t")).cloned().collect();
-    if let Some(t) = today {
-        out.push(("today".into(), t));
-    }
-    out.push(("periods".into(), Value::Arr(periods)));
-    if let Some(o) = oldest {
-        out.push(("oldest".into(), o));
-    }
-    let mut s = String::with_capacity(payload.len());
-    Value::Obj(out).write(&mut s);
-    Some(s.into_bytes())
+    a.oldest = a.oldest_t.take().map(|t| z.date(t));
+    true
 }
 
 /// The rows of an answer's `ranges` (by kind, model and repository, one
@@ -212,16 +199,17 @@ mod tests {
             {"from":86400,"to":172800,"rows":[{"kind":"claude","tok":3}]},
             {"from":0,"to":86400,"rows":[]},
             {"from":-432000,"to":172800,"rows":[{"kind":"claude","tok":5}]}],"oldest_t":0,"spark":[1,2]}"#;
-        let out = localize(ans, &View::Zone(Zone::Utc)).unwrap();
-        let v = crate::json::parse(std::str::from_utf8(&out).unwrap()).unwrap();
-        assert_eq!(v.get("today").and_then(Value::as_arr).unwrap()[0].num_of("tok"), Some(3.0));
-        let ps = v.get("periods").and_then(Value::as_arr).unwrap();
-        let names: Vec<(&str, &str)> = ps.iter().map(|p| (p.str_of("name"), p.str_of("from"))).collect();
+        let mut a = crate::proto::agents::parse(ans).unwrap();
+        assert!(localize(&mut a, &View::Zone(Zone::Utc)));
+        assert_eq!(a.today[0].tokens.total, 3);
+        let names: Vec<(&str, &str)> = a.periods.iter().map(|p| (p.name.as_str(), p.from.as_str())).collect();
         assert_eq!(names, [("today", "1970-01-02"), ("yesterday", "1970-01-01"), ("7d", "1969-12-27")]);
-        assert_eq!(v.str_of("oldest"), "1970-01-01");
-        assert!(v.get("ranges").is_none() && v.get("spark").is_some());
-        assert!(localize(ans, &View::Host).is_none());
-        assert!(localize(br#"{"t":1,"periods":[]}"#, &View::Zone(Zone::Utc)).is_none(), "an answer without ranges stays");
+        assert_eq!(a.oldest.as_deref(), Some("1970-01-01"));
+        assert!(a.ranges.is_empty() && a.oldest_t.is_none() && a.spark == [1, 2]);
+        let mut a = crate::proto::agents::parse(ans).unwrap();
+        assert!(!localize(&mut a, &View::Host));
+        let mut a = crate::proto::agents::parse(br#"{"t":1,"periods":[]}"#).unwrap();
+        assert!(!localize(&mut a, &View::Zone(Zone::Utc)), "an answer without ranges stays");
         let rows = day_rows(&crate::json::parse(std::str::from_utf8(ans).unwrap()).unwrap(), &Zone::Utc);
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].str_of("day"), rows[0].str_of("kind")), ("1970-01-02", "claude"));

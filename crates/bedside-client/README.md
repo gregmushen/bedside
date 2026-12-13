@@ -54,7 +54,9 @@ whole multiples of the step, for bars that stay put between requests.
 
 `Client::agents(&AgentsRequest)` (and `Subscription::agents`) asks for
 the coding agents with typed flags (per-day rows since a time, no details,
-periods, rates without some kinds of tokens) and returns the JSON text.
+periods, rates without some kinds of tokens) and returns the answer typed
+(`proto::agents::Agents`: the sessions, totals per kind for today, per
+period, per day and per range, plan limits, tokens per minute).
 `Client::alerts()` returns the daemon's active and recently cleared alerts
 parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
 (`Info::serves_alerts()`); one without alert rules answers
@@ -68,8 +70,8 @@ value and upper bound), from daemons whose info has `sensors=1`
 (`Info::serves_sensors()`; the info names no sensors, the answer does);
 `sensors_at_most(n)` keeps the first `n` readings (`Sensors::truncated`
 says whether there were more). `Client::jobs(&JobsRequest)` returns the
-jobs' JSON text (live, and with `finished_since(t)` the finished ones,
-`grouped()` by label), `job_series("L123")` one job's series as a history
+jobs typed (`proto::jobs::Jobs`: the running ones, and with
+`finished_since(t)` the finished ones, `grouped()` summed by label), `job_series("L123")` one job's series as a history
 answer, and `reload()` reloads the daemon's config file (local socket
 only).
 
@@ -318,8 +320,8 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:
   `info`, `directory`, `sample`, `history`, `events` (an `H` frame of
-  typed events), `changes`, `sensors`, `listening`, `alerts` (their
-  answers, typed), `error`, `request` (what the client sent, checked as a
+  typed events), `changes`, `sensors`, `listening`, `alerts`,
+  `processes`, `agents`, `jobs` (their answers, typed), `error`, `request` (what the client sent, checked as a
   daemon checks it: a malformed request is answered with the daemon's `E`
   and fails the test, and one over the request limit closes the
   connection as soon as its length is in; `raw_request` takes it

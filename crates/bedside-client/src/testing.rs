@@ -227,6 +227,66 @@ impl FakeDaemon {
         self.frame(resp::ALERTS, text.as_bytes())
     }
 
+    /// Send a processes answer (`P`) of `p`, as for a `p` request
+    /// ([`Client::processes`], [`Client::processes_report`]).
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::{Process, Processes, SortKey};
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// let sh = Process::default().with_pid(42).with_name("sh").with_cpu(12.5).with_mem(4096);
+    /// daemon.processes(&Processes::default().with_sort(SortKey::Cpu).with_procs(1).with_processes([sh])).unwrap();
+    /// let got = client.processes(SortKey::Cpu, 10).unwrap();
+    /// assert_eq!((got[0].pid, got[0].cpu, got[0].mem), (42, Some(12.5), Some(4096)));
+    /// ```
+    pub fn processes(&mut self, p: &proto::procs::Processes) -> io::Result<()> {
+        let mut text = String::new();
+        proto::procs::write(&mut text, p);
+        self.frame(resp::PROCS, text.as_bytes())
+    }
+
+    /// Send a coding-agents answer (`G`) of `a`, as for a `g` request
+    /// ([`Client::agents`]). A test of a malformed answer sends its own
+    /// text with [`FakeDaemon::frame`] (type [`resp::AGENTS`]).
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::proto::agents::{Agents, Session, SessionState, Usage};
+    /// use bedside_client::AgentsRequest;
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// let s = Session::new("claude", SessionState::Working).with_tok_min(900.0).with_cost(0.5);
+    /// daemon.agents(&Agents::default().with_t(1_800_000_000).with_live([s]).with_today([Usage::new("claude").with_cost(2.5)])).unwrap();
+    /// let got = client.agents(&AgentsRequest::new()).unwrap();
+    /// assert_eq!((got.working().count(), got.today[0].cost), (1, Some(2.5)));
+    /// ```
+    pub fn agents(&mut self, a: &proto::agents::Agents) -> io::Result<()> {
+        let mut text = String::new();
+        proto::agents::write(&mut text, a);
+        self.frame(resp::AGENTS, text.as_bytes())
+    }
+
+    /// Send a jobs answer (`J`) of `j`, as for a `j` request
+    /// ([`Client::jobs`]).
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::proto::jobs::{Job, Jobs};
+    /// use bedside_client::JobsRequest;
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// let build = Job::new("L7").with_label("build").with_now([("cpu".to_string(), 3.5)]);
+    /// daemon.jobs(&Jobs::default().with_live([build])).unwrap();
+    /// let got = client.jobs(&JobsRequest::new()).unwrap();
+    /// assert_eq!((got.live[0].label.as_str(), got.live[0].now("cpu")), ("build", Some(3.5)));
+    /// ```
+    pub fn jobs(&mut self, j: &proto::jobs::Jobs) -> io::Result<()> {
+        let mut text = String::new();
+        proto::jobs::write(&mut text, j);
+        self.frame(resp::JOBS, text.as_bytes())
+    }
+
     /// Send an error answer (`E`): one of [`proto::err`], or any name.
     pub fn error(&mut self, name: &str) -> io::Result<()> {
         self.frame(resp::ERR, name.as_bytes())

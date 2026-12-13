@@ -12,7 +12,7 @@
 //! start so its answer is told apart from the cards' history).
 use super::super::SBuf;
 use super::*;
-use crate::json::{self, Value};
+use crate::proto::agents::{Agents, Usage};
 use crate::textfmt::{count, money};
 
 /// How often the period view asks each host.
@@ -211,25 +211,22 @@ pub(super) fn ask_live_jobs(h: &mut FHost, now_ns: u64) {
 
 /// The agents' totals per period in an agents answer (all kinds summed);
 /// a daemon without periods: today's.
-pub(super) fn ag_periods(payload: &[u8]) -> Vec<AgPeriod> {
-    let Some(v) = std::str::from_utf8(payload).ok().and_then(|t| json::parse(t).ok()) else { return Vec::new() };
-    let sum = |name: &str, kinds: &[Value]| {
+pub(super) fn ag_periods(a: &Agents) -> Vec<AgPeriod> {
+    let sum = |name: &str, kinds: &[Usage]| {
         let mut p = AgPeriod { name: name.into(), tok: 0.0, cost: None, sessions: 0.0 };
         for k in kinds {
-            p.tok += k.num_of("tok").unwrap_or(0.0);
-            p.sessions += k.num_of("sessions").unwrap_or(0.0);
-            if let Some(c) = k.num_of("cost") {
+            p.tok += k.tokens.total as f64;
+            p.sessions += k.sessions as f64;
+            if let Some(c) = k.cost {
                 p.cost = Some(p.cost.unwrap_or(0.0) + c);
             }
         }
         p
     };
-    let arr = |o: &Value, k: &str| -> Vec<Value> { o.get(k).and_then(Value::as_arr).map(<[Value]>::to_vec).unwrap_or_default() };
-    let periods = arr(&v, "periods");
-    if periods.is_empty() {
-        return vec![sum("today", &arr(&v, "today"))];
+    if a.periods.is_empty() {
+        return vec![sum("today", &a.today)];
     }
-    periods.iter().map(|p| sum(p.str_of("name"), &arr(p, "kinds"))).collect()
+    a.periods.iter().map(|p| sum(&p.name, &p.kinds)).collect()
 }
 
 // ------------------------------------------------------------- order
@@ -830,7 +827,7 @@ fn refresh_agents(f: &mut Fleet) {
     for h in &mut f.hosts {
         if h.agents.at_ns != h.ag_at_ns {
             h.ag_at_ns = h.agents.at_ns;
-            h.ag_periods = if h.agents.raw.is_empty() { Vec::new() } else { ag_periods(&h.agents.raw) };
+            h.ag_periods = h.agents.ans.as_ref().map(ag_periods).unwrap_or_default();
         }
     }
 }
@@ -1372,13 +1369,13 @@ mod tests {
         let ans = br#"{"t":1,"live":[],"today":[{"kind":"claude","tok":1}],
           "periods":[{"name":"today","kinds":[{"kind":"claude","tok":5,"cost":1.5,"sessions":2},{"kind":"codex","tok":7,"sessions":1}]},
                      {"name":"7d","kinds":[{"kind":"claude","tok":100}]}]}"#;
-        let p = ag_periods(ans);
+        let parse = |t: &[u8]| ag_periods(&crate::proto::agents::parse(t).unwrap());
+        let p = parse(ans);
         assert_eq!(p[0], AgPeriod { name: "today".into(), tok: 12.0, cost: Some(1.5), sessions: 3.0 });
         assert_eq!(p[1].tok, 100.0);
         assert_eq!(p[1].cost, None);
-        let old = ag_periods(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3,"cost":0.25}]}"#);
+        let old = parse(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3,"cost":0.25}]}"#);
         assert_eq!(old, vec![AgPeriod { name: "today".into(), tok: 3.0, cost: Some(0.25), sessions: 0.0 }]);
-        assert!(ag_periods(b"not json").is_empty());
     }
 
     /// A power query's answer as the daemon sends it: `p.pkg` at `w` watts
@@ -1431,7 +1428,7 @@ mod tests {
             h.energy = Some(Energy { start, wh: 1000.0 * (i + 1) as f64, covered_s: 36000.0 });
             let body =
                 format!(r#"{{"t":1,"live":[],"periods":[{{"name":"today","kinds":[{{"kind":"claude","tok":{},"cost":{},"sessions":1}}]}}]}}"#, 1000 * i, i);
-            keep_answer(&mut h.agents, body.as_bytes());
+            keep_answer(&mut h.agents, crate::proto::agents::parse(body.as_bytes()).unwrap());
         }
         assert!(f.on_key(b'e', 0));
         assert!(f.period_on);
