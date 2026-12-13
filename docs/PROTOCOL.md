@@ -587,7 +587,7 @@ newlines (control characters become spaces; a text value is at most
 | `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
 | `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, and the label and unit as `j` gives them |
 | `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end; the same `end` as its `j` summary and its `jobs.done` alert, which follow about 10 s later) |
-| `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out when not known; `name` (empty when not known); `args` where `[api] proc_args` allows |
+| `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
 | `alert.fired` | an alert fires | the fields of a `W` line (`state=active`, ...) |
 | `alert.cleared` | it clears | the fields of a `W` line (`state=cleared`, `until`, ...) |

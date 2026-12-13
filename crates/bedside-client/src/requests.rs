@@ -382,7 +382,9 @@ impl Client {
     ///
     /// let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
     /// if !c.info()?.serves_changes() {
-    ///     // an older daemon: fetch everything, as without a cursor
+    ///     // an older daemon: no `y`, so fetch everything it keeps and
+    ///     // keep no cursor
+    ///     return Ok(());
     /// }
     /// let ch = c.changes(&cursor.unwrap_or_default())?;
     /// if ch.full {

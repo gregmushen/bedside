@@ -267,8 +267,8 @@ fn get<'a>(fields: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
 /// knows (no `ev`, an unknown name, or fields it needs missing). A
 /// listener event needs `proto`, `addr` and `port`, which a daemon always
 /// sends (a socket is known by them, from the kernel's tables, also when
-/// its process cannot be read: then `pid`, `ppid` and `uid` are left out);
-/// one without them is not an event of a daemon.
+/// its process cannot be read); `pid`, `ppid` and `uid` are each left out
+/// when not known. One without them is not an event of a daemon.
 pub fn parse_line(line: &str) -> Option<EventKind> {
     let line = line.trim_end_matches(['\r', '\n']);
     let fields: Vec<(&str, &str)> = line.split('\t').filter_map(|f| f.split_once('=')).collect();
