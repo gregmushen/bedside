@@ -27,7 +27,7 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     match crate::proto::open(&cfg.socket) {
         Ok(mut cn) => {
             let mut b = Vec::new();
-            proto::simple(&mut b, proto::req::INFO);
+            proto::empty_frame(&mut b, proto::req::INFO);
             let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
             let _ = writeln!(o, "daemon     running ({})", cfg.socket);
             let info = String::from_utf8_lossy(&info).into_owned();
@@ -137,7 +137,7 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
         }
     })?;
     let mut b = Vec::new();
-    proto::simple(&mut b, proto::req::RELOAD);
+    proto::empty_frame(&mut b, proto::req::RELOAD);
     let m = cn.request(&b, resp::RELOADED, crate::proto::ms(5000)).map_err(|e| io::Error::other(format!("reload: {}", crate::proto::conn_why(&e))))?;
     print(&format!("{}\n", String::from_utf8_lossy(&m)))
 }
@@ -170,12 +170,12 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
     }
     if let Ok(mut cn) = opened {
         let mut b = Vec::new();
-        proto::simple(&mut b, proto::req::INFO);
+        proto::empty_frame(&mut b, proto::req::INFO);
         let info = cn.request(&b, resp::INFO, crate::proto::ms(3000)).unwrap_or_default();
         let serves = proto::info::Info::parse(&info).serves_storage_cfg();
         if serves {
             let mut b = Vec::new();
-            proto::simple(&mut b, proto::req::STORAGE);
+            proto::empty_frame(&mut b, proto::req::STORAGE);
             let t =
                 cn.request(&b, resp::STORAGE, crate::proto::ms(10_000)).map_err(|e| io::Error::other(format!("storage: {}", crate::proto::conn_why(&e))))?;
             input = Some(Input::from_facts(&proto::storage::parse(&t)));
@@ -242,7 +242,7 @@ dry run: nothing written
     match daemon {
         Some((mut cn, true)) => {
             let mut b = Vec::new();
-            proto::storage::encode_set(&mut b, &sp::settings(&st, auto));
+            proto::storage::set_frame(&mut b, &sp::settings(&st, auto));
             let m =
                 cn.request(&b, resp::RELOADED, crate::proto::ms(10_000)).map_err(|e| io::Error::other(format!("not set: {}", crate::proto::conn_why(&e))))?;
             let _ = writeln!(
@@ -267,7 +267,7 @@ wrote {}",
             match d {
                 Some((mut cn, _)) => {
                     let mut b = Vec::new();
-                    proto::simple(&mut b, proto::req::RELOAD);
+                    proto::empty_frame(&mut b, proto::req::RELOAD);
                     match cn.request(&b, resp::RELOADED, crate::proto::ms(5000)) {
                         Ok(_) => o.push_str(
                             "; the daemon reloaded it

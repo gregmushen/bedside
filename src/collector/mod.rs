@@ -343,7 +343,7 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     let mut c = connect(t).map_err(|e| why(&e))?;
     c.set_timeout(Some(REQ_TIMEOUT));
     let mut b = Vec::with_capacity(8);
-    crate::proto::simple(&mut b, crate::proto::req::INFO);
+    crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
     let info_raw = c.request(&b, crate::proto::resp::INFO).map_err(|e| why(&e))?;
     let info = String::from_utf8_lossy(&info_raw).into_owned();
     let proto_v = copy::kv(&info, "proto").unwrap_or("");

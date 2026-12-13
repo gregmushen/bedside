@@ -14,8 +14,8 @@ use std::time::Duration;
 /// The coding-agents request (`g`, [`usage::AgentsRequest`]) without
 /// ranges: per-day rows from `since` (0: none), `flags` (`AGENTS_*`), and
 /// the last `days` days as a period (0: none) with `AGENTS_PERIODS`.
-pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
-    usage::encode(b, &usage::AgentsRequest::new(since, flags, days));
+pub fn agents_frame(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
+    usage::request_frame(b, &usage::AgentsRequest::new(since, flags, days));
 }
 
 /// A timeout of `n` milliseconds, as the client calls take it.

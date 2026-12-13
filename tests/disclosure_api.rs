@@ -439,7 +439,7 @@ fn the_safe_view_names_jobs_generically() {
     let secrets = ["secret-label", "secret-unit", "secret-agent", "secret-repo", "secret-live"];
     let jobs_of = |c: &mut Client, flags: u8| {
         let mut b = Vec::new();
-        proto::encode_jobs(&mut b, 1, flags);
+        proto::jobs_frame(&mut b, 1, flags);
         String::from_utf8(c.request(&b, proto::resp::JOBS).unwrap()).unwrap()
     };
     for (tag, api, safe_via) in [("jtok", "auth = \"required\"\nagent_details = \"local\"", Via::Token), ("joff", "auth = \"off\"", Via::Open)] {

@@ -91,9 +91,9 @@ pub fn encode_periods(b: &mut Vec<u8>, flags: u8, days: u16, view: &View, now: i
     match view.zone() {
         Some(z) => {
             let r = AgentsRequest::new(0, flags, 0).with_ranges(usage::BY_KIND, period_ranges(z, now, days));
-            usage::encode(b, &r);
+            usage::request_frame(b, &r);
         }
-        None => crate::proto::encode_agents(b, 0, flags | crate::proto::AGENTS_PERIODS, days),
+        None => crate::proto::agents_frame(b, 0, flags | crate::proto::AGENTS_PERIODS, days),
     }
 }
 

@@ -138,7 +138,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
         let t = now.load(Ordering::SeqCst);
         let mut out = Vec::new();
         match body[0] {
-            proto::auth::req::HELLO => proto::auth::encode_challenge(&mut out, proto::auth::Mode::Off, None),
+            proto::auth::req::HELLO => proto::auth::challenge_frame(&mut out, proto::auth::Mode::Off, None),
             req::INFO => {
                 let at = proto::begin(&mut out, resp::INFO);
                 out.extend_from_slice(format!("host=src\nversion=0.4.0\nproto={}\ninterval=1\nbaseline_watts=30\n", proto::VERSION).as_bytes());
@@ -153,7 +153,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                     out.u32le(sc);
                 }
                 proto::end(&mut out, at);
-                proto::encode_live(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
+                proto::live_frame(&mut out, t * 1000, (0..NAMES.len()).map(|k| val(k, t)));
             }
             req::QUERY => {
                 queries.fetch_add(1, Ordering::SeqCst);
@@ -165,7 +165,7 @@ fn serve(mut c: crate::sys::LocalStream, root: &Path, now: &AtomicI64, queries: 
                 let tier = store::pick_tier(&store::Tiers::default(), start, step, t);
                 let mut res = QueryResult::new(&refs, start, stop, step, tier.name);
                 store::query_files(root, &tier, &mut res);
-                proto::encode_history(&mut out, &res, None).unwrap();
+                proto::history_frame(&mut out, &res, None).unwrap();
             }
             _ => {
                 let at = proto::begin(&mut out, resp::ERR);

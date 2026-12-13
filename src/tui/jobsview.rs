@@ -440,8 +440,8 @@ pub fn periods(c: u16) -> Vec<u16> {
 
 /// The jobs request: live jobs and those that ended at or after `since`
 /// (`Feed::since`).
-pub fn encode_request(b: &mut Vec<u8>, since: i64) {
-    crate::proto::encode_jobs(b, since, 0);
+pub fn request_frame(b: &mut Vec<u8>, since: i64) {
+    crate::proto::jobs_frame(b, since, 0);
 }
 
 fn rows(v: Option<&Value>, max: usize) -> Vec<Row> {
@@ -453,15 +453,13 @@ fn dur(s: f64) -> SBuf<24> {
 }
 
 /// The request for one job's series (`k`): its lease id or unit.
-pub fn encode_series_request(b: &mut Vec<u8>, key: &str) {
-    let at = crate::proto::begin(b, crate::proto::req::JOB_SERIES);
-    crate::proto::str16(b, key);
-    crate::proto::end(b, at);
+pub fn series_request_frame(b: &mut Vec<u8>, key: &str) {
+    crate::proto::job_series_frame(b, key);
 }
 
 /// The request for the totals by label of the last `days` days.
-pub fn encode_groups_request(b: &mut Vec<u8>, days: u16, now: i64) {
-    crate::proto::encode_jobs(b, now - days as i64 * DAY, crate::proto::JOBS_GROUPS);
+pub fn groups_request_frame(b: &mut Vec<u8>, days: u16, now: i64) {
+    crate::proto::jobs_frame(b, now - days as i64 * DAY, crate::proto::JOBS_GROUPS);
 }
 
 /// Whether to ask a host for its totals by label now: a long period is
@@ -509,7 +507,7 @@ impl View {
         if groups && groups_due(&self.feed, days, self.groups_req_ns, now) {
             self.groups_req_ns = now;
             let mut b = Vec::with_capacity(16);
-            encode_groups_request(&mut b, days, sys::now());
+            groups_request_frame(&mut b, days, sys::now());
             let _ = cn.send(&b);
         }
         self.ask_series(cn, now);
@@ -518,7 +516,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::with_capacity(13);
-        encode_request(&mut b, self.feed.since(sys::now()));
+        request_frame(&mut b, self.feed.since(sys::now()));
         let _ = cn.send(&b);
     }
 
@@ -531,7 +529,7 @@ impl View {
         {
             d.req_ns = now;
             let mut b = Vec::with_capacity(64);
-            encode_series_request(&mut b, d.row.series_key());
+            series_request_frame(&mut b, d.row.series_key());
             if cn.send(&b).is_ok() {
                 self.series_asked.push_back((d.row.hidx, d.row.series_key().to_string()));
             }

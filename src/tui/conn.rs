@@ -214,8 +214,8 @@ impl<'c> State<'c> {
         self.hist_oldest = None;
         self.hist_asked = false;
         let mut b = Vec::with_capacity(16);
-        proto::simple(&mut b, proto::req::INFO);
-        proto::simple(&mut b, proto::req::SUBSCRIBE);
+        proto::empty_frame(&mut b, proto::req::INFO);
+        proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
         let _ = cn.send(&b);
         self.conn = Some(cn);
         self.status.clear();
@@ -359,7 +359,7 @@ impl<'c> State<'c> {
             start = start.max(s0);
         }
         let mut b = Vec::new();
-        proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
+        proto::query_frame(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
             return self.end_prefill();
         }

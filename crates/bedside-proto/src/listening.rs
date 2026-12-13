@@ -14,7 +14,7 @@
 //!
 //! `-` is a value that is not known (or, for `args`, withheld). `env` is
 //! there only when the request named environment variables
-//! ([`encode_request`]): the ones the process has, as `NAME=value`
+//! ([`request_frame`]): the ones the process has, as `NAME=value`
 //! separated by spaces, each value with `%`, spaces and control characters
 //! percent-encoded; `-` when its environment was not read.
 //!
@@ -71,10 +71,10 @@ pub fn valid_env_name(name: &str) -> bool {
 /// use bedside_proto::listening;
 ///
 /// let mut b = Vec::new();
-/// listening::encode_request(&mut b, &["HC_TERMINAL_ID", "no=good"]);
+/// listening::request_frame(&mut b, &["HC_TERMINAL_ID", "no=good"]);
 /// assert_eq!(listening::decode_request(&b[5..]).unwrap(), vec!["HC_TERMINAL_ID".to_string()]);
 /// ```
-pub fn encode_request(b: &mut Vec<u8>, env: &[impl AsRef<str>]) {
+pub fn request_frame(b: &mut Vec<u8>, env: &[impl AsRef<str>]) {
     use crate::codec::Put as _;
     let at = crate::begin(b, crate::req::LISTENING);
     let names: Vec<&str> = env.iter().map(AsRef::as_ref).filter(|n| valid_env_name(n)).take(MAX_ENV_NAMES).collect();
@@ -498,11 +498,11 @@ mod tests {
             assert!(!valid_env_name(bad), "{bad:?}");
         }
         let mut b = Vec::new();
-        encode_request(&mut b, &[] as &[&str]);
+        request_frame(&mut b, &[] as &[&str]);
         assert_eq!(b, [3, 0, 0, 0, b't', 0, 0], "no names: a count of 0");
         let many: Vec<String> = (0..40).map(|i| format!("V{i}")).collect();
         let mut b = Vec::new();
-        encode_request(&mut b, &many);
+        request_frame(&mut b, &many);
         let got = decode_request(&b[5..]).unwrap();
         assert_eq!(got.len(), MAX_ENV_NAMES);
         assert_eq!(got[0], "V0");

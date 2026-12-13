@@ -241,7 +241,7 @@ pub fn query(data: &[u8]) {
     }
     let mut b = Vec::new();
     // the check bounds an answer to a frame
-    proto::encode_history(&mut b, &res, Some(&raw)).expect("a checked query's answer fits in a frame");
+    proto::history_frame(&mut b, &res, Some(&raw)).expect("a checked query's answer fits in a frame");
     assert!(b.len() - 4 <= proto::MAX_FRAME as usize, "an answer of {} bytes", b.len());
     let utf8 = raw.iter().all(|n| std::str::from_utf8(n).is_ok_and(|s| s.len() <= u16::MAX as usize));
     match proto::decode_history(&b[5..]) {
@@ -428,7 +428,7 @@ pub fn sealed_stream(ch: &mut bedside_client::secure::Channel, data: &[u8], ty: 
 #[cfg(feature = "storage")]
 fn answer_bytes(res: &QueryResult) -> Vec<u8> {
     let mut b = Vec::new();
-    proto::encode_history(&mut b, res, None).expect("a chunk's answer fits in a frame");
+    proto::history_frame(&mut b, res, None).expect("a chunk's answer fits in a frame");
     b
 }
 
@@ -659,7 +659,7 @@ pub fn changes(data: &[u8]) {
     crate::changes::fuzz_input(&path, BASE);
     if let Ok(c) = proto::changes::decode_request(data) {
         let mut b = Vec::new();
-        proto::changes::encode_request(&mut b, &c);
+        proto::changes::request_frame(&mut b, &c);
         assert_eq!(&b[5..], data);
     }
     if let Ok(c) = proto::changes::parse(data) {
@@ -753,20 +753,20 @@ mod seeds {
         let dir = frame(resp::DIRECTORY, &dir);
         let live = |t: i64, v: &[i32]| {
             let mut b = Vec::new();
-            proto::encode_live(&mut b, t * 1000, v.iter().copied());
+            proto::live_frame(&mut b, t * 1000, v.iter().copied());
             b
         };
         let live_ms = |t: i64, ms: u16, v: &[i32]| {
             let mut b = Vec::new();
-            proto::encode_live(&mut b, t * 1000 + i64::from(ms), v.iter().copied());
+            proto::live_frame(&mut b, t * 1000 + i64::from(ms), v.iter().copied());
             b
         };
         let mut c = Vec::new();
-        proto::encode_history(&mut c, &result(60), None).unwrap();
+        proto::history_frame(&mut c, &result(60), None).unwrap();
         let mut challenge = Vec::new();
-        proto::auth::encode_challenge(&mut challenge, proto::auth::Mode::Required, Some(&[7; proto::auth::NONCE_LEN]));
+        proto::auth::challenge_frame(&mut challenge, proto::auth::Mode::Required, Some(&[7; proto::auth::NONCE_LEN]));
         let mut open = Vec::new();
-        proto::auth::encode_challenge(&mut open, proto::auth::Mode::Off, None);
+        proto::auth::challenge_frame(&mut open, proto::auth::Mode::Off, None);
         let x = frame(proto::auth::resp::KEY_EXCHANGE, &[9; 48]);
         // a protocol 3 daemon's challenge, and its errors
         let mut old = vec![2];
@@ -858,7 +858,7 @@ mod seeds {
         drop(j);
         let file = std::fs::read(&path).expect("journal");
         let mut y = Vec::new();
-        proto::changes::encode_request(&mut y, &proto::changes::Cursor::from_bytes([7; proto::changes::CURSOR_LEN]));
+        proto::changes::request_frame(&mut y, &proto::changes::Cursor::from_bytes([7; proto::changes::CURSOR_LEN]));
         vec![
             file.clone(),
             b"bedside changes 1\nid 00000000000000ff\nbase 9000\nfloor h 1796000000\nfloor j 1\nh 1796724000\na 1796720000\n".to_vec(),
@@ -872,7 +872,7 @@ mod seeds {
     pub fn query() -> Vec<Vec<u8>> {
         let q = |start: i64, stop: i64, step: u32, names: &[&str], vals: &[(u8, u32, i32)]| {
             let mut b = Vec::new();
-            proto::encode_query(&mut b, start, stop, step, names);
+            proto::query_frame(&mut b, start, stop, step, names);
             let mut v = b[5..].to_vec();
             for &(s, i, x) in vals {
                 v.push(s);
@@ -902,7 +902,7 @@ mod seeds {
         };
         let query = |start: i64, stop: i64, step: u32, names: &[&str]| {
             let mut b = Vec::new();
-            proto::encode_query(&mut b, start, stop, step, names);
+            proto::query_frame(&mut b, start, stop, step, names);
             b[5..].to_vec()
         };
         let now = sys::now();
@@ -919,7 +919,7 @@ mod seeds {
         let mut key = Vec::new();
         proto::str16(&mut key, "lease-1");
         let mut pids = Vec::new();
-        proto::procs::encode_request_pids(&mut pids, proto::procs::SortKey::Mem, 3, &[1, 42, 65536]).expect("3 pids");
+        proto::procs::request_pids_frame(&mut pids, proto::procs::SortKey::Mem, 3, &[1, 42, 65536]).expect("3 pids");
         let pids = pids[5..].to_vec();
         let mut x = Vec::new();
         proto::str16(&mut x, "fuzz");
@@ -981,7 +981,7 @@ mod seeds {
             v
         };
         let mut q = Vec::new();
-        proto::encode_query(&mut q, BASE, BASE + 3600, 60, &["cpu", "mem.used"]);
+        proto::query_frame(&mut q, BASE, BASE + 3600, 60, &["cpu", "mem.used"]);
         vec![
             [e(0, b'i', &[]), e(0, b's', &[]), e(0, b'c', &q[5..])].concat(),
             [e(1 | (3 << 3), b'i', &[]), e(0, b'c', &q[5..])].concat(),

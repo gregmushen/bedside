@@ -9,6 +9,10 @@
 //! KiB); for more, send from another thread, or answer as requests come
 //! with [`FakeDaemon::serve`].
 //!
+//! The requests the client sends are checked as a daemon checks them
+//! ([`FakeDaemon::request`]): one a daemon would refuse fails the test
+//! here, with the `E` a daemon answers it with sent to the client.
+//!
 //! ```
 //! use bedside_client::testing::FakeDaemon;
 //!
@@ -127,7 +131,7 @@ impl FakeDaemon {
     /// `aggs` to fill in).
     pub fn history(&mut self, res: &QueryResult) -> io::Result<()> {
         let mut b = Vec::new();
-        proto::encode_history(&mut b, res, None).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "history answer over the frame limit"))?;
+        proto::history_frame(&mut b, res, None).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "history answer over the frame limit"))?;
         self.raw(&b)
     }
 
@@ -194,12 +198,53 @@ impl FakeDaemon {
     /// The next request the client sent (type, payload), waiting up to
     /// [`crate::DEFAULT_TIMEOUT`]. `UnexpectedEof` when the client is gone,
     /// `TimedOut` when it sent nothing.
+    ///
+    /// The payload is checked as a daemon checks it, with the same
+    /// decoders ([`proto::check_request`]): a request a daemon would refuse
+    /// (a payload that is not the request's fields, a query out of range,
+    /// a type no daemon knows) is answered with the `E` a daemon sends, and
+    /// returned as an `InvalidData` error whose inner error is a
+    /// [`RejectedRequest`], so a test of a client that sends a malformed
+    /// request fails here rather than against a real daemon.
+    /// [`FakeDaemon::raw_request`] takes a request as it is.
+    ///
+    /// ```
+    /// use bedside_client::testing::{FakeDaemon, RejectedRequest};
+    /// use bedside_client::proto;
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// // a jobs request one byte short
+    /// let mut b = Vec::new();
+    /// proto::frame(&mut b, proto::req::JOBS, &[0; 8]);
+    /// client.conn().send(&b).unwrap();
+    /// let e = daemon.request().unwrap_err();
+    /// let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+    /// assert_eq!((r.ty, r.error), (proto::req::JOBS, proto::err::CORRUPT));
+    /// ```
     pub fn request(&mut self) -> io::Result<(u8, Vec<u8>)> {
         self.request_timeout(Some(crate::DEFAULT_TIMEOUT))
     }
 
     /// [`FakeDaemon::request`], waiting up to `timeout` (None: no limit).
     pub fn request_timeout(&mut self, timeout: Option<Duration>) -> io::Result<(u8, Vec<u8>)> {
+        let (ty, payload) = self.raw_request_timeout(timeout)?;
+        if let Err(error) = proto::check_request(ty, &payload) {
+            self.error(error)?;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, RejectedRequest { ty, payload, error }));
+        }
+        Ok((ty, payload))
+    }
+
+    /// The next request as the client sent it, unchecked, waiting up to
+    /// [`crate::DEFAULT_TIMEOUT`]: for a test that sends a malformed
+    /// request on purpose.
+    pub fn raw_request(&mut self) -> io::Result<(u8, Vec<u8>)> {
+        self.raw_request_timeout(Some(crate::DEFAULT_TIMEOUT))
+    }
+
+    /// [`FakeDaemon::raw_request`], waiting up to `timeout` (None: no
+    /// limit).
+    pub fn raw_request_timeout(&mut self, timeout: Option<Duration>) -> io::Result<(u8, Vec<u8>)> {
         loop {
             if let Some(f) = self.conn.poll_frame().map_err(io::Error::from)? {
                 return Ok(f);
@@ -216,7 +261,9 @@ impl FakeDaemon {
     /// `answer` gets each request (type, payload) and this daemon, to send
     /// what it likes (nothing, one answer, samples as well). The thread
     /// returns the daemon when the client has closed the connection, or
-    /// the first error.
+    /// the first error: a request a daemon would refuse
+    /// ([`FakeDaemon::request`]) is answered with its `E` and ends the
+    /// thread with that error.
     pub fn serve<F>(mut self, mut answer: F) -> std::thread::JoinHandle<io::Result<FakeDaemon>>
     where
         F: FnMut(u8, &[u8], &mut FakeDaemon) -> io::Result<()> + Send + 'static,
@@ -238,6 +285,29 @@ impl FakeDaemon {
         self.conn.stream().shutdown_write()
     }
 }
+
+/// A request [`FakeDaemon::request`] refused as a daemon would: the
+/// inner error of its `InvalidData` [`io::Error`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RejectedRequest {
+    /// the request's type ([`proto::req`])
+    pub ty: u8,
+    /// its payload
+    pub payload: Vec<u8>,
+    /// the error a daemon answers it with ([`proto::err`]), which the fake
+    /// daemon sent
+    pub error: &'static str,
+}
+
+impl std::fmt::Display for RejectedRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ty = if self.ty.is_ascii_graphic() { format!("`{}`", self.ty as char) } else { format!("type {}", self.ty) };
+        write!(f, "a daemon refuses this {ty} request ({} payload bytes): {}", self.payload.len(), self.error)
+    }
+}
+
+impl std::error::Error for RejectedRequest {}
 
 impl std::fmt::Debug for FakeDaemon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -304,6 +374,36 @@ mod tests {
         assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Corrupt { what: "changes answer" })));
         d.error(proto::err::CORRUPT).unwrap();
         assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Server(crate::ServerError::Corrupt))));
+    }
+
+    /// A request a daemon refuses is refused here too, with the daemon's
+    /// error: a payload a byte short, a frame wrapped in another frame.
+    #[test]
+    fn malformed_requests_are_refused() {
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut b = Vec::new();
+        proto::frame(&mut b, req::JOBS, &[0; 8]);
+        c.conn().send(&b).unwrap();
+        let e = d.request().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        let r = e.get_ref().and_then(|e| e.downcast_ref::<RejectedRequest>()).unwrap();
+        assert_eq!((r.ty, r.payload.len(), r.error), (req::JOBS, 8, proto::err::CORRUPT));
+        assert!(e.to_string().contains("`j`"), "{e}");
+        assert!(matches!(c.listening(), Err(ConnError::Server(crate::ServerError::Corrupt))), "the daemon's E reached the client");
+        // a whole frame wrapped in another as its payload
+        let (mut c, d) = FakeDaemon::pair().unwrap();
+        let h = d.serve(|_, _, _| Ok(()));
+        let mut f = Vec::new();
+        proto::jobs_frame(&mut f, 0, 0);
+        let mut twice = Vec::new();
+        proto::frame(&mut twice, req::JOBS, &f);
+        assert!(matches!(c.request(&twice, resp::JOBS), Err(ConnError::Server(crate::ServerError::Corrupt))));
+        let e = h.join().unwrap().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        // raw_request takes it as it is
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        c.conn().send(&b).unwrap();
+        assert_eq!(d.raw_request().unwrap(), (req::JOBS, vec![0; 8]));
     }
 
     #[test]

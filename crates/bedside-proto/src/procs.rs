@@ -19,7 +19,7 @@
 //! use bedside_proto::procs::{self, SortKey};
 //!
 //! let mut b = Vec::new();
-//! procs::encode_request(&mut b, SortKey::Mem, 20);
+//! procs::request_frame(&mut b, SortKey::Mem, 20);
 //! assert_eq!(&b[4..], &[b'p', 1, 20, 0, 0, 0]);
 //! let row = "42\tme\t1.5\t1024\t-\t-\t-\t-\t-\tsh\t\t1\tS\t1\t0.25\t-\t-\t-\t-\t-\t-\t-\t1800000000000\t42\t-";
 //! let p = procs::parse(format!("sort=mem\nprocs=2\n\n{row}\n").as_bytes()).unwrap();
@@ -89,11 +89,11 @@ impl SortKey {
 /// A `p` request frame: the top `n` processes by `key` (a daemon sends at
 /// most [`MAX_ROWS`]; one that does not support `key` sorts by CPU, and
 /// says so in [`Processes::sort`]), with an empty pid list.
-pub fn encode_request(b: &mut Vec<u8>, key: SortKey, n: u16) {
-    let _ = encode_request_pids(b, key, n, &[]);
+pub fn request_frame(b: &mut Vec<u8>, key: SortKey, n: u16) {
+    let _ = request_pids_frame(b, key, n, &[]);
 }
 
-/// Most pids a `p` request may list ([`encode_request_pids`]); a daemon
+/// Most pids a `p` request may list ([`request_pids_frame`]); a daemon
 /// answers a longer list `E` `Corrupt`.
 pub const MAX_PIDS: usize = 256;
 
@@ -108,11 +108,11 @@ pub const MAX_PIDS: usize = 256;
 /// use bedside_proto::procs::{self, SortKey};
 ///
 /// let mut b = Vec::new();
-/// procs::encode_request_pids(&mut b, SortKey::Cpu, 2, &[7, 300]).unwrap();
+/// procs::request_pids_frame(&mut b, SortKey::Cpu, 2, &[7, 300]).unwrap();
 /// assert_eq!(&b[4..], &[b'p', 0, 2, 0, 2, 0, 7, 0, 0, 0, 0x2c, 1, 0, 0]);
 /// assert_eq!(procs::decode_request(&b[5..]).unwrap(), (0, 2, vec![7, 300]));
 /// ```
-pub fn encode_request_pids(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) -> Option<()> {
+pub fn request_pids_frame(b: &mut Vec<u8>, key: SortKey, n: u16, pids: &[u32]) -> Option<()> {
     use crate::codec::Put as _;
     if pids.len() > MAX_PIDS {
         return None;
@@ -245,7 +245,7 @@ pub struct Processes {
     /// not offered)
     pub energy_span: Duration,
     /// the answer holds only the pids the request listed (`pids=` in the
-    /// header; [`encode_request_pids`])
+    /// header; [`request_pids_frame`])
     pub by_pid: bool,
     /// the processes, by the sort key, highest first
     pub processes: Vec<Process>,
@@ -352,23 +352,23 @@ mod tests {
         }
         assert_eq!(SortKey::from_name("nope"), None);
         let mut b = Vec::new();
-        encode_request(&mut b, SortKey::Time, 500);
+        request_frame(&mut b, SortKey::Time, 500);
         assert_eq!(b, [6, 0, 0, 0, b'p', 5, 0xf4, 1, 0, 0]);
     }
 
     #[test]
     fn pid_lists() {
         let mut b = Vec::new();
-        encode_request_pids(&mut b, SortKey::Mem, 5, &[]).unwrap();
+        request_pids_frame(&mut b, SortKey::Mem, 5, &[]).unwrap();
         let mut plain = Vec::new();
-        encode_request(&mut plain, SortKey::Mem, 5);
+        request_frame(&mut plain, SortKey::Mem, 5);
         assert_eq!(b, plain, "no pids: the plain request");
         assert_eq!(decode_request(&b[5..]).unwrap(), (1, 5, vec![]));
         let many: Vec<u32> = (1..=MAX_PIDS as u32).collect();
         let mut b = Vec::new();
-        encode_request_pids(&mut b, SortKey::Cpu, 9, &many).unwrap();
+        request_pids_frame(&mut b, SortKey::Cpu, 9, &many).unwrap();
         assert_eq!(decode_request(&b[5..]).unwrap(), (0, 9, many.clone()));
-        assert_eq!(encode_request_pids(&mut Vec::new(), SortKey::Cpu, 9, &[many, vec![1]].concat()), None);
+        assert_eq!(request_pids_frame(&mut Vec::new(), SortKey::Cpu, 9, &[many, vec![1]].concat()), None);
         // every field is there: a short payload, a list cut short or too
         // long, or bytes after the list are corrupt
         for bad in [&b""[..], &[3, 7], &[0, 1, 0], &[0, 1, 0, 2, 0, 1, 0, 0, 0], &[0, 1, 0, 1], &[0, 1, 0, 1, 0, 9, 0, 0, 0, 0xff]] {

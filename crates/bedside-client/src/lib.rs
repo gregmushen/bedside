@@ -273,13 +273,13 @@ pub const MAX_HELD: usize = 1024;
 pub const MAX_EVENTS: usize = 4096;
 
 /// The frame of a history request, checked as [`Client::history`] says.
-fn history_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<u8>, ConnError> {
+fn checked_query_frame(start: i64, end: i64, step: u32, names: &[&str]) -> Result<Vec<u8>, ConnError> {
     proto::check_query(start, end, step, names).map_err(ServerError::from)?;
     if names.len() > u16::MAX as usize || names.iter().any(|n| n.len() > u16::MAX as usize) {
         return Err(ServerError::TooLarge.into());
     }
     let mut b = Vec::new();
-    proto::encode_query(&mut b, start, end, step, names);
+    proto::query_frame(&mut b, start, end, step, names);
     if b.len() - 4 > proto::MAX_REQUEST as usize {
         return Err(ServerError::TooLarge.into());
     }
@@ -552,7 +552,7 @@ impl Client {
     fn over_child(s: transport::ChildStream) -> Result<Client, ConnError> {
         let mut conn = Conn::new(transport::Stream::Child(s));
         let mut b = Vec::with_capacity(9);
-        proto::auth::encode_hello(&mut b);
+        proto::auth::hello_frame(&mut b);
         // a command that ended (or closed its input) before the hello was
         // written shows on the first request, as when it ends a moment later:
         // its write fails the same way, and its read finds the end
@@ -594,7 +594,7 @@ impl Client {
     /// Its sampling interval is kept for [`Client::subscribe`].
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
         let info = Info::parse(&self.request(&b, resp::INFO)?);
         self.interval = info.interval_duration().or(self.interval);
         Ok(info)
@@ -618,7 +618,7 @@ impl Client {
     /// limit) instead of the client's timeout, which stays as it is.
     pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        let b = history_frame(start, end, step, &names)?;
+        let b = checked_query_frame(start, end, step, &names)?;
         let (ty, p) = self.pend.request(&mut self.conn, &b, &[resp::COMPACT], timeout)?;
         {
             let _ = ty;
@@ -632,7 +632,7 @@ impl Client {
     /// [`ServerError::NoAlerts`].
     pub fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
         let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::ALERTS);
+        proto::empty_frame(&mut b, req::ALERTS);
         let p = self.request_with_timeout(&b, resp::ALERTS, self.timeout)?;
         Ok(proto::alerts::parse(&p))
     }
@@ -646,7 +646,7 @@ impl Client {
     /// storage answers [`ServerError::UnknownRequest`].
     pub fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
         let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::STORAGE);
+        proto::empty_frame(&mut b, req::STORAGE);
         let p = self.request_with_timeout(&b, resp::STORAGE, self.timeout)?;
         Ok(proto::storage::parse(&p))
     }
@@ -659,7 +659,7 @@ impl Client {
     /// then fails to load [`ServerError::ReloadFailed`].
     pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
         let mut b = Vec::with_capacity(64);
-        proto::storage::encode_set(&mut b, s);
+        proto::storage::set_frame(&mut b, s);
         let p = self.request_with_timeout(&b, resp::RELOADED, self.timeout)?;
         Ok(String::from_utf8_lossy(&p).into_owned())
     }
@@ -689,13 +689,30 @@ impl Client {
     /// is. A host with many processes can take a while to list.
     pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
         let mut b = Vec::with_capacity(7);
-        proto::listening::encode_request(&mut b, &[] as &[&str]);
+        proto::listening::request_frame(&mut b, &[] as &[&str]);
         decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
     /// Send a request frame (built with [`proto`]) and wait for the answer
     /// of type `want`: its payload. For the requests this type has no
-    /// method for (processes, sensors, jobs; agents have [`Client::agents`]).
+    /// method for (jobs; agents have [`Client::agents`]).
+    ///
+    /// `frame` is a whole frame: what a `proto` `*_frame` function writes
+    /// (length, type, payload), sent as it is. Do not wrap it in another
+    /// frame; [`proto::frame`] makes one of a payload built by hand. The
+    /// answer is a payload, for the matching `decode*` or `parse*`.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::proto::{self, req, resp};
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let mut f = Vec::new();
+    /// proto::jobs_frame(&mut f, 0, 0); // the whole `j` frame
+    /// let json = c.request(&f, resp::JOBS)?; // the `J` payload
+    /// # let _ = (json, req::JOBS);
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// The answer is the next frame the daemon sends (answers come in
     /// request order): one of another type than `want` is
@@ -776,7 +793,7 @@ impl Client {
     /// [`Client::subscribe_events`]).
     pub fn subscribe_with(mut self, sub: proto::Subscribe) -> Result<Subscription, ConnError> {
         let mut b = Vec::with_capacity(6);
-        sub.encode(&mut b);
+        sub.frame(&mut b);
         self.conn.send_req(&b)?;
         // late answers of requests that timed out are skipped on the way
         let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
@@ -1052,7 +1069,7 @@ impl Subscription {
     /// info before it sends the new directory.
     pub fn info(&mut self) -> Result<Info, ConnError> {
         let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
         let info = Info::parse(&self.request(&b, resp::INFO)?);
         self.interval = info.interval_duration().or(self.interval);
         Ok(info)
@@ -1098,7 +1115,7 @@ impl Subscription {
     /// no limit) instead of the subscription's timeout.
     pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
         let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        let b = history_frame(start, end, step, &names)?;
+        let b = checked_query_frame(start, end, step, &names)?;
         let (ty, p) = self.request_any(&b, &[resp::COMPACT], timeout)?;
         {
             let _ = ty;
@@ -1121,7 +1138,7 @@ impl Subscription {
     /// connection.
     pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
         let mut b = Vec::with_capacity(7);
-        proto::listening::encode_request(&mut b, &[] as &[&str]);
+        proto::listening::request_frame(&mut b, &[] as &[&str]);
         decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
@@ -1387,7 +1404,7 @@ mod tests {
         let mut res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
         res.series[0].scale = 10;
         res.series[0].aggs[1].add_raw(255);
-        proto::encode_history(&mut out, &res, None).unwrap();
+        proto::history_frame(&mut out, &res, None).unwrap();
         let at = proto::begin(&mut out, resp::DIRECTORY);
         out.u32le(1);
         out.u16le(2);
@@ -1610,7 +1627,7 @@ mod tests {
         assert_eq!(sent, [1, 0, 0, 0, req::SUBSCRIBE]);
         let mut out = Vec::new();
         for ms in [0, 250, 500, 750] {
-            proto::encode_live(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
+            proto::live_frame(&mut out, 1_800_000_000_000 + ms, [ms as i32].into_iter());
         }
         d.write_all(&out).unwrap();
         let mut seen = Vec::new();
@@ -1624,7 +1641,7 @@ mod tests {
         assert_eq!(ms, [1_800_000_000_000, 1_800_000_000_250, 1_800_000_000_500, 1_800_000_000_750]);
         // to_owned keeps them
         out.clear();
-        proto::encode_live(&mut out, 1_800_000_002_125, [9].into_iter());
+        proto::live_frame(&mut out, 1_800_000_002_125, [9].into_iter());
         d.write_all(&out).unwrap();
         let o = s.next().unwrap().to_owned();
         assert_eq!((o.time(), o.time_ms(), o.subsec_millis(), o.live_time().millis), (1_800_000_002, 1_800_000_002_125, 125, 125));
@@ -1765,7 +1782,7 @@ mod tests {
         let (stop2, mut d2) = (stop.clone(), d.try_clone().unwrap());
         let t = std::thread::spawn(move || {
             let mut out = Vec::new();
-            proto::simple(&mut out, resp::INFO);
+            proto::empty_frame(&mut out, resp::INFO);
             while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
                 if d2.write_all(&out).is_err() {
                     break;
@@ -1791,7 +1808,7 @@ mod tests {
         assert!(matches!(c.history(10, 5, 30, &owned), Err(ConnError::Server(ServerError::BadRange))));
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_history(&mut out, &res, None).unwrap();
+        proto::history_frame(&mut out, &res, None).unwrap();
         let mut d = Stream::Local(a);
         d.write_all(&out).unwrap();
         assert_eq!(c.history(1000, 1060, 30, &owned).unwrap().nb, 2);
@@ -1814,7 +1831,7 @@ mod tests {
                 std::io::Read::read_exact(&mut s, &mut hello).unwrap();
                 assert_eq!(hello, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
                 let mut ch = Vec::new();
-                proto::auth::encode_challenge(&mut ch, proto::auth::Mode::Off, None);
+                proto::auth::challenge_frame(&mut ch, proto::auth::Mode::Off, None);
                 s.write_all(&ch).unwrap();
             }
         });
@@ -1913,7 +1930,7 @@ mod tests {
         let info = s.info().unwrap();
         assert!(info.host().is_some());
         let mut b = Vec::new();
-        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
+        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
         assert!(matches!(s.request(&b, resp::AGENTS), Err(ConnError::Server(ServerError::NoAgents))));
         let l = s.listening().unwrap();
         assert_eq!((l[0].port, l[0].pid), (7777, Some(9)));
@@ -1999,11 +2016,11 @@ mod tests {
         d.write_all(&out).unwrap();
         assert!(matches!(s.info(), Err(ConnError::Corrupt { .. })));
         let mut b = Vec::new();
-        proto::encode_subscribe(&mut b);
+        proto::subscribe_frame(&mut b);
         assert!(matches!(s.request(&b, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
         let mut b = Vec::new();
-        proto::simple(&mut b, req::INFO);
-        proto::simple(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
         assert!(matches!(s.request(&b, resp::INFO), Err(ConnError::Io(_))));
         assert!(matches!(s.request(&[], resp::INFO), Err(ConnError::Io(_))));
         assert!(matches!(s.history(10, 5, 1, &["cpu"]), Err(ConnError::Server(ServerError::BadRange))));
@@ -2054,12 +2071,12 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(5));
         assert_eq!(c.timeout(), Some(Duration::from_secs(60)), "the client's timeout stays");
         let mut b = Vec::new();
-        proto::simple(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
         assert!(matches!(c.request_with_timeout(&b, resp::INFO, Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
         // both late answers come, then this request's own
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_history(&mut out, &res, None).unwrap();
+        proto::history_frame(&mut out, &res, None).unwrap();
         text_answer(&mut out, resp::ERR, b"BadRange");
         text_answer(&mut out, resp::INFO, b"host=mine\n");
         d.write_all(&out).unwrap();
@@ -2150,15 +2167,15 @@ mod tests {
         let _keep = a;
         let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
         let mut f = Vec::new();
-        proto::encode_subscribe(&mut f);
-        proto::simple(&mut f, req::INFO);
+        proto::subscribe_frame(&mut f);
+        proto::empty_frame(&mut f, req::INFO);
         assert!(matches!(c.request(&f, resp::DIRECTORY), Err(ConnError::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput));
     }
 
     impl Subscription {
         fn info_timeout_for_test(&mut self, t: Duration) -> Result<Vec<u8>, ConnError> {
             let mut b = Vec::new();
-            proto::simple(&mut b, req::INFO);
+            proto::empty_frame(&mut b, req::INFO);
             self.request_with_timeout(&b, resp::INFO, Some(t))
         }
     }
@@ -2172,11 +2189,11 @@ mod tests {
         assert_eq!(s.timeout(), Some(Duration::from_secs(60)));
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
-        proto::encode_history(&mut out, &res, None).unwrap();
+        proto::history_frame(&mut out, &res, None).unwrap();
         text_answer(&mut out, resp::INFO, b"host=x\n");
         d.write_all(&out).unwrap();
         let mut b = Vec::new();
-        proto::simple(&mut b, req::INFO);
+        proto::empty_frame(&mut b, req::INFO);
         let p = s.request_with_timeout(&b, resp::INFO, Some(Duration::from_secs(5))).unwrap();
         assert_eq!(p, b"host=x\n");
     }

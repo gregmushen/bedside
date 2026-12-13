@@ -25,7 +25,7 @@
 //! use bedside_proto::changes::{self, Changes, Cursor};
 //!
 //! let mut frame = Vec::new();
-//! changes::encode_request(&mut frame, &Cursor::NONE);
+//! changes::request_frame(&mut frame, &Cursor::NONE);
 //! assert_eq!(changes::decode_request(&frame[5..]).unwrap(), Cursor::NONE);
 //!
 //! let mut c = Changes::default();
@@ -153,7 +153,7 @@ impl fmt::Display for InvalidCursor {
 impl std::error::Error for InvalidCursor {}
 
 /// The `y` frame: the cursor (40 bytes).
-pub fn encode_request(b: &mut Vec<u8>, c: &Cursor) {
+pub fn request_frame(b: &mut Vec<u8>, c: &Cursor) {
     let at = begin(b, req::CHANGES);
     b.extend_from_slice(&c.0);
     end(b, at);
@@ -329,7 +329,7 @@ mod tests {
         c.0[0] = 7;
         c.0[39] = 0xfe;
         let mut b = Vec::new();
-        encode_request(&mut b, &c);
+        request_frame(&mut b, &c);
         assert_eq!(b.len(), 5 + CURSOR_LEN);
         assert_eq!(b[4], b'y');
         assert_eq!(decode_request(&b[5..]).unwrap(), c);

@@ -241,6 +241,6 @@ pub fn history(text: &str) -> Vec<u8> {
         res.add_raw_slots(si, start, step, vals, scales[si]);
     }
     let mut b = Vec::new();
-    crate::proto::encode_history(&mut b, &res, None).unwrap();
+    crate::proto::history_frame(&mut b, &res, None).unwrap();
     b.split_off(5)
 }

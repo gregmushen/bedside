@@ -115,7 +115,7 @@ impl AgentsRequest {
     /// The request frame.
     pub fn frame(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(19 + 16 * self.ranges.len());
-        proto::usage::encode(&mut b, &self.request());
+        proto::usage::request_frame(&mut b, &self.request());
         b
     }
 }
@@ -180,7 +180,7 @@ impl ListeningRequest {
             return Err(invalid(format!("{} environment variables asked for; at most {}", self.env.len(), proto::listening::MAX_ENV_NAMES)));
         }
         let mut b = Vec::with_capacity(8 + self.env.iter().map(|n| n.len() + 2).sum::<usize>());
-        proto::listening::encode_request(&mut b, &self.env);
+        proto::listening::request_frame(&mut b, &self.env);
         Ok(b)
     }
 }
@@ -193,7 +193,7 @@ fn decode_changes(p: &[u8]) -> Result<proto::changes::Changes, ConnError> {
 
 fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
-    proto::changes::encode_request(&mut b, cursor);
+    proto::changes::request_frame(&mut b, cursor);
     b
 }
 
@@ -228,7 +228,7 @@ fn decode_procs(p: &[u8]) -> Result<Processes, ConnError> {
 /// A `p` request frame.
 fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(8);
-    proto::procs::encode_request(&mut b, key, n);
+    proto::procs::request_frame(&mut b, key, n);
     b
 }
 
@@ -239,7 +239,7 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
     let n = pids.len().min(proto::procs::MAX_PIDS);
     let mut b = Vec::with_capacity(12 + 4 * n);
     let n = n as u16;
-    proto::procs::encode_request_pids(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
+    proto::procs::request_pids_frame(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
         let m = format!("{} pids asked for; at most {}", pids.len(), proto::procs::MAX_PIDS);
         ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, m))
     })?;
@@ -475,7 +475,7 @@ mod tests {
     #[test]
     fn agents_frames() {
         let mut b = Vec::new();
-        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
+        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
         assert_eq!(AgentsRequest::new().frame(), b);
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
@@ -547,7 +547,7 @@ mod tests {
         let p = c.processes_by_pid(&[42, 43]).unwrap();
         assert_eq!((p.len(), p[0].pid, p[0].mem), (1, 42, Some(4096)));
         let mut want = Vec::new();
-        proto::procs::encode_request_pids(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
+        proto::procs::request_pids_frame(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
         assert_eq!(d.request().unwrap(), (proto::req::PROCS, want[5..].to_vec()));
         assert!(c.processes_by_pid(&[]).unwrap().is_empty());
         let many: Vec<u32> = (0..=proto::procs::MAX_PIDS as u32).collect();

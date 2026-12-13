@@ -41,7 +41,7 @@ impl View {
         }
         self.req_ns = now.max(1);
         let mut b = Vec::with_capacity(5);
-        proto::simple(&mut b, proto::req::ALERTS);
+        proto::empty_frame(&mut b, proto::req::ALERTS);
         let _ = cn.send(&b);
     }
 

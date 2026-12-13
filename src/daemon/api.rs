@@ -4,7 +4,6 @@ use super::Daemon;
 use super::conn::Gate;
 use super::events::{Queue, View};
 use crate::auth::{self, Mode};
-use crate::codec::Reader;
 use crate::config::Config;
 use crate::proto::{self, check_query, req, resp};
 use crate::{elog, procs, sys};
@@ -217,7 +216,7 @@ impl Daemon<'_> {
                 // the local socket, a child stream and auth = off: no token
                 if !c.tcp || mode == Mode::Off {
                     c.open();
-                    auth::encode_challenge(out, Mode::Off, None);
+                    auth::challenge_frame(out, Mode::Off, None);
                     return Ok(true);
                 }
                 if !self.limiter.allowed(ip, now) {
@@ -230,7 +229,7 @@ impl Daemon<'_> {
                     return Err("Sys");
                 }
                 c.gate = Gate::Challenged(n);
-                auth::encode_challenge(out, mode, Some(&n));
+                auth::challenge_frame(out, mode, Some(&n));
                 Ok(true)
             }
             (_, Gate::Hello) => {
@@ -272,7 +271,7 @@ impl Daemon<'_> {
             // the hello and challenge as sent (the hello was checked to be
             // exactly this version)
             let mut challenge = Vec::with_capacity(5 + 5 + auth::NONCE_LEN);
-            auth::encode_challenge(&mut challenge, Mode::Required, Some(&nonce));
+            auth::challenge_frame(&mut challenge, Mode::Required, Some(&nonce));
             let prologue = auth::noise_prologue(&proto::VERSION.to_le_bytes(), &challenge[5..], name);
             // an unknown name costs the same handshake, keyed by a secret
             // nobody holds: drawn now, so nobody can key a first message
@@ -378,24 +377,15 @@ impl Daemon<'_> {
                 }
             }
             req::QUERY => {
-                let mut r = Reader::new(payload);
-                let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
-                let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
-                let n = r.u16le().map_err(|_| "Corrupt")?;
+                let q = proto::decode_query(payload).map_err(|_| "Corrupt")?;
+                let (start, stop, step) = (q.start, q.stop, q.step.max(1));
+                check_query(start, stop, step, &q.names).map_err(proto::QueryError::name)?;
                 // names are bytes on the wire: one that is not UTF-8 (or
                 // holds a NUL) matches no series and is echoed back
-                let mut raw = Vec::with_capacity(n as usize);
-                for _ in 0..n {
-                    let len = r.u16le().map_err(|_| "Corrupt")? as usize;
-                    raw.push(r.take(len).map_err(|_| "Corrupt")?);
-                }
-                check_query(start, stop, step, &raw).map_err(proto::QueryError::name)?;
+                let raw = q.names;
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
-                if r.rest() != 0 {
-                    return Err("Corrupt");
-                }
                 let res = self.db.query(&self.reg, &names, start, stop, step);
-                proto::encode_history(out, &res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
+                proto::history_frame(out, &res, Some(&raw)).map_err(|_| proto::err::TOO_LARGE)?;
             }
             req::JOBS => {
                 let (since, flags) = proto::decode_jobs(payload).map_err(|_| "Corrupt")?;
@@ -414,13 +404,9 @@ impl Daemon<'_> {
                 });
             }
             req::JOB_SERIES => {
-                let mut r = Reader::new(payload);
-                let key = proto::read_str16(&mut r).map_err(|_| "Corrupt")?;
-                if r.rest() != 0 {
-                    return Err("Corrupt");
-                }
+                let key = proto::decode_job_series(payload).map_err(|_| "Corrupt")?;
                 let j = self.jobs.as_ref().ok_or("NoJobs")?;
-                proto::encode_history(out, &j.series(key), None).map_err(|_| proto::err::TOO_LARGE)?;
+                proto::history_frame(out, &j.series(key), None).map_err(|_| proto::err::TOO_LARGE)?;
             }
             req::PROCS => {
                 let session = self.clients[ci].session();
@@ -619,7 +605,7 @@ mod tests {
             // command lines by the same rule
             let me = std::process::id();
             let mut b = Vec::new();
-            proto::procs::encode_request_pids(&mut b, proto::procs::SortKey::Cpu, 3, &[me, 1, u32::MAX - 1]).unwrap();
+            proto::procs::request_pids_frame(&mut b, proto::procs::SortKey::Cpu, 3, &[me, 1, u32::MAX - 1]).unwrap();
             c.write_all(&b).unwrap();
             d.read_client(0);
             let (ty, body) = read_answer(&mut d, &mut c);
@@ -668,7 +654,7 @@ mod tests {
             let mut c = attach(&mut d);
             d.clients[0].tcp = tcp;
             let mut b = Vec::new();
-            proto::listening::encode_request(&mut b, &[] as &[&str]);
+            proto::listening::request_frame(&mut b, &[] as &[&str]);
             c.write_all(&b).unwrap();
             d.read_client(0);
             let (ty, body) = read_answer(&mut d, &mut c);
@@ -681,7 +667,7 @@ mod tests {
             // environment variables (proc_env = "auto"): local clients
             // only here (the TCP client has not authenticated)
             let mut b = Vec::new();
-            proto::listening::encode_request(&mut b, &["PATH"]);
+            proto::listening::request_frame(&mut b, &["PATH"]);
             c.write_all(&b).unwrap();
             d.read_client(0);
             let (ty, body) = read_answer(&mut d, &mut c);
@@ -711,6 +697,62 @@ mod tests {
         d.read_client(0);
         let (ty, body) = read_answer(&mut d, &mut c);
         assert_eq!((ty, body.as_slice()), (resp::ERR, &b"Corrupt"[..]));
+    }
+
+    /// proto::check_request (which bedside-client's FakeDaemon runs)
+    /// refuses exactly the payloads the daemon refuses, with its error.
+    #[test]
+    fn check_request_agrees_with_the_daemon() {
+        let (_root, mut cfg) = test_cfg("dcheckreq");
+        cfg.jobs = true;
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let mut good: Vec<Vec<u8>> = Vec::new();
+        let mut b = Vec::new();
+        for ty in [req::INFO, req::SENSORS, req::ALERTS] {
+            proto::empty_frame(&mut b, ty);
+        }
+        proto::query_frame(&mut b, 1_800_000_000, 1_800_000_060, 10, &["cpu"]);
+        proto::jobs_frame(&mut b, 0, proto::JOBS_GROUPS);
+        proto::job_series_frame(&mut b, "L1");
+        proto::procs::request_pids_frame(&mut b, proto::procs::SortKey::Mem, 3, &[1]).unwrap();
+        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::new(0, 0, 0));
+        proto::listening::request_frame(&mut b, &["PATH"]);
+        proto::changes::request_frame(&mut b, &proto::changes::Cursor::NONE);
+        let mut rest = &b[..];
+        while let Ok(Some(n)) = proto::frame_size(rest, proto::MAX_REQUEST as usize) {
+            good.push(rest[..n].to_vec());
+            rest = &rest[n..];
+        }
+        let mut cases: Vec<(u8, Vec<u8>)> = Vec::new();
+        for f in &good {
+            let (ty, p) = proto::split_frame(f).unwrap();
+            cases.push((ty, p.to_vec()));
+            let mut more = p.to_vec();
+            more.push(0);
+            cases.push((ty, more));
+            if !p.is_empty() {
+                cases.push((ty, p[..p.len() - 1].to_vec()));
+            }
+        }
+        for ty in [req::SUBSCRIBE, req::RELOAD, req::STORAGE, req::SET_STORAGE] {
+            cases.push((ty, vec![0xff, 0xfe]));
+        }
+        cases.push((req::SUBSCRIBE, vec![2]));
+        cases.push((req::QUERY, {
+            let mut q = Vec::new();
+            proto::query_frame(&mut q, 100, 50, 10, &["cpu"]);
+            q[5..].to_vec()
+        }));
+        cases.push((b'?', vec![]));
+        for (ty, p) in cases {
+            let (aty, body) = roundtrip(&mut d, 0, &mut c, &frame(ty, &p));
+            let name = (aty == resp::ERR).then(|| String::from_utf8_lossy(&body).into_owned());
+            match proto::check_request(ty, &p) {
+                Err(e) => assert_eq!(name.as_deref(), Some(e), "{} {p:?}", ty as char),
+                Ok(()) => assert!(!matches!(name.as_deref(), Some("Corrupt" | "BadRange" | "TooLarge")), "{} {p:?}: {name:?}", ty as char),
+            }
+        }
     }
 
     /// A list larger than a frame loses its last rows, counted in `more`.
@@ -788,7 +830,7 @@ mod tests {
         let mut c = attach(&mut d);
         let ask = |d: &mut Daemon, c: &mut LocalStream, cur: &Cursor| {
             let mut b = Vec::new();
-            proto::changes::encode_request(&mut b, cur);
+            proto::changes::request_frame(&mut b, cur);
             let (ty, p) = roundtrip(d, 0, c, &b);
             assert_eq!(ty, resp::CHANGES, "{}", String::from_utf8_lossy(&p));
             parse(&p).unwrap()
@@ -1006,7 +1048,7 @@ mod tests {
                     nb /= 2;
                 }
                 let stop = (at + nb * step as i64).min(end);
-                let (ty, p) = ask(d, c, t, &query_frame(at, stop, step, names));
+                let (ty, p) = ask(d, c, t, &query_bytes(at, stop, step, names));
                 assert_eq!(ty, resp::COMPACT, "{}", String::from_utf8_lossy(&p));
                 at = stop;
             }
@@ -1017,14 +1059,14 @@ mod tests {
                 let ranges: Vec<(i64, i64)> = (0..4096).map(|k| (b + k * 900, b + (k + 1) * 900)).take_while(|r| r.0 < now).collect();
                 b = ranges.last().unwrap().1;
                 let mut f = Vec::new();
-                proto::usage::encode(&mut f, &proto::usage::AgentsRequest::new(0, 0, 0).with_ranges(proto::usage::BY_KEY, ranges));
+                proto::usage::request_frame(&mut f, &proto::usage::AgentsRequest::new(0, 0, 0).with_ranges(proto::usage::BY_KEY, ranges));
                 let (ty, p) = ask(d, c, t, &f);
                 assert_eq!(ty, resp::AGENTS, "{}", String::from_utf8_lossy(&p));
             }
         };
         let jobs = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, since: i64| {
             let mut f = Vec::new();
-            proto::encode_jobs(&mut f, since, 0);
+            proto::jobs_frame(&mut f, since, 0);
             assert_eq!(ask(d, c, t, &f).0, resp::JOBS);
         };
         eprintln!("stores written");
@@ -1056,7 +1098,7 @@ mod tests {
         // with `y`
         let mut t = Tally::default();
         let mut f = Vec::new();
-        proto::changes::encode_request(&mut f, &cursor);
+        proto::changes::request_frame(&mut f, &cursor);
         let (ty, p) = ask(&mut d, &mut c, &mut t, &f);
         assert_eq!(ty, resp::CHANGES);
         let ch = proto::changes::parse(&p).unwrap();
@@ -1104,7 +1146,7 @@ mod tests {
             buf
         };
         let mut b = Vec::new();
-        proto::encode_query(&mut b, now - 600, now, 10, &["cpu", "nope"]);
+        proto::query_frame(&mut b, now - 600, now, 10, &["cpu", "nope"]);
         let got = ask(&mut d, &mut c, &b);
         assert_eq!(got[4], resp::COMPACT);
         let k = proto::decode_history(&got[5..]).unwrap();
@@ -1132,7 +1174,7 @@ mod tests {
         let mut d = test_daemon(&cfg);
         let mut c = attach(&mut d);
         for (a, b, step) in [(i64::MIN, i64::MAX, 1), (i64::MIN, i64::MAX, u32::MAX), (i64::MIN, i64::MIN + 60, 1), (i64::MAX - 60, i64::MAX, 1)] {
-            c.write_all(&query_frame(a, b, step, &["cpu"])).unwrap();
+            c.write_all(&query_bytes(a, b, step, &["cpu"])).unwrap();
             d.read_client(0);
             assert!(!d.clients[0].dead);
             let mut buf = [0u8; 64];
@@ -1198,15 +1240,15 @@ mod tests {
         b
     }
 
-    fn hello_frame() -> Vec<u8> {
+    fn hello_bytes() -> Vec<u8> {
         let mut b = Vec::new();
-        auth::encode_hello(&mut b);
+        auth::hello_frame(&mut b);
         b
     }
 
     /// The hello and the daemon's challenge: its mode and nonce.
     fn hello(d: &mut Daemon, i: usize, c: &mut LocalStream) -> (Mode, Option<auth::Nonce>) {
-        let (ty, p) = roundtrip(d, i, c, &hello_frame());
+        let (ty, p) = roundtrip(d, i, c, &hello_bytes());
         assert_eq!(ty, auth::resp::CHALLENGE, "{:?}", String::from_utf8_lossy(&p));
         let ch = auth::parse_challenge(&p).unwrap();
         assert_eq!(ch.version, proto::VERSION);
@@ -1226,7 +1268,7 @@ mod tests {
     /// session on `X`, else the daemon's answer.
     #[cfg(feature = "net")]
     fn login(d: &mut Daemon, i: usize, c: &mut LocalStream, name: &str, secret: &auth::Secret) -> Result<bedside_client::secure::Channel, (u8, Vec<u8>)> {
-        let h = hello_frame();
+        let h = hello_bytes();
         let (ty, a) = roundtrip(d, i, c, &h);
         if ty != auth::resp::CHALLENGE {
             return Err((ty, a));
@@ -1234,7 +1276,7 @@ mod tests {
         let p = auth::noise_prologue(&h[5..], &a, name);
         let (init, m1) = bedside_client::secure::Initiator::start(secret, &p).unwrap();
         let mut b = Vec::new();
-        auth::encode_key_exchange(&mut b, name, &m1);
+        auth::key_exchange_frame(&mut b, name, &m1);
         let (ty, m2) = roundtrip(d, i, c, &b);
         if ty != auth::resp::KEY_EXCHANGE {
             return Err((ty, m2));
@@ -1292,7 +1334,7 @@ mod tests {
         assert_eq!(ty, resp::INFO);
         assert_eq!(bedside_proto::info::Info::parse(&p).machine_id(), d.machine_id.as_deref());
         // a second hello on the same connection is refused
-        let (ty, p) = sealed_roundtrip(&mut d, i, &mut c, &mut ch, &hello_frame());
+        let (ty, p) = sealed_roundtrip(&mut d, i, &mut c, &mut ch, &hello_bytes());
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
 
         // a wrong secret (another address, so no rate limit from before)
@@ -1326,9 +1368,9 @@ mod tests {
         let (_root, cfg) = test_cfg("dhello");
         let mut d = test_daemon(&cfg);
         d.build_info();
-        let mut v5 = hello_frame();
+        let mut v5 = hello_bytes();
         v5[5] = 5;
-        let mut long = hello_frame();
+        let mut long = hello_bytes();
         long[0] += 1;
         long.push(0);
         for (data, want) in [
@@ -1359,7 +1401,7 @@ mod tests {
         // a request with a payload it does not take is malformed
         let (ty, p) = roundtrip(&mut d, ui, &mut u, &frame(req::INFO, b"x"));
         assert_eq!((ty, p.as_slice()), (resp::ERR, b"Corrupt".as_slice()));
-        let (ty, p) = roundtrip(&mut d, ui, &mut u, &hello_frame());
+        let (ty, p) = roundtrip(&mut d, ui, &mut u, &hello_bytes());
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
     }
 
@@ -1372,7 +1414,7 @@ mod tests {
         assert!(login(&mut d, i, &mut c, "laptop", &[1; 32]).is_err());
         // at once again from the same address: refused before any challenge
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
-        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_frame());
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_bytes());
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
         assert_closed(&mut d, i, &mut c);
         // another address is not affected
@@ -1385,7 +1427,7 @@ mod tests {
             d.limiter.fail(ip, now - (10 - k) * auth::RETRY_NS);
         }
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.22");
-        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_frame());
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &hello_bytes());
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
     }
 
@@ -1756,7 +1798,7 @@ mod tests {
                 let mut cn = bedside_client::auth::run(cn, hs, t)?;
                 let mut b = Vec::new();
                 for _ in 0..2000 {
-                    proto::simple(&mut b, req::INFO);
+                    proto::empty_frame(&mut b, req::INFO);
                 }
                 cn.send(&b)?;
                 for _ in 0..2000 {
@@ -1769,7 +1811,7 @@ mod tests {
                 }
                 let now = sys::now();
                 b.clear();
-                proto::encode_query(&mut b, now - 3600, now, 1, &["cpu"]);
+                proto::query_frame(&mut b, now - 3600, now, 1, &["cpu"]);
                 cn.send(&b)?;
                 cn.await_frame(resp::COMPACT, t)?;
                 Ok(cn.is_encrypted())
@@ -1813,14 +1855,14 @@ mod tests {
         /// client's prologue takes the hello and challenge as `edit`
         /// leaves them (an attacker's change shows as a mismatch).
         fn manual(d: &mut Daemon, i: usize, c: &mut LocalStream, edit: impl Fn(&mut Vec<u8>, &mut Vec<u8>)) -> Result<Channel, Vec<u8>> {
-            let mut h = hello_frame()[5..].to_vec();
-            let (ty, mut a) = roundtrip(d, i, c, &hello_frame());
+            let mut h = hello_bytes()[5..].to_vec();
+            let (ty, mut a) = roundtrip(d, i, c, &hello_bytes());
             assert_eq!(ty, auth::resp::CHALLENGE);
             edit(&mut h, &mut a);
             let p = auth::noise_prologue(&h, &a, "laptop");
             let (init, m1) = Initiator::start(&SECRET, &p).unwrap();
             let mut b = Vec::new();
-            auth::encode_key_exchange(&mut b, "laptop", &m1);
+            auth::key_exchange_frame(&mut b, "laptop", &m1);
             let (ty, m2) = roundtrip(d, i, c, &b);
             if ty != auth::resp::KEY_EXCHANGE {
                 return Err(m2);
@@ -1895,11 +1937,11 @@ mod tests {
             }
             // a recorded `x` replayed on another connection (another nonce)
             let (mut c, i) = attach_tcp(&mut d, "100.64.11.6");
-            let h = hello_frame();
+            let h = hello_bytes();
             let (_, a) = roundtrip(&mut d, i, &mut c, &h);
             let (_, m1) = Initiator::start(&SECRET, &auth::noise_prologue(&h[5..], &a, "laptop")).unwrap();
             let mut x = Vec::new();
-            auth::encode_key_exchange(&mut x, "laptop", &m1);
+            auth::key_exchange_frame(&mut x, "laptop", &m1);
             let (ty, _) = roundtrip(&mut d, i, &mut c, &x);
             assert_eq!(ty, auth::resp::KEY_EXCHANGE);
             let (mut c, i) = attach_tcp(&mut d, "100.64.11.7");
@@ -1916,11 +1958,11 @@ mod tests {
             let mut d = test_daemon(&cfg);
             d.build_info();
             let (mut c, i) = attach_tcp(&mut d, "100.64.12.1");
-            let h = hello_frame();
+            let h = hello_bytes();
             let (_, a) = roundtrip(&mut d, i, &mut c, &h);
             let (init, m1) = Initiator::start(&SECRET, &auth::noise_prologue(&h[5..], &a, "laptop")).unwrap();
             let mut b = Vec::new();
-            auth::encode_key_exchange(&mut b, "laptop", &m1);
+            auth::key_exchange_frame(&mut b, "laptop", &m1);
             c.write_all(&b).unwrap();
             d.read_client(i);
             let (ty, m2) = read_answer_of(&mut d, i, &mut c);
@@ -1946,9 +1988,9 @@ mod tests {
 
     use crate::proto::events::{self as ev, AgentDetails, AgentSession, EventKind, Job};
 
-    fn subscribe_frame(flags: u8) -> Vec<u8> {
+    fn subscribe_bytes(flags: u8) -> Vec<u8> {
         let mut b = Vec::new();
-        proto::Subscribe::new(flags).encode(&mut b);
+        proto::Subscribe::new(flags).frame(&mut b);
         b
     }
 
@@ -2031,11 +2073,11 @@ mod tests {
             assert_eq!((ty, p.as_slice()), (resp::ERR, &b"Corrupt"[..]), "{bad:?}");
             assert!(!d.clients[0].subscribed && d.clients[0].events.is_none());
         }
-        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
         assert_eq!(d.clients[0].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }), "a local client sees everything");
         assert!(d.feed.is_some(), "the sources are looked at from the subscribe on");
-        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_frame(0));
+        let (ty, _) = roundtrip(&mut d, 0, &mut c, &subscribe_bytes(0));
         assert_eq!(ty, resp::DIRECTORY);
         assert!(d.clients[0].events.is_none());
         // a flags byte of 0 is a plain subscribe too
@@ -2080,11 +2122,11 @@ mod tests {
         let mut d = test_daemon(&cfg);
         d.build_info();
         let mut local = attach(&mut d);
-        let (ty, _) = roundtrip(&mut d, 0, &mut local, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let (ty, _) = roundtrip(&mut d, 0, &mut local, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
         let (mut tcp, i) = attach_tcp(&mut d, "100.64.0.9");
         let mut ch = login(&mut d, i, &mut tcp, "laptop", &SECRET).unwrap();
-        let (ty, _) = sealed_roundtrip(&mut d, i, &mut tcp, &mut ch, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let (ty, _) = sealed_roundtrip(&mut d, i, &mut tcp, &mut ch, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
         assert_eq!(d.clients[i].events.as_ref().map(|q| q.view), Some(View { details: true, args: true }));
         d.deliver(&kinds);
@@ -2101,7 +2143,7 @@ mod tests {
         d2.build_info();
         let (mut open, j) = attach_tcp(&mut d2, "100.64.0.10");
         assert_eq!(hello(&mut d2, j, &mut open).0, Mode::Off);
-        let (ty, _) = roundtrip(&mut d2, j, &mut open, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        let (ty, _) = roundtrip(&mut d2, j, &mut open, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(ty, resp::DIRECTORY);
         assert_eq!(d2.clients[j].events.as_ref().map(|q| q.view), Some(View { details: false, args: false }));
         d2.deliver(&kinds);
@@ -2113,10 +2155,10 @@ mod tests {
         let mut d3 = test_daemon(&cfg3);
         d3.build_info();
         let mut c = attach(&mut d3);
-        roundtrip(&mut d3, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        roundtrip(&mut d3, 0, &mut c, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         let (mut t3, k) = attach_tcp(&mut d3, "100.64.0.11");
         hello(&mut d3, k, &mut t3);
-        roundtrip(&mut d3, k, &mut t3, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        roundtrip(&mut d3, k, &mut t3, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         assert_eq!(d3.clients[0].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
         assert_eq!(d3.clients[k].events.as_ref().map(|q| q.view), Some(View { details: false, args: true }));
     }
@@ -2134,8 +2176,8 @@ mod tests {
         d.tick(t).unwrap();
         let mut plain = attach(&mut d);
         let mut with = attach(&mut d);
-        plain.write_all(&subscribe_frame(0)).unwrap();
-        with.write_all(&subscribe_frame(proto::SUBSCRIBE_EVENTS)).unwrap();
+        plain.write_all(&subscribe_bytes(0)).unwrap();
+        with.write_all(&subscribe_bytes(proto::SUBSCRIBE_EVENTS)).unwrap();
         d.read_client(0);
         d.read_client(1);
         let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2205,7 +2247,7 @@ mod tests {
         let mut d = test_daemon(&cfg);
         d.build_info();
         let mut c = attach(&mut d);
-        roundtrip(&mut d, 0, &mut c, &subscribe_frame(proto::SUBSCRIBE_EVENTS));
+        roundtrip(&mut d, 0, &mut c, &subscribe_bytes(proto::SUBSCRIBE_EVENTS));
         let big = |i: usize| -> Vec<EventKind> {
             (0..16)
                 .map(|k| {

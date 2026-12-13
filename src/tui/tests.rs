@@ -493,7 +493,7 @@ fn after_a_reconnect_the_status_says_so_until_data_arrives() {
                 return;
             }
             let mut ch = Vec::new();
-            crate::proto::auth::encode_challenge(&mut ch, crate::proto::auth::Mode::Off, None);
+            crate::proto::auth::challenge_frame(&mut ch, crate::proto::auth::Mode::Off, None);
             let _ = std::io::Write::write_all(&mut s, &ch);
             held.push(s);
         }
@@ -1022,7 +1022,7 @@ fn live_numbers_show_before_the_history_fill_in_answers() {
     w.extend_from_slice(&10u32.to_le_bytes());
     proto::end(&mut w, at);
     let t = sys::now();
-    proto::encode_live(&mut w, t * 1000, [425i32].into_iter());
+    proto::live_frame(&mut w, t * 1000, [425i32].into_iter());
     b.write_all(&w).unwrap();
     let cn = st.conn.as_mut().unwrap();
     assert!(matches!(cn.fill(proto::ms(1000)), Ok(Fill::Ready)));
