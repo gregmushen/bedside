@@ -273,6 +273,7 @@ pub struct Linux {
     hw: Hwmon,
     module_ids: Option<[u32; 4]>,
     orin_gpu_temp: Option<File>,
+    orin_gpu_load: Option<File>,
     board_id: Option<u32>,
     fan_ids: Vec<(u32, usize)>,
     batt_id: Option<u32>,
@@ -336,6 +337,21 @@ fn read_i64(f: &File) -> Option<i64> {
 /// A sysfs temperature (millidegrees) in whole degrees, rounded.
 fn read_temp(f: &File) -> Option<i64> {
     read_i64(f).map(|v| v.saturating_add(500).div_euclid(1000))
+}
+
+const ORIN_GPU: &str = "Orin (nvgpu)";
+
+/// The Orin load attribute is in tenths of a percent. Keep NVML's reading
+/// (including idle zero) when available, and never probe a suspended GPU.
+fn gpu_util(name: &str, g: &nvml::Stats, orin_load: Option<&File>) -> Option<i64> {
+    if let Some(percent) = g.util.filter(|&v| v <= 100) {
+        return Some(i64::from(percent));
+    }
+    if name != ORIN_GPU || g.suspended {
+        return None;
+    }
+    let load = read_u64(orin_load?)?;
+    (load <= 1000).then(|| ((load + 5) / 10) as i64)
 }
 
 fn exists(p: &str) -> bool {
@@ -402,6 +418,7 @@ impl Linux {
             hw: Hwmon::default(),
             module_ids: None,
             orin_gpu_temp: None,
+            orin_gpu_load: None,
             board_id: None,
             fan_ids: Vec::new(),
             batt_id: None,
@@ -746,7 +763,8 @@ impl Linux {
         {
             found.temps.push(("cpu".into(), path));
         }
-        if self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == "Orin (nvgpu)")) {
+        if self.nv.as_ref().is_some_and(|nv| (0..nv.n()).any(|i| nv.dev_name(i) == ORIN_GPU)) {
+            self.orin_gpu_load = open("/sys/devices/platform/17000000.gpu/load");
             self.orin_gpu_temp = sensors::thermal_zone("/sys/class/thermal", "gpu-thermal").and_then(open);
         }
         if self.uv.is_none()
@@ -1193,7 +1211,7 @@ impl Linux {
                     s.set(ids[k], v);
                 }
             };
-            set(s, 0, g.util.map(i64::from));
+            set(s, 0, gpu_util(nv.dev_name(i), &g, self.orin_gpu_load.as_ref()));
             set(s, 1, g.mem_util.map(i64::from));
             set(s, 2, g.mem_used.map(|v| (v >> 20) as i64));
             set(s, 3, g.mem_total.map(|v| (v >> 20) as i64));
@@ -1208,7 +1226,7 @@ impl Linux {
             }
             let temp = g.temp.map(i64::from).or_else(|| {
                 let zone = self.orin_gpu_temp.as_ref()?;
-                if g.suspended || nv.dev_name(i) != "Orin (nvgpu)" {
+                if g.suspended || nv.dev_name(i) != ORIN_GPU {
                     return None;
                 }
                 read_temp(zone)
@@ -1380,6 +1398,48 @@ mod tests {
         let path = root.join(p);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn orin_util_preserves_nvml_and_only_probes_active_orin() {
+        let tmp = crate::store::TmpDir::new("orin-util");
+        put(&tmp.0, "load", "987\n");
+        let file = open(tmp.0.join("load"));
+        let mut g = nvml::Stats::default();
+        assert_eq!(gpu_util(ORIN_GPU, &g, None), None);
+        assert_eq!(gpu_util("GeForce", &g, file.as_ref()), None);
+        for v in [0, 42, 100] {
+            g.util = Some(v);
+            assert_eq!(gpu_util(ORIN_GPU, &g, file.as_ref()), Some(i64::from(v)));
+        }
+        g.util = Some(101);
+        assert_eq!(gpu_util(ORIN_GPU, &g, file.as_ref()), Some(99));
+        g.suspended = true;
+        g.util = None;
+        assert_eq!(gpu_util(ORIN_GPU, &g, file.as_ref()), None);
+    }
+
+    #[test]
+    fn orin_util_rounds_per_mille_and_drops_bad_samples() {
+        let tmp = crate::store::TmpDir::new("orin-load");
+        put(&tmp.0, "load", "0");
+        let file = open(tmp.0.join("load")).unwrap();
+        let g = nvml::Stats::default();
+        for (raw, expected) in [
+            ("0\n", Some(0)),
+            ("494", Some(49)),
+            ("495", Some(50)),
+            ("1000", Some(100)),
+            ("1001", None),
+            ("-1", None),
+            ("", None),
+            ("bad", None),
+            ("18446744073709551615", None),
+            ("230", Some(23)),
+        ] {
+            put(&tmp.0, "load", raw);
+            assert_eq!(gpu_util(ORIN_GPU, &g, Some(&file)), expected, "{raw:?}");
+        }
     }
 
     /// A failed read publishes nothing; a device that goes away is dropped

@@ -1264,7 +1264,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
 | `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
-| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization |
+| `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization. On Jetson AGX Orin, `gN.u` falls back to the GPU’s sysfs `load` (0–1000, rounded to whole percent) when NVML lacks a valid reading |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
 | `gN.pw` | W | 10 | board power |
 | `gN.pl` | W | 1 | power limit (every 10 s) |
