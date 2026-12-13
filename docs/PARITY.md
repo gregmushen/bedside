@@ -2503,7 +2503,10 @@ tracked as its process tree. Rule, the same in all eleven:
   vanished in the same tick or its pid was reused, or the parent of a
   former root the job now follows; none when the member or that ancestor
   runs on outside the tree), which absorbs the jump in that ancestor's
-  reaped-children time, so reaped work counts once. Unreadable members keep
+  reaped-children time, so reaped work counts once. Credit from past a
+  vanished parent is used up in that sample or dropped (the table keeps a
+  zombie until it is reaped, so what it did not absorb was reaped by
+  launchd), unless the heir is unreadable. Unreadable members keep
   their last counters with no memory. Totals only grow;
 - a root older than the grant (`hold --pid` of a shell) counts only CPU
   after the first sample;
