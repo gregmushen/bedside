@@ -405,6 +405,10 @@ pub struct View {
     /// order, so each answer (or `E NoJobs`) is for the oldest one asked of
     /// its host, and is dropped when the drill-down now shows another job
     series_asked: std::collections::VecDeque<(usize, String)>,
+    /// the fleet's host names as shown now (privacy), by fleet index: the
+    /// drill-down's title names its job's host by them, also once the job
+    /// left the list
+    pub host_labels: Vec<String>,
 }
 
 /// One host's jobs for the fleet view (`View::set_fleet`).
@@ -536,10 +540,10 @@ impl View {
 
     /// The fleet's host `hidx` connected anew: what was asked of it on its
     /// old connection never comes; the drill-down of one of its jobs asks
-    /// again.
+    /// again (a running job's, or an ended one's final ask).
     pub fn host_reconnected(&mut self, hidx: usize) {
         self.series_asked.retain(|(h, _)| *h != hidx);
-        if let Some(d) = self.detail.as_mut().filter(|d| d.row.hidx == hidx && d.series.is_none()) {
+        if let Some(d) = self.detail.as_mut().filter(|d| d.row.hidx == hidx) {
             d.req_ns = 0;
         }
     }
@@ -571,7 +575,10 @@ impl View {
     fn shown_row(&self) -> Option<Row> {
         match self.detail.as_ref() {
             Some(d) => Some(d.row.clone()),
-            None => self.row_at(self.sel).map(|(r, _)| r.clone()),
+            // the totals by label (a long period: not index 0) scroll, and
+            // keep no job selected
+            None if self.period == 0 => self.row_at(self.sel).map(|(r, _)| r.clone()),
+            None => None,
         }
     }
 
@@ -777,6 +784,11 @@ impl View {
         // "no agent-coord" only when no host has it
         f.no_agent_coord = true;
         for h in hosts {
+            // (the fleet sets every host's afterwards)
+            if self.host_labels.len() <= h.idx {
+                self.host_labels.resize(h.idx + 1, String::new());
+            }
+            self.host_labels[h.idx].clone_from(&h.label);
             let feed = h.feed;
             if !feed.have {
                 continue;
@@ -821,7 +833,8 @@ impl View {
             // its place in the list ("3 of 58"); a fleet row's own host,
             // price and system
             let pos = self.index_of(&d.row).map(|i| (i + 1, self.items()));
-            let (host, price, cur) = if self.fleet { (d.row.host.as_str(), d.row.price, d.row.cur.as_str()) } else { (host, price, cur) };
+            let fleet_host = || self.host_labels.get(d.row.hidx).map_or("host", String::as_str);
+            let (host, price, cur) = if self.fleet { (fleet_host(), d.row.price, d.row.cur.as_str()) } else { (host, price, cur) };
             draw_detail(d, cx, s, host, pos, price, cur, macos || d.row.macos);
             return;
         }
@@ -881,10 +894,15 @@ impl View {
             s.text(0, y, if self.feed.no_agent_coord { crate::features::jobs_no_agent_coord_msg() } else { "no agent-coord jobs running" }, Style::DIM, w);
             y += 1;
         }
+        // the rows the loops below draw: running jobs (two lines each)
+        // while they fit, then a rule and one line per finished job or label
+        let n_live = self.feed.live.len().saturating_sub(skip_live).min(s.h.saturating_sub(y + 1) / 2);
+        let y2 = y + 2 * n_live;
+        let n_second = if y2 + 2 < s.h { s.h - y2 - 2 } else { 0 };
         // the finished jobs' columns in view, as wide as their widest
         let mut cols =
-            if long { DoneCols::default() } else { DoneCols::of(self.feed.done.iter().skip(skip_done).take(room).map(|r| done_cells(cx, r, price, cur))) };
-        let name_w = self.name_w(cx, w, skip_live, skip_done, room, long && groups_ok, cols.total(), price, cur);
+            if long { DoneCols::default() } else { DoneCols::of(self.feed.done.iter().skip(skip_done).take(n_second).map(|r| done_cells(cx, r, price, cur))) };
+        let name_w = self.name_w(cx, w, (skip_live, n_live), (skip_done, n_second), long && groups_ok, cols.total(), price, cur);
         cols.fit(w.saturating_sub(name_w + 1));
         // the selected job (Enter opens it): its name highlighted
         let sel = self.selectable(cx.o.job_days).then(|| self.sel.min(self.items().saturating_sub(1)));
@@ -1004,22 +1022,32 @@ impl View {
     /// while the rest of each row still fits; past that the finished
     /// jobs' lines drop their least telling parts (`fit`).
     #[allow(clippy::too_many_arguments)]
-    fn name_w(&self, cx: &Ctx, w: usize, skip_live: usize, skip_done: usize, room: usize, groups: bool, done_w: usize, price: Option<f64>, cur: &str) -> usize {
+    fn name_w(
+        &self,
+        cx: &Ctx,
+        w: usize,
+        (skip_live, n_live): (usize, usize),
+        (skip_done, n_done): (usize, usize),
+        groups: bool,
+        done_w: usize,
+        price: Option<f64>,
+        cur: &str,
+    ) -> usize {
         let base = (w / 4).min(28);
         let (mut name, mut rest) = (0, 0);
-        for r in self.feed.live.iter().skip(skip_live).take(room) {
+        for r in self.feed.live.iter().skip(skip_live).take(n_live) {
             name = name.max(ulen(&r.name(cx)));
             let host = if r.host.is_empty() { 0 } else { ulen(&r.host) + 1 };
             let tag = if r.agent_kind.is_empty() { 0 } else { 4 + r.agent_kind.len() + 8 };
             rest = rest.max(host + ulen(&cx.work(Kind::Agent, &r.who)) + 1 + r.lease.len() + tag + 2 + dur(r.wall).len());
         }
         if groups {
-            for g in self.feed.groups.iter().skip(skip_done).take(room) {
+            for g in self.feed.groups.iter().skip(skip_done).take(n_done) {
                 name = name.max(ulen(&group_name(cx, g)));
                 rest = rest.max(ulen(&group_line(cx, g, price, cur)));
             }
         } else if self.days(cx.o.job_days) <= 1 {
-            for r in self.feed.done.iter().skip(skip_done).take(room) {
+            for r in self.feed.done.iter().skip(skip_done).take(n_done) {
                 name = name.max(ulen(&r.name(cx)));
             }
             rest = rest.max(done_w);
@@ -2209,5 +2237,76 @@ mod tests {
         for w in [20, 33, 40, 64] {
             frame(&v, w, 8, false);
         }
+    }
+
+    /// Review fixes: a fleet drill-down whose job left the list names its
+    /// host as the privacy level now does; a reconnect asks an ended job's
+    /// series again even with an older one shown; the totals by label keep
+    /// their scroll as answers come; the columns measure every row drawn.
+    #[test]
+    fn drill_down_and_columns_review_fixes() {
+        use super::super::Nav;
+        use super::super::fixtures::{GPU_JOBS, MAC_JOBS, NOW};
+        let (mut mac, mut gpu) = (Feed::default(), Feed::default());
+        mac.merge(MAC_JOBS.as_bytes(), NOW);
+        gpu.merge(GPU_JOBS.as_bytes(), NOW);
+        let mut v = View::default();
+        v.set_fleet(&[ff(0, "mac", &mac, None, "$"), ff(1, "gpu-box", &gpu, None, "$")], 0);
+        // the Mac's job is the newest ended one: after gpu-box's running job
+        assert!(v.nav(Nav::Down, 0) && v.open(0));
+        assert_eq!(v.detail_host(), Some(0));
+        // the Mac's answers stop: its job leaves the list; privacy 1 now
+        v.set_fleet(&[ff(1, "host 2", &gpu, None, "$")], 0);
+        v.host_labels = vec!["host 1".into(), "host 2".into()];
+        let anon = super::super::anon::Anon::new();
+        let cx = Ctx { privacy: 1, anon: &anon, ..Ctx::DEFAULT };
+        let mut s = Screen::default();
+        s.resize(100, 24);
+        v.draw(&cx, &mut s, "fleet", true, Some(true), None, "$", false);
+        let t: String = s.back[..100].iter().map(|c| c.ch).collect();
+        assert!(t.starts_with("host 1 · jobs · job ") && !t.contains("mac"), "{t}");
+        // an ended job with a series shown, asked again (its final ask):
+        // the host reconnects before the answer, so it is asked anew
+        let d = v.detail.as_mut().unwrap();
+        d.series = Some(Series::from_history(&series("1797131240 2 150 job")));
+        d.running = false;
+        d.req_ns = 5;
+        v.host_reconnected(0);
+        assert_eq!(v.detail.as_ref().unwrap().req_ns, 0);
+        // totals by label scrolled down stay so when answers come
+        let now = sys::now();
+        let groups: Vec<String> = (0..40).map(|i| format!(r#"{{"label":"g{i}","jobs":1,"wh":{}}}"#, 100 - i)).collect();
+        let ans = format!(
+            r#"{{"live":[{}],"done":[],"from":{},"groups":[{}],"agent_coord":true}}"#,
+            (0..3).map(|i| format!(r#"{{"lease":"L{i}","now":{{"w":{i}}}}}"#)).collect::<Vec<_>>().join(","),
+            now - 7 * DAY,
+            groups.join(",")
+        );
+        let mut t = View::default();
+        assert!(t.on_key(b'd', 0));
+        t.groups_supported = true;
+        t.on_jobs(ans.as_bytes());
+        frame(&t, 100, 20, false);
+        for _ in 0..10 {
+            t.nav(Nav::Down, 0);
+        }
+        let first = t.scroll.first;
+        assert!(first > 3);
+        t.on_jobs(ans.as_bytes());
+        frame(&t, 100, 20, false);
+        assert_eq!(t.scroll.first, first, "an answer does not scroll back to a job");
+        // ten running jobs scrolled past, then the finished ones: a GPU job
+        // far down the screen still gets its column
+        let live: Vec<String> = (0..10).map(|i| format!(r#"{{"lease":"L{i}","now":{{"w":{i}}}}}"#)).collect();
+        let done: Vec<String> = (0..30)
+            .map(|i| format!(r#"{{"lease":"D{i}","label":"d{i}","end":{},"wall":60{}}}"#, now - 100 - i, if i == 28 { r#","gpu_active_s":60"# } else { "" }))
+            .collect();
+        let mut g = View::default();
+        g.on_jobs(format!(r#"{{"live":[{}],"done":[{}]}}"#, live.join(","), done.join(",")).as_bytes());
+        frame(&g, 120, 24, false);
+        assert!(g.nav(Nav::End, 0));
+        let all = frame(&g, 120, 24, false);
+        let row = all.lines().find(|l| l.starts_with("d28 ")).unwrap_or_else(|| panic!("{all}"));
+        assert!(row.contains("GPU 1m00s"), "{all}");
     }
 }

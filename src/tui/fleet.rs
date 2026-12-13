@@ -1123,6 +1123,7 @@ impl Fleet {
                 })
                 .collect();
             self.jobs.set_fleet(&feeds, o.job_days);
+            self.jobs.host_labels = self.hosts.iter().map(|h| h.label(privacy).into_owned()).collect();
             self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("jobs") == Some("1"));
         }
     }
