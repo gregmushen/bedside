@@ -184,7 +184,7 @@ impl std::fmt::Display for AgentState {
 
 /// A coding-agent session, as an event tells of it. A field that is None
 /// was not sent: not known, or withheld. Later versions may add fields:
-/// build one from [`AgentSession::default`] and set the fields.
+/// build one from [`AgentSession::default`] and its `with_*` methods.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentSession {
@@ -213,7 +213,7 @@ pub struct AgentSession {
 /// Where a session runs: sent where `[api] agent_details` allows, as for
 /// `g`. A field that is None is not known (or, for `worktree`, the main
 /// one). Later versions may add fields: build one from
-/// [`AgentDetails::default`] and set the fields.
+/// [`AgentDetails::default`] and its `with_*` methods.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AgentDetails {
@@ -233,7 +233,7 @@ pub struct AgentDetails {
 
 /// An agent-coord job, as an event tells of it. A field that is None was
 /// not sent: not known, or withheld. Later versions may add fields: build
-/// one from [`Job::default`] and set the fields.
+/// one from [`Job::default`] and its `with_*` methods.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Job {
@@ -255,6 +255,34 @@ pub struct Job {
     /// when it ended, Unix seconds (`job.ended` only)
     pub end: Option<i64>,
 }
+
+with_fields!(AgentSession {
+    with_id => id = u64,
+    with_kind => kind: String,
+    with_state => state = AgentState,
+} opt {
+    with_pid => pid = u32,
+    with_model => model: String,
+    with_start => start = i64,
+    with_last => last = i64,
+    with_details => details: AgentDetails,
+});
+with_fields!(AgentDetails {} opt {
+    with_session => session: String,
+    with_cwd => cwd: String,
+    with_repo => repo: String,
+    with_worktree => worktree: String,
+    with_branch => branch: String,
+    with_title => title: String,
+});
+with_fields!(Job { with_label => label: String } opt {
+    with_lease => lease: String,
+    with_unit => unit: String,
+    with_agent => agent: String,
+    with_repo => repo: String,
+    with_start => start = i64,
+    with_end => end = i64,
+});
 
 /// `s` with control characters (tabs, newlines) made spaces, at most
 /// [`MAX_VALUE`] bytes.
@@ -551,6 +579,17 @@ pub fn parse_bounded(payload: &[u8], max_events: usize, max_malformed: usize) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `with_*` builders set plain fields as given and optional ones
+    /// to Some, and leave the rest at their defaults.
+    #[test]
+    fn builders() {
+        let j = Job::default().with_label("build").with_lease("L7").with_start(5);
+        assert_eq!((j.label.as_str(), j.lease.as_deref(), j.start, j.unit.as_deref()), ("build", Some("L7"), Some(5), None));
+        let a = AgentSession::default().with_id(3).with_kind("claude").with_state(AgentState::Working).with_details(AgentDetails::default().with_repo("/r"));
+        assert_eq!((a.id, a.kind.as_str(), a.pid, a.details.and_then(|d| d.repo)), (3, "claude", None, Some("/r".to_string())));
+        assert_eq!(j, Job { label: "build".into(), lease: Some("L7".into()), start: Some(5), ..Default::default() });
+    }
     use crate::alerts::State;
 
     fn agent(details: bool) -> AgentSession {

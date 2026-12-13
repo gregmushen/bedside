@@ -65,10 +65,22 @@ only, from daemons whose info has `storage_cfg=1`
 (`Info::serves_storage_cfg()`). `Client::sensors()` returns the host's
 sensor readings typed (`proto::sensors::Sensors`: group, name, unit,
 value and upper bound), from daemons whose info has `sensors=1`
-(`Info::serves_sensors()`; the info names no sensors, the answer does).
-Jobs have no method: build
-the frame with `proto` and send it with `request(frame, want)`. Every
-`proto` function named `*_frame` writes that whole frame (length, type,
+(`Info::serves_sensors()`; the info names no sensors, the answer does);
+`sensors_at_most(n)` keeps the first `n` readings (`Sensors::truncated`
+says whether there were more). `Client::jobs(&JobsRequest)` returns the
+jobs' JSON text (live, and with `finished_since(t)` the finished ones,
+`grouped()` by label), `job_series("L123")` one job's series as a history
+answer, and `reload()` reloads the daemon's config file (local socket
+only).
+
+Every request of the protocol has its typed method, the same on a
+`Client` and a `Subscription`: `info`, `history`, `history_range`,
+`jobs`, `job_series`, `processes`, `processes_by_pid` (and their
+`_report`s), `sensors`, `sensors_at_most`, `agents`, `alerts`,
+`listening`, `listening_report`, `listening_with`, `storage`,
+`set_storage`, `reload` and `changes`. `request(frame, want)` sends a
+frame built by hand (a test's malformed one, say): every `proto`
+function named `*_frame` writes that whole frame (length, type,
 payload): pass its output to `request` as it is, never wrapped again;
 `decode*` and `parse*` read the payload `request` returns.
 
@@ -82,8 +94,8 @@ sampling intervals and a second, once the interval is known (from
 that is `Send + 'static`, to keep or hand to another thread.
 
 A subscription takes other requests too, so one connection per host
-serves everything: `Subscription::history()`, `info()`, `listening()` and
-`request()` wait for their answer and hold the samples that arrive
+serves everything: every typed request (`Subscription::history()`,
+`info()`, `jobs()`, ...) and `request()` wait for their answer and hold the samples that arrive
 meanwhile, which `next()`, `latest()` and `latest_or_wait()` then give in
 order. A request that times out leaves the subscription usable (its late
 answer is skipped).
@@ -94,8 +106,10 @@ answer is skipped).
 daemon also pushes events as they happen, so a client need not poll for
 them: coding-agent sessions starting, working, waiting for input and
 ending, agent-coord jobs starting and ending, sockets starting and
-stopping to listen, alerts firing and clearing. `Subscription::events()`
-takes those that have arrived without waiting; `next_event(timeout)` waits
+stopping to listen, alerts firing and clearing.
+`Subscription::drain_events()` takes those that have arrived without
+waiting (a `Drained`: the events, the lines that did not read, and how
+many of each were lost); `next_event(timeout)` waits
 for the next. Samples that arrive meanwhile are held for `next()` and the
 others, and events that arrive during a request are kept, so samples,
 answers and events share one connection. `Info::serves_events()` says
@@ -128,15 +142,15 @@ loop {
 ```
 
 Events and samples are taken apart: events wait in the subscription
-until `events()` or `next_event()` takes them, and `next()`, `latest()`
+until `drain_events()` or `next_event()` takes them, and `next()`, `latest()`
 and `latest_or_wait()` read past them without dropping them.
 `latest()`/`latest_or_wait()` return only the newest sample (older
 samples are dropped, their events are not), so a program on a timer calls
-`latest_or_wait()` for the display and then drains `events()` each tick;
+`latest_or_wait()` for the display and then `drain_events()` each tick;
 events nobody drains pile up into one `Resync`. An event of a name this
 version does not know comes as `EventKind::Unknown(name)`; a line that
-does not read is not an event, and `malformed_events()` hands it out for
-logging. Fields the daemon leaves out (not known, or withheld) are `None`;
+does not read is not an event, and `drain_events()` hands it out apart
+(`Drained::malformed`) for logging. Fields the daemon leaves out (not known, or withheld) are `None`;
 `AgentSession::state` is an `AgentState` (`Working`, `Idle`, `Recent`,
 `Gone`, or `Other` for one this version does not know).
 
@@ -183,8 +197,8 @@ std::fs::write("nas.cursor", ch.cursor.to_string())?;
 listening TCP and UDP sockets with the process holding each (pid, name,
 parent, and the command line over the local socket).
 `listening_report()` gives the same list with whether the daemon could look into every process
-(`Listening::complete`); `listening_report_with_timeout()` waits as long
-as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
+(`Listening::complete`); `with_timeout(t).listening_report()` waits as
+long as one call says. `listening_with(&ListeningRequest::new().env(["NAME"]))`
 adds those environment variables of each process (`Listener::env`), for
 local clients only (`Listening::env` says whether they were sent,
 withheld or not supported on the host).
@@ -256,8 +270,24 @@ named pipe on Windows).
 ## Timeouts, cancelling and errors
 
 Timeouts are `Option<Duration>` (`None`: no limit); a `Client` waits 5 s
-for each answer unless told otherwise (`set_timeout`), or as long as one
-call says (`request_with_timeout`, `history_with_timeout`). A request that
+for each answer unless told otherwise (`set_timeout`). One call waits as
+long as it says through `with_timeout(t)`, a view of the client (or the
+subscription) with every typed request and `request`, whose answers wait
+`t` while the client's own timeout stays as it is:
+
+```rust,no_run
+use bedside_client::{Client, JobsRequest};
+use std::time::Duration;
+
+let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
+let sensors = c.with_timeout(Some(Duration::from_millis(500))).sensors_at_most(64)?;
+let jobs = c.with_timeout(Some(Duration::from_secs(30))).jobs(&JobsRequest::new())?;
+let all = c.with_timeout(None).listening()?; // as long as it takes
+# let _ = (sensors, jobs, all);
+# Ok::<(), bedside_client::ConnError>(())
+```
+
+A request that
 times out leaves the connection usable: its answer, when it comes, is
 skipped, so it neither answers a later request nor fails `subscribe`. A call blocked in
 another thread is cancelled with `cancel_handle().cancel()`, which shuts
@@ -288,10 +318,12 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:
   `info`, `directory`, `sample`, `history`, `events` (an `H` frame of
-  typed events), `changes` (a `Y` answer), `error`, `request` (what the
-  client sent, checked as a daemon checks it: a malformed request is
-  answered with the daemon's `E` and fails the test; `raw_request` takes
-  it unchecked), or `serve` to answer requests from a thread.
+  typed events), `changes`, `sensors`, `listening`, `alerts` (their
+  answers, typed), `error`, `request` (what the client sent, checked as a
+  daemon checks it: a malformed request is answered with the daemon's `E`
+  and fails the test, and one over the request limit closes the
+  connection as soon as its length is in; `raw_request` takes it
+  unchecked), or `serve` to answer requests from a thread.
 
 ## Layers
 
@@ -325,7 +357,9 @@ the types of the answers (`Event`, `AgentSession`, `Job`, `Alert`,
 `Listener`, `Process`, `RFrame`, `Changes`, ...) and the error enums are
 `#[non_exhaustive]`: match their enums with a `_` arm, and build the few
 a program makes itself (in its tests, say) with their `new` or from
-`Default`, setting the fields. The change cursor (`Cursor`) is opaque:
+`Default`, then their `with_<field>` methods, one per field:
+`Reading::new(Group::Fans, "F0", Unit::Rpm, Value::Number(1200.0)).with_max(5000.0)`,
+`Job::default().with_label("build").with_lease("L7")`. The change cursor (`Cursor`) is opaque:
 store it as its text (`cursor.to_string()`, read back with `parse()`) or
 its bytes (`as_bytes()`, `Cursor::from_bytes`).
 

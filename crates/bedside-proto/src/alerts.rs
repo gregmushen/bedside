@@ -65,7 +65,7 @@ impl State {
 }
 
 /// One alert. Later versions may add fields: build one from
-/// [`Alert::default`] and set the fields.
+/// [`Alert::default`] and its `with_*` methods.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Alert {
@@ -102,6 +102,22 @@ pub struct Alerts {
     /// active alerts first, then cleared ones, newest first
     pub list: Vec<Alert>,
 }
+
+with_fields!(Alert {
+    with_state => state = State,
+    with_rule => rule: String,
+    with_subject => subject: String,
+    with_since => since = i64,
+    with_op => op: String,
+    with_msg => msg: String,
+    with_notified => notified = bool,
+} opt {
+    with_until => until = i64,
+    with_value => value = f64,
+    with_peak => peak = f64,
+    with_limit => limit = f64,
+});
+with_fields!(Alerts { with_t => t = i64, with_list => list: Vec<Alert> });
 
 impl Alerts {
     /// The alerts that hold now.

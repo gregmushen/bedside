@@ -228,6 +228,17 @@ fn opt(v: Option<i64>) -> String {
     v.map(|v| v.to_string()).unwrap_or_default()
 }
 
+with_fields!(Changes {
+    with_t => t = i64,
+    with_cursor => cursor = Cursor,
+    with_full => full = bool,
+    with_history_oldest => history_oldest = [Option<i64>; 3],
+} opt {
+    with_history_from => history_from = i64,
+    with_agents => agents = Span,
+    with_jobs => jobs = Span,
+});
+
 /// The `Y` text of `c`.
 pub fn write(out: &mut String, c: &Changes) {
     let _ = writeln!(out, "t={}\ncursor={}\nfull={}", c.t, c.cursor.to_hex(), u8::from(c.full));

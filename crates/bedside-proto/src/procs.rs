@@ -251,6 +251,47 @@ pub struct Processes {
     pub processes: Vec<Process>,
 }
 
+with_fields!(Process {
+    with_pid => pid = u32,
+    with_user => user: String,
+    with_name => name: String,
+    with_sleep => sleep: Vec<String>,
+} opt {
+    with_ppid => ppid = u32,
+    with_args => args: String,
+    with_state => state = char,
+    with_threads => threads = u32,
+    with_cpu => cpu = f64,
+    with_mem => mem = u64,
+    with_read_rate => read_rate = f64,
+    with_write_rate => write_rate = f64,
+    with_rx_rate => rx_rate = f64,
+    with_tx_rate => tx_rate = f64,
+    with_watts => watts = f64,
+    with_cpu_time => cpu_time = Duration,
+    with_read_total => read_total = u64,
+    with_write_total => write_total = u64,
+    with_rx_total => rx_total = u64,
+    with_tx_total => tx_total = u64,
+    with_gpu => gpu = f64,
+    with_energy_12h => energy_12h = f64,
+    with_start => start = SystemTime,
+    with_pgid => pgid = u32,
+    with_tpgid => tpgid = u32,
+});
+with_fields!(Processes {
+    with_sort => sort = SortKey,
+    with_keys => keys: Vec<SortKey>,
+    with_energy_estimated => energy_estimated = bool,
+    with_procs => procs = u32,
+    with_unreadable => unreadable = u32,
+    with_window => window = Duration,
+    with_interval => interval = Duration,
+    with_energy_span => energy_span = Duration,
+    with_by_pid => by_pid = bool,
+    with_processes => processes: Vec<Process>,
+});
+
 fn secs(v: &str) -> Duration {
     v.parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0 && *x < 1e12).map_or(Duration::ZERO, Duration::from_secs_f64)
 }

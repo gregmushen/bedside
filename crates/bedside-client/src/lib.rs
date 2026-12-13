@@ -89,12 +89,13 @@
 //!
 //! A subscription keeps its connection open for other requests too: one
 //! connection per host is enough for live samples, history and the rest.
-//! [`Subscription::info`], [`Subscription::history`],
-//! [`Subscription::listening`] and [`Subscription::request`] send a request
-//! and wait for its answer. Samples that arrive meanwhile are held in the
-//! subscription, in order, and [`Subscription::next`],
-//! [`Subscription::latest`] and the others take them as if they had
-//! arrived after the answer.
+//! Every typed request of a [`Client`] is on a [`Subscription`] too
+//! ([`Subscription::info`], [`Subscription::history`],
+//! [`Subscription::jobs`], ...), and [`Subscription::request`] sends one
+//! built by hand; each waits for its answer. Samples that arrive
+//! meanwhile are held in the subscription, in order, and
+//! [`Subscription::next`], [`Subscription::latest`] and the others take
+//! them as if they had arrived after the answer.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), bedside_client::ConnError> {
@@ -117,7 +118,7 @@
 //! what changes on the host (agent sessions starting, working, waiting
 //! and ending; jobs starting and ending; sockets starting and stopping to
 //! listen; alerts firing and clearing) between the samples.
-//! [`Subscription::events`] takes those that have arrived,
+//! [`Subscription::drain_events`] takes those that have arrived,
 //! [`Subscription::next_event`] waits for the next; samples arriving
 //! meanwhile are held for [`Subscription::next`]. A client that stops
 //! reading loses events to one [`EventKind::Resync`], after which it asks
@@ -128,14 +129,15 @@
 //! Events and samples are taken apart, and neither takes the other:
 //!
 //! - Events wait in the subscription (up to [`MAX_EVENTS`]) until
-//!   [`Subscription::events`] or [`Subscription::next_event`] takes them.
+//!   [`Subscription::drain_events`] or [`Subscription::next_event`] takes
+//!   them.
 //!   [`Subscription::next`], [`Subscription::latest`] and
 //!   [`Subscription::latest_or_wait`] read past them and keep them.
 //! - [`Subscription::latest`] and [`Subscription::latest_or_wait`] return
 //!   only the newest sample: the samples before it are dropped, the events
 //!   that came with them are not.
 //! - So a program on its own tick calls both each tick: the newest sample
-//!   for the display, then [`Subscription::events`] to drain what happened
+//!   for the display, then [`Subscription::drain_events`] for what happened
 //!   meanwhile. One that only waits on samples still drains events now and
 //!   then, or they pile up to one [`EventKind::Resync`].
 //!
@@ -149,11 +151,15 @@
 //!         println!("cpu {:?} %", s.cpu());
 //!     }
 //!     // ...then every event since the last tick, in order
-//!     for e in live.events()? {
+//!     let d = live.drain_events()?;
+//!     for e in &d.events {
 //!         println!("{} at {}", e.kind.name(), e.t_ms);
 //!     }
+//!     if d.dropped > 0 {
+//!         // events were lost: ask for the state again
+//!     }
 //!     // lines a daemon never sends: log them
-//!     for m in live.malformed_events()? {
+//!     for m in &d.malformed {
 //!         eprintln!("{m}");
 //!     }
 //! }
@@ -162,8 +168,8 @@
 //!
 //! An event of a name this version does not know (from a newer daemon) is
 //! an [`EventKind::Unknown`] with its name; a line that does not read at
-//! all is not an event, and [`Subscription::malformed_events`] hands it
-//! out for logging. Fields a daemon leaves out (not known, or withheld by
+//! all is not an event, and [`Drained::malformed`] hands it out for
+//! logging. Fields a daemon leaves out (not known, or withheld by
 //! its `[api]` settings) are None.
 //!
 //! # Syncing after a reconnect
@@ -177,10 +183,27 @@
 //!
 //! Timeouts are `Option<Duration>`; None waits for as long as it takes.
 //! A [`Client`] waits [`DEFAULT_TIMEOUT`] for each answer unless told
-//! otherwise ([`Client::set_timeout`], [`Subscription::set_timeout`]), or
-//! as long as one call says ([`Client::request_with_timeout`],
-//! [`Client::history_with_timeout`], and the same on a subscription). A
-//! request that times out leaves the connection usable: its answer, when
+//! otherwise ([`Client::set_timeout`], [`Subscription::set_timeout`]).
+//! One call waits as long as it says through [`Client::with_timeout`] (or
+//! [`Subscription::with_timeout`]): a [`Timed`] view with every typed
+//! request, whose answers wait that long, leaving the client's own
+//! timeout as it is.
+//!
+//! ```no_run
+//! # fn main() -> Result<(), bedside_client::ConnError> {
+//! use bedside_client::{JobsRequest, SortKey};
+//! use std::time::Duration;
+//! let mut live = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?.subscribe()?;
+//! let quick = Some(Duration::from_millis(500));
+//! let top = live.with_timeout(quick).processes(SortKey::Cpu, 10)?;
+//! let sensors = live.with_timeout(quick).sensors_at_most(32)?;
+//! let jobs = live.with_timeout(Some(Duration::from_secs(30))).jobs(&JobsRequest::new())?;
+//! # let _ = (top, sensors, jobs);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A request that times out leaves the connection usable: its answer, when
 //! it comes, is skipped, so it neither answers a later request nor fails
 //! [`Client::subscribe`].
 //! A call blocked in another thread is cancelled with a [`CancelHandle`]
@@ -253,7 +276,10 @@
 //! [`Process`], [`RFrame`]) and the error enums are `#[non_exhaustive]`:
 //! a later version may add fields and variants without breaking a build.
 //! Match them with a `_` arm, and build the few a program makes itself
-//! with their constructors (`new`) or from `Default`, setting the fields.
+//! with their constructors (`new`) or from `Default`, and set the rest
+//! with their `with_<field>` methods (`proto` docs, "Compatibility of the
+//! types"), which keeps a test's fakes short:
+//! `Reading::new(Group::Fans, "F0", Unit::Rpm, Value::Number(1200.0)).with_max(5000.0)`.
 //! Opaque values such as [`Cursor`] keep their bytes private; store one as
 //! its text ([`Cursor::to_hex`], [`str::parse`]).
 #![warn(missing_docs)]
@@ -290,7 +316,7 @@ pub use bedside_proto::series;
 pub use bedside_proto::{BucketStats, Directory, LiveTime, RFrame, RSeries};
 pub use conn::{CancelHandle, Conn, Fill};
 pub use error::{AuthError, ConnError, Failure, ServerError};
-pub use requests::{AgentsRequest, ListeningRequest};
+pub use requests::{AgentsRequest, JobsRequest, ListeningRequest, Timed};
 pub use view::{FsReading, GpuReading, Load, Memory};
 
 use bedside_proto::{req, resp};
@@ -309,9 +335,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// kept). At one sample a second that is 17 minutes of samples.
 pub const MAX_HELD: usize = 1024;
 
-/// Most events a [`Subscription`] keeps until [`Subscription::events`] or
-/// [`Subscription::next_event`] takes them; past it they are dropped for
-/// one [`EventKind::Resync`], as the daemon does with its own queue.
+/// Most events a [`Subscription`] keeps until
+/// [`Subscription::drain_events`] or [`Subscription::next_event`] takes
+/// them; past it they are dropped for one [`EventKind::Resync`], as the
+/// daemon does with its own queue.
 pub const MAX_EVENTS: usize = 4096;
 
 /// The frame of a history request, checked as [`Client::history`] says.
@@ -349,8 +376,8 @@ fn lost_in(p: &[u8]) -> u64 {
 }
 
 /// Most malformed event lines a [`Subscription`] keeps until
-/// [`Subscription::malformed_events`] takes them; past it the oldest are
-/// dropped.
+/// [`Subscription::drain_events`] takes them; past it the oldest are
+/// dropped ([`Drained::malformed_dropped`]).
 pub const MAX_MALFORMED: usize = 64;
 
 /// What a connection holds between requests: live frames that arrived
@@ -634,112 +661,10 @@ impl Client {
         self.conn.cancel_handle()
     }
 
-    /// The daemon's info: host, version, protocol, and what it serves.
-    /// Its sampling interval is kept for [`Client::subscribe`].
-    pub fn info(&mut self) -> Result<Info, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::empty_frame(&mut b, req::INFO);
-        let info = Info::parse(&self.request(&b, resp::INFO)?);
-        self.interval = info.interval_duration().or(self.interval);
-        Ok(info)
-    }
-
-    /// History of `names` over `[start, end)` (Unix seconds) in buckets of
-    /// `step` seconds; the daemon answers from its finest tier that covers
-    /// the range. A range the daemon would refuse fails here, without a
-    /// round trip, with the error it would send ([`ServerError::BadRange`],
-    /// [`ServerError::TooLarge`]); so does a request the protocol cannot
-    /// carry (more than 65535 names, a name over 65535 bytes, a frame over
-    /// [`proto::MAX_REQUEST`]), as [`ServerError::TooLarge`].
-    ///
-    /// `names` is any slice of strings: `&["cpu", "mem.used"]`, a
-    /// `&[String]`, a `&Vec<&str>`.
-    pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
-        self.history_with_timeout(start, end, step, names, self.timeout)
-    }
-
-    /// [`Client::history`] waiting `timeout` for this answer (None: no
-    /// limit) instead of the client's timeout, which stays as it is.
-    pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
-        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        let b = checked_query_frame(start, end, step, &names)?;
-        let (ty, p) = self.pend.request(&mut self.conn, &b, &[resp::COMPACT], timeout)?;
-        {
-            let _ = ty;
-            proto::decode_history(&p).map_err(|_| ConnError::corrupt("history answer"))
-        }
-    }
-
-    /// The daemon's active alerts and its recent cleared ones
-    /// ([`proto::alerts`]). A daemon without alert rules (no `alerts=1` in
-    /// its info, [`Info::serves_alerts`]) fails it with
-    /// [`ServerError::NoAlerts`].
-    pub fn alerts(&mut self) -> Result<proto::alerts::Alerts, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::empty_frame(&mut b, req::ALERTS);
-        let p = self.request_with_timeout(&b, resp::ALERTS, self.timeout)?;
-        Ok(proto::alerts::parse(&p))
-    }
-
-    /// What a planner of the host's `[retention]` and `[budget]` needs
-    /// (`v`; [`proto::storage`]): the data directory and its filesystem,
-    /// each category's use, growth and settings, and the files a budget
-    /// could delete. Served on the local socket or pipe only (a TCP
-    /// connection gets [`ServerError::LocalOnly`]) by daemons with
-    /// `storage_cfg=1` ([`Info::serves_storage_cfg`]); one built without
-    /// storage answers [`ServerError::UnknownRequest`].
-    pub fn storage(&mut self) -> Result<proto::storage::Facts, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::empty_frame(&mut b, req::STORAGE);
-        let p = self.request_with_timeout(&b, resp::STORAGE, self.timeout)?;
-        Ok(proto::storage::parse(&p))
-    }
-
-    /// Set `[retention]` and `[budget]` keys (`u`): the daemon writes them
-    /// into its own config file, changing nothing else there, and reloads
-    /// them as `l` does. Returns the daemon's description of the settings
-    /// now in use. Local socket or pipe only, as [`Client::storage`]; a
-    /// file it cannot write is [`ServerError::SaveFailed`], a file that
-    /// then fails to load [`ServerError::ReloadFailed`].
-    pub fn set_storage(&mut self, s: &proto::storage::Settings) -> Result<String, ConnError> {
-        let mut b = Vec::with_capacity(64);
-        proto::storage::set_frame(&mut b, s);
-        let p = self.request_with_timeout(&b, resp::RELOADED, self.timeout)?;
-        Ok(String::from_utf8_lossy(&p).into_owned())
-    }
-
-    /// The host's listening sockets: each TCP socket in the listen state
-    /// and each unconnected UDP socket, with the process holding it
-    /// (docs/PROTOCOL.md, "Listening sockets"). Command lines
-    /// ([`Listener::args`]) come where the daemon's `[api] proc_args`
-    /// allows: by default to local clients and to TCP clients
-    /// authenticated over an encrypted session.
-    ///
-    /// [`Client::listening_report`] also says whether the list is
-    /// complete.
-    pub fn listening(&mut self) -> Result<Vec<Listener>, ConnError> {
-        Ok(self.listening_report()?.listeners)
-    }
-
-    /// [`Client::listening`] with what the daemon says of the list: whether
-    /// it could look into every process ([`Listening::complete`]), and how
-    /// many it could not.
-    pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
-        self.listening_report_with_timeout(self.timeout)
-    }
-
-    /// [`Client::listening_report`] waiting `timeout` for this answer
-    /// (None: no limit) instead of the client's timeout, which stays as it
-    /// is. A host with many processes can take a while to list.
-    pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        let mut b = Vec::with_capacity(7);
-        proto::listening::request_frame(&mut b, &[] as &[&str]);
-        decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
-    }
-
     /// Send a request frame (built with [`proto`]) and wait for the answer
-    /// of type `want`: its payload. For the requests this type has no
-    /// method for (jobs; agents have [`Client::agents`]).
+    /// of type `want`: its payload. Every request of the protocol has a
+    /// typed method ([`Client::info`], [`Client::jobs`], ...): this is for
+    /// a frame built by hand, such as a test's malformed one.
     ///
     /// `frame` is a whole frame: what a `proto` `*_frame` function writes
     /// (length, type, payload), sent as it is. Do not wrap it in another
@@ -752,7 +677,7 @@ impl Client {
     /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
     /// let mut f = Vec::new();
     /// proto::jobs_frame(&mut f, 0, 0); // the whole `j` frame
-    /// let json = c.request(&f, resp::JOBS)?; // the `J` payload
+    /// let json = c.request(&f, resp::JOBS)?; // the `J` payload, as c.jobs(&JobsRequest::new()) has it
     /// # let _ = (json, req::JOBS);
     /// # Ok(())
     /// # }
@@ -765,18 +690,8 @@ impl Client {
     /// its answers could not be told apart; a subscribe frame is sent as
     /// before and its `D` waited for, but use [`Client::subscribe`].
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
-        self.request_with_timeout(frame, want, self.timeout)
-    }
-
-    /// [`Client::request`] waiting `timeout` for this answer (None: no
-    /// limit) instead of the client's timeout, which stays as it is.
-    pub fn request_with_timeout(&mut self, frame: &[u8], want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
-        let one = frame.first_chunk::<4>().is_some_and(|h| u32::from_le_bytes(*h) as usize + 4 == frame.len());
-        if one && frame.get(4) == Some(&req::SUBSCRIBE) && want == resp::DIRECTORY {
-            self.conn.send_req(frame)?;
-            return self.pend.await_answer(&mut self.conn, &[], timeout, true).map(|(_, p)| p);
-        }
-        self.pend.request(&mut self.conn, frame, &[want], timeout).map(|(_, p)| p)
+        let t = self.timeout;
+        self.with_timeout(t).request(frame, want)
     }
 
     /// Subscribe to live samples: the daemon sends one each sampling
@@ -804,7 +719,7 @@ impl Client {
     /// [`Client::subscribe`], and events too: the daemon tells of agent
     /// sessions starting, working, waiting and ending, jobs starting and
     /// ending, sockets starting and stopping to listen, and alerts firing
-    /// and clearing, as they happen ([`Subscription::events`],
+    /// and clearing, as they happen ([`Subscription::drain_events`],
     /// [`Subscription::next_event`]). It says what changes from now on:
     /// ask for the state as it is (agents, jobs, [`Subscription::listening`],
     /// alerts) after subscribing, and apply the events to it. An event may
@@ -886,6 +801,7 @@ impl Client {
             interval: self.interval,
             events: VecDeque::new(),
             malformed: VecDeque::new(),
+            malformed_dropped: 0,
         };
         s.set_directory().map_err(SubscribeError::lost)?;
         Ok(s)
@@ -1039,6 +955,33 @@ pub struct Subscription {
     /// event lines that did not read, oldest first (at most
     /// [`MAX_MALFORMED`])
     malformed: VecDeque<Malformed>,
+    /// malformed lines dropped since the last drain
+    malformed_dropped: u64,
+}
+
+/// What [`Subscription::drain_events`] took: the events and the event
+/// lines that did not read since the last drain.
+#[derive(Clone, Debug, Default, PartialEq)]
+#[non_exhaustive]
+pub struct Drained {
+    /// the events, oldest first; an [`EventKind::Resync`] stands where
+    /// events were lost
+    pub events: Vec<Event>,
+    /// the event lines that did not read, oldest first (at most
+    /// [`MAX_MALFORMED`]), for the client to log
+    pub malformed: Vec<Malformed>,
+    /// the events lost: the sum of the [`EventKind::Resync`]s among
+    /// `events` (0: none; else ask for the state again)
+    pub dropped: u64,
+    /// the malformed lines lost past [`MAX_MALFORMED`]
+    pub malformed_dropped: u64,
+}
+
+impl Drained {
+    /// Nothing arrived.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty() && self.malformed.is_empty() && self.malformed_dropped == 0
+    }
 }
 
 impl Subscription {
@@ -1084,16 +1027,18 @@ impl Subscription {
     /// are dropped for one [`EventKind::Resync`].
     fn keep_events(&mut self, payload: &[u8]) {
         // (what is past the bounds is counted, not held)
-        let (t_ms, mut new, bad, past) = match proto::events::parse_bounded(payload, MAX_EVENTS, MAX_MALFORMED) {
-            Ok(f) => (f.t_ms, f.events, f.malformed, f.dropped),
+        let (t_ms, mut new, bad, past, bad_past) = match proto::events::parse_bounded(payload, MAX_EVENTS, MAX_MALFORMED) {
+            Ok(f) => (f.t_ms, f.events, f.malformed, f.dropped, f.malformed_dropped),
             Err(_) => {
                 let first = String::from_utf8_lossy(payload.split(|&b| b == b'\n').next().unwrap_or_default()).into_owned();
-                (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")], 0)
+                (0, Vec::new(), vec![Malformed::new(&first, "an events frame without its t= header, or not UTF-8")], 0, 0)
             }
         };
+        self.malformed_dropped = self.malformed_dropped.saturating_add(bad_past);
         for m in bad {
             if self.malformed.len() == MAX_MALFORMED {
                 self.malformed.pop_front();
+                self.malformed_dropped = self.malformed_dropped.saturating_add(1);
             }
             self.malformed.push_back(m);
         }
@@ -1137,35 +1082,38 @@ impl Subscription {
         }
     }
 
-    /// Take the events that have arrived ([`Client::subscribe_events`]),
-    /// oldest first, without waiting; samples that arrived with them stay
-    /// for [`Subscription::next`] and the others. Empty when none has (and
+    /// Take what has arrived of events ([`Client::subscribe_events`]),
+    /// without waiting: the events, oldest first, and the event lines
+    /// that did not read, with how many of each were lost
+    /// ([`Drained`]). Samples that arrived with them stay for
+    /// [`Subscription::next`] and the others. Empty when nothing has (and
     /// always on a subscription without events). A connection that ended
-    /// gives the events it sent first, then [`ConnError::Closed`].
+    /// gives what it sent first, then [`ConnError::Closed`].
     ///
     /// The daemon keeps at most 1024 events for a subscriber that does not
     /// read them; past that, and past [`MAX_EVENTS`] here, they are
-    /// dropped for one [`EventKind::Resync`]: ask for the state again.
-    pub fn events(&mut self) -> Result<Vec<Event>, ConnError> {
+    /// dropped for one [`EventKind::Resync`], in its place among the
+    /// events ([`Drained::dropped`] adds them up): ask for the state again.
+    ///
+    /// The lines that did not read ([`Drained::malformed`], at most
+    /// [`MAX_MALFORMED`]; past it the oldest are dropped) are what a daemon
+    /// never sends, kept for the client to log. They are not events: an
+    /// event of a name this version does not know is not one of them but
+    /// an [`EventKind::Unknown`].
+    pub fn drain_events(&mut self) -> Result<Drained, ConnError> {
         let open = self.pull_events()?;
-        if !open && self.events.is_empty() {
+        if !open && self.events.is_empty() && self.malformed.is_empty() {
             return Err(self.conn.eof_error());
         }
-        Ok(self.events.drain(..).collect())
-    }
-
-    /// The event lines that did not read since the last call, oldest
-    /// first (at most [`MAX_MALFORMED`]): what a daemon never sends, kept
-    /// for the client to log. They are not events: [`Subscription::events`]
-    /// and [`Subscription::next_event`] skip them, and an event of a name
-    /// this version does not know is not one of them but an
-    /// [`EventKind::Unknown`]. Takes what has arrived, without waiting.
-    pub fn malformed_events(&mut self) -> Result<Vec<Malformed>, ConnError> {
-        let open = self.pull_events()?;
-        if !open && self.malformed.is_empty() && self.events.is_empty() {
-            return Err(self.conn.eof_error());
-        }
-        Ok(self.malformed.drain(..).collect())
+        let events: Vec<Event> = self.events.drain(..).collect();
+        let dropped = events
+            .iter()
+            .map(|e| match e.kind {
+                EventKind::Resync { dropped } => dropped,
+                _ => 0,
+            })
+            .fold(0u64, u64::saturating_add);
+        Ok(Drained { events, malformed: self.malformed.drain(..).collect(), dropped, malformed_dropped: std::mem::take(&mut self.malformed_dropped) })
     }
 
     /// The next event ([`Client::subscribe_events`]), waiting up to
@@ -1210,10 +1158,6 @@ impl Subscription {
         self.conn.poll_frame_into(&mut self.buf)
     }
 
-    fn request_any(&mut self, frame: &[u8], want: &[u8], timeout: Option<Duration>) -> Result<(u8, Vec<u8>), ConnError> {
-        self.pend.request(&mut self.conn, frame, want, timeout)
-    }
-
     /// Send a request frame (built with [`proto`]: exactly one request,
     /// not a subscribe) on the subscribed connection and wait for its
     /// answer, of type `want`: its payload. Live samples that arrive
@@ -1241,31 +1185,8 @@ impl Subscription {
     /// [`Subscription::latest`] or [`Subscription::try_next`] after a
     /// request.
     pub fn request(&mut self, frame: &[u8], want: u8) -> Result<Vec<u8>, ConnError> {
-        self.request_with_timeout(frame, want, self.timeout)
-    }
-
-    /// [`Subscription::request`] waiting `timeout` for this answer (None:
-    /// no limit) instead of the subscription's timeout, which stays as it
-    /// is.
-    pub fn request_with_timeout(&mut self, frame: &[u8], want: u8, timeout: Option<Duration>) -> Result<Vec<u8>, ConnError> {
-        self.request_any(frame, &[want], timeout).map(|(_, p)| p)
-    }
-
-    /// The daemon's info, as [`Client::info`], on the subscribed
-    /// connection ([`Subscription::request`]). Its sampling interval is
-    /// kept ([`Subscription::interval`]).
-    ///
-    /// The info describes the host as the daemon sees it now: when the
-    /// directory grows (a new [`Directory::generation`]: a GPU, disk,
-    /// filesystem or interface appeared), ask for it again to learn the
-    /// newcomers' names (`gpu.*`, `fs.*`, ...). The daemon updates its
-    /// info before it sends the new directory.
-    pub fn info(&mut self) -> Result<Info, ConnError> {
-        let mut b = Vec::with_capacity(5);
-        proto::empty_frame(&mut b, req::INFO);
-        let info = Info::parse(&self.request(&b, resp::INFO)?);
-        self.interval = info.interval_duration().or(self.interval);
-        Ok(info)
+        let t = self.timeout;
+        self.with_timeout(t).request(frame, want)
     }
 
     /// The daemon's sampling interval, as its info said
@@ -1296,43 +1217,6 @@ impl Subscription {
     /// ```
     pub fn sample_wait(&self) -> Option<Duration> {
         self.interval.map(two_intervals).or(self.timeout)
-    }
-
-    /// History, as [`Client::history`], on the subscribed connection
-    /// ([`Subscription::request`]).
-    pub fn history(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>]) -> Result<RFrame, ConnError> {
-        self.history_with_timeout(start, end, step, names, self.timeout)
-    }
-
-    /// [`Subscription::history`] waiting `timeout` for this answer (None:
-    /// no limit) instead of the subscription's timeout.
-    pub fn history_with_timeout(&mut self, start: i64, end: i64, step: u32, names: &[impl AsRef<str>], timeout: Option<Duration>) -> Result<RFrame, ConnError> {
-        let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-        let b = checked_query_frame(start, end, step, &names)?;
-        let (ty, p) = self.request_any(&b, &[resp::COMPACT], timeout)?;
-        {
-            let _ = ty;
-            proto::decode_history(&p).map_err(|_| ConnError::corrupt("history answer"))
-        }
-    }
-
-    /// The listening sockets, as [`Client::listening`], on the subscribed
-    /// connection ([`Subscription::request`]).
-    pub fn listening(&mut self) -> Result<Vec<Listener>, ConnError> {
-        Ok(self.listening_report()?.listeners)
-    }
-
-    /// [`Client::listening_report`] on the subscribed connection.
-    pub fn listening_report(&mut self) -> Result<Listening, ConnError> {
-        self.listening_report_with_timeout(self.timeout)
-    }
-
-    /// [`Client::listening_report_with_timeout`] on the subscribed
-    /// connection.
-    pub fn listening_report_with_timeout(&mut self, timeout: Option<Duration>) -> Result<Listening, ConnError> {
-        let mut b = Vec::with_capacity(7);
-        proto::listening::request_frame(&mut b, &[] as &[&str]);
-        decode_listening(&self.request_with_timeout(&b, resp::LISTENING, timeout)?)
     }
 
     fn sample(&self) -> Sample<'_> {
@@ -1414,7 +1298,7 @@ impl Subscription {
     /// gives that sample, and [`ConnError::Closed`] on the next call.
     ///
     /// Events that arrived with the samples are not dropped: they wait for
-    /// [`Subscription::events`], which a program with events calls each
+    /// [`Subscription::drain_events`], which a program with events calls each
     /// tick too (crate docs, "Events").
     pub fn latest(&mut self) -> Result<Option<Sample<'_>>, ConnError> {
         let got = self.take_latest()?;
@@ -1427,7 +1311,7 @@ impl Subscription {
     /// not come. For a program on its own schedule that must show
     /// something each tick. (`timeout` is a deadline for the whole wait,
     /// not the subscription's timeout.) It returns a sample only: events
-    /// that arrive meanwhile wait for [`Subscription::events`].
+    /// that arrive meanwhile wait for [`Subscription::drain_events`].
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -1703,7 +1587,7 @@ mod tests {
         let mut sent = [0u8; 6];
         std::io::Read::read_exact(&mut d, &mut sent).unwrap();
         assert_eq!(sent, [2, 0, 0, 0, req::SUBSCRIBE, proto::SUBSCRIBE_EVENTS]);
-        assert!(s.events().unwrap().is_empty());
+        assert!(s.drain_events().map(|d| d.events).unwrap().is_empty());
         let mut out = Vec::new();
         live(&mut out, 100, &[10]);
         events_frame(&mut out, 100_500, &[job("L1"), job("L2")]);
@@ -1713,7 +1597,7 @@ mod tests {
         // a sample first: the events after it are kept
         assert_eq!(s.next().unwrap().time(), 100);
         assert_eq!(s.next().unwrap().time(), 101);
-        let got = s.events().unwrap();
+        let got = s.drain_events().map(|d| d.events).unwrap();
         let leases: Vec<(i64, &str)> = got
             .iter()
             .map(|e| match &e.kind {
@@ -1739,7 +1623,7 @@ mod tests {
         text_answer(&mut out, resp::INFO, b"host=h\n");
         d.write_all(&out).unwrap();
         assert_eq!(s.info().unwrap().host(), Some("h"));
-        assert_eq!(s.events().unwrap().len(), 1);
+        assert_eq!(s.drain_events().map(|d| d.events).unwrap().len(), 1);
         // the info request read: a socket closed with unread input resets
         // the connection (Linux)
         let mut req = [0u8; 5];
@@ -1754,7 +1638,7 @@ mod tests {
         assert!(matches!(e.kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L6")));
         // the end may take a moment to show
         assert!(s.next_event(Some(Duration::from_secs(5))).unwrap_err().is_closed());
-        assert!(s.events().unwrap_err().is_closed());
+        assert!(s.drain_events().map(|d| d.events).unwrap_err().is_closed());
     }
 
     /// Events that arrive while a request waits are bounded too: past
@@ -1780,7 +1664,7 @@ mod tests {
         assert_eq!(s.info().unwrap().host(), Some("h"));
         assert!(s.pend.held_event_count <= MAX_EVENTS);
         let _d = w.join().unwrap();
-        let got = s.events().unwrap();
+        let got = s.drain_events().map(|d| d.events).unwrap();
         let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
         assert!(got.len() <= MAX_EVENTS);
         assert_eq!(dropped as usize + got.len() - 1, 100 + frames * per);
@@ -1809,7 +1693,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let _d = w.join().unwrap();
-        let got = s.events().unwrap();
+        let got = s.drain_events().map(|d| d.events).unwrap();
         let EventKind::Resync { dropped } = got[0].kind else { panic!("{:?}", got[0]) };
         assert!(got.len() <= MAX_EVENTS);
         assert_eq!(dropped as usize + got.len() - 1, frames * per);
@@ -2265,12 +2149,12 @@ mod tests {
         let mut d = Stream::Local(a);
         c.set_timeout(Some(Duration::from_secs(60)));
         let t0 = std::time::Instant::now();
-        assert!(matches!(c.history_with_timeout(1000, 1060, 30, &["cpu"], Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).history(1000, 1060, 30, &["cpu"]), Err(ConnError::Timeout)));
         assert!(t0.elapsed() < Duration::from_secs(5));
         assert_eq!(c.timeout(), Some(Duration::from_secs(60)), "the client's timeout stays");
         let mut b = Vec::new();
         proto::empty_frame(&mut b, req::INFO);
-        assert!(matches!(c.request_with_timeout(&b, resp::INFO, Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
         // both late answers come, then this request's own
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
@@ -2281,7 +2165,7 @@ mod tests {
         assert_eq!(c.info().unwrap().host(), Some("mine"));
         // a request that times out, then subscribe: the D is the
         // subscription's even before the late answer came
-        assert!(matches!(c.request_with_timeout(&b, resp::INFO, Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b, resp::INFO), Err(ConnError::Timeout)));
         let mut out = Vec::new();
         directory(&mut out, &[("cpu", 10)]);
         // ... and the late answer, an E, comes among the samples
@@ -2295,7 +2179,7 @@ mod tests {
         let (a, b) = LocalStream::pair().unwrap();
         let mut c = Client::from_conn(Conn::new(Stream::Local(b)));
         let mut d = Stream::Local(a);
-        assert!(matches!(c.request_with_timeout(&b"\x01\x00\x00\x00i"[..], resp::INFO, Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!(matches!(c.with_timeout(Some(Duration::from_millis(50))).request(&b"\x01\x00\x00\x00i"[..], resp::INFO), Err(ConnError::Timeout)));
         let mut out = Vec::new();
         text_answer(&mut out, resp::ERR, b"TooLarge");
         directory(&mut out, &[("cpu", 10)]);
@@ -2374,7 +2258,7 @@ mod tests {
         fn info_timeout_for_test(&mut self, t: Duration) -> Result<Vec<u8>, ConnError> {
             let mut b = Vec::new();
             proto::empty_frame(&mut b, req::INFO);
-            self.request_with_timeout(&b, resp::INFO, Some(t))
+            self.with_timeout(Some(t)).request(&b, resp::INFO)
         }
     }
 
@@ -2383,7 +2267,7 @@ mod tests {
     fn subscription_per_call_timeout() {
         let (mut s, mut d) = subscribed();
         s.set_timeout(Some(Duration::from_secs(60)));
-        assert!(matches!(s.history_with_timeout(1000, 1060, 30, &["cpu"], Some(Duration::from_millis(50))), Err(ConnError::Timeout)));
+        assert!(matches!(s.with_timeout(Some(Duration::from_millis(50))).history(1000, 1060, 30, &["cpu"]), Err(ConnError::Timeout)));
         assert_eq!(s.timeout(), Some(Duration::from_secs(60)));
         let mut out = Vec::new();
         let res = proto::QueryResult::new(&["cpu"], 1000, 1060, 30, "raw");
@@ -2392,7 +2276,7 @@ mod tests {
         d.write_all(&out).unwrap();
         let mut b = Vec::new();
         proto::empty_frame(&mut b, req::INFO);
-        let p = s.request_with_timeout(&b, resp::INFO, Some(Duration::from_secs(5))).unwrap();
+        let p = s.with_timeout(Some(Duration::from_secs(5))).request(&b, resp::INFO).unwrap();
         assert_eq!(p, b"host=x\n");
     }
 

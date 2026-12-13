@@ -279,6 +279,28 @@ pub struct Listening {
     pub env: EnvStatus,
 }
 
+with_fields!(Listener {
+    with_proto => proto = Proto,
+    with_addr => addr = IpAddr,
+    with_port => port = u16,
+    with_name => name: String,
+} opt {
+    with_pid => pid = u32,
+    with_ppid => ppid = u32,
+    with_uid => uid = u32,
+    with_args => args: String,
+    with_env => env: Vec<(String, String)>,
+});
+with_fields!(Listening {
+    with_time => time = i64,
+    with_listeners => listeners: Vec<Listener>,
+    with_complete => complete = bool,
+    with_unreadable => unreadable = u32,
+    with_more => more = u32,
+    with_source => source: String,
+    with_env => env = EnvStatus,
+});
+
 impl Default for Listening {
     fn default() -> Listening {
         Listening { time: 0, listeners: Vec::new(), complete: true, unreadable: 0, more: 0, source: String::new(), env: EnvStatus::NotAsked }

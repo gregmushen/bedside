@@ -266,12 +266,12 @@ fn requests_while_subscribed() {
     // neither answer the next request nor fail the subscribe
     let t = now();
     let zero = Some(Duration::ZERO);
-    assert!(matches!(c.history_with_timeout(t - 86400, t, 1, &["cpu", "mem.used"], zero), Err(ConnError::Timeout)));
+    assert!(matches!(c.with_timeout(zero).history(t - 86400, t, 1, &["cpu", "mem.used"]), Err(ConnError::Timeout)));
     let mut b = Vec::new();
     proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
-    assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
+    assert!(matches!(c.with_timeout(zero).request(&b, resp::AGENTS), Err(ConnError::Timeout)));
     assert!(c.info().unwrap().host().is_some());
-    assert!(matches!(c.request_with_timeout(&b, resp::AGENTS, zero), Err(ConnError::Timeout)));
+    assert!(matches!(c.with_timeout(zero).request(&b, resp::AGENTS), Err(ConnError::Timeout)));
     let mut live = c.subscribe().unwrap();
     live.set_timeout(Some(Duration::from_secs(10)));
     let mut times = vec![live.next().unwrap().time()];

@@ -654,7 +654,7 @@ about 3 MB more memory than 60 without.
 
 `bedside_proto::events` parses and writes the frames; bedside-client's
 `Client::subscribe_events` gives them as typed events
-(`Subscription::events`, `Subscription::next_event`).
+(`Subscription::drain_events`, `Subscription::next_event`).
 
 ### Processes (`p` → `P`)
 
@@ -863,8 +863,9 @@ temperature, fan maximum, design capacity, 100 for percentages).
 
 The info has no sensor names, units or limits (only `sensors=1`): they
 come in the `N` answer, read when asked. `bedside_proto::sensors` parses
-and writes it, with typed groups and units; bedside-client's
-`Client::sensors` asks for it.
+and writes it, with typed groups and units (`sensors::parse_at_most`
+reads only the first rows); bedside-client's `Client::sensors` asks for
+it, and `Client::sensors_at_most` keeps the first `n` readings.
 
 Sources:
 

@@ -186,6 +186,13 @@ impl Conn {
         self.inbuf.len() - self.start
     }
 
+    /// The length the frame at the head of the buffer claims (type and
+    /// payload), once its 4-byte length is in.
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn head_len(&self) -> Option<usize> {
+        self.inbuf.get(self.start..)?.first_chunk::<4>().map(|h| u32::from_le_bytes(*h) as usize)
+    }
+
     /// The type of the frame still arriving at the head of the buffer, once
     /// its type byte is in.
     pub(crate) fn partial_type(&self) -> Option<u8> {

@@ -407,7 +407,7 @@ fn probe(sub: &mut bedside_client::Subscription, floor: i64, to: i64, p: &mut Pu
         return Ok(None);
     }
     let start = floor.div_euclid(86400) * 86400;
-    let f = sub.history_with_timeout(start, to, 86400, &PROBE, Some(REQ_TIMEOUT)).map_err(|e| why(&e))?;
+    let f = sub.with_timeout(Some(REQ_TIMEOUT)).history(start, to, 86400, &PROBE).map_err(|e| why(&e))?;
     p.requests += 1;
     let first = (0..f.nb as usize).find(|&i| f.series.iter().any(|s| s.buckets.get(i).is_some_and(|b| b.n > 0)));
     Ok(first.map(|i| (start + i as i64 * 86400).max(floor).div_euclid(900) * 900))
@@ -434,7 +434,7 @@ fn pull_span(
     let first = ((from - cstart) / iv) as usize;
     let per = (MAX_ANSWER / (16 * nb + 64)).max(1) as usize;
     for batch in names.chunks(per) {
-        let f = sub.history_with_timeout(from, to, tier.interval, batch, Some(REQ_TIMEOUT)).map_err(|e| why(&e))?;
+        let f = sub.with_timeout(Some(REQ_TIMEOUT)).history(from, to, tier.interval, batch).map_err(|e| why(&e))?;
         p.requests += 1;
         p.bytes += 24 + f.series.iter().map(|s| 6 + s.name.len() as u64 + 16 * s.buckets.len() as u64).sum::<u64>();
         // a 1-minute pull answered from the host's 15-minute tier (older

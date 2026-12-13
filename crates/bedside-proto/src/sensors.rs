@@ -206,7 +206,7 @@ pub enum Value {
 }
 
 /// One row of an `N` answer. Later versions may add fields: build one with
-/// [`Reading::new`].
+/// [`Reading::new`] and its `with_*` methods.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Reading {
@@ -267,7 +267,13 @@ pub struct Sensors {
     pub readings: Vec<Reading>,
     /// rows that did not read (fewer than four columns), skipped
     pub skipped: usize,
+    /// rows were left unread past the bound of
+    /// [`parse_at_most`] (never set by [`parse`])
+    pub truncated: bool,
 }
+
+with_fields!(Reading { with_group => group = Group, with_label => label: String, with_unit => unit = Unit, with_value => value = Value } opt { with_max => max = f64 });
+with_fields!(Sensors { with_readings => readings: Vec<Reading>, with_skipped => skipped = usize, with_truncated => truncated = bool } opt { with_t => t = i64 });
 
 impl Sensors {
     /// The readings sorted for display: by group in [`Group::ALL`] order
@@ -364,7 +370,8 @@ pub fn parse(payload: &[u8]) -> Result<Sensors, Corrupt> {
 
 /// [`parse`], reading at most `max` readings: the rows after them are
 /// not read (a display that shows a bounded number of them need not hold
-/// a large answer's every row).
+/// a large answer's every row), and [`Sensors::truncated`] says there
+/// were some.
 pub fn parse_at_most(payload: &[u8], max: usize) -> Result<Sensors, Corrupt> {
     let text = std::str::from_utf8(payload).map_err(|_| Corrupt)?;
     let mut out = Sensors::default();
@@ -377,8 +384,10 @@ pub fn parse_at_most(payload: &[u8], max: usize) -> Result<Sensors, Corrupt> {
             out.t = t.trim().parse().ok();
         }
     }
-    for line in lines {
+    while let Some(line) = lines.next() {
         if out.readings.len() >= max {
+            // more rows: any line that is not blank
+            out.truncated = std::iter::once(line).chain(lines).any(|l| !l.trim_end_matches('\r').is_empty());
             break;
         }
         let line = line.trim_end_matches('\r');
