@@ -1480,17 +1480,33 @@ impl Seen for IoMember {
 /// its own child exit in one tick, both end in the counters of the process
 /// that reaps the child, so what was counted of each must offset that jump
 /// once, not be lost with the vanished parent and counted again.
-fn heir<T: Seen>(last: &[T], now: &[T], gone: &T) -> Option<usize> {
-    let mut ppid = gone.key().1;
+///
+/// None when `gone`, or the ancestor it would pass through, still runs
+/// outside (`outside(pid, start)`, orphaned): nothing here will reap it. An
+/// ancestor that was not in `last` (the root's parent, when the tree now
+/// follows it) inherits if it is in `now` and started no later than its
+/// child, so it is not a reused pid.
+fn heir<T: Seen>(last: &[T], now: &[T], gone: &T, outside: impl Fn(i32, u64) -> bool) -> Option<usize> {
+    let (pid, mut ppid, mut start) = gone.key();
+    if outside(pid, start) {
+        return None;
+    }
     // bounded: a pid cycle in a racy snapshot cannot loop forever
-    for _ in 0..last.len() {
+    for _ in 0..=last.len() {
         let j = last.partition_point(|m| m.key().0 < ppid);
-        let (pid, up, start) = last.get(j).filter(|m| m.key().0 == ppid)?.key();
+        let Some(a) = last.get(j).filter(|m| m.key().0 == ppid) else {
+            let i = now.partition_point(|m| m.key().0 < ppid);
+            return now.get(i).filter(|m| m.key().0 == ppid && m.key().2 <= start).map(|_| i);
+        };
+        let (pid, up, a_start) = a.key();
         let i = now.partition_point(|m| m.key().0 < pid);
-        if now.get(i).is_some_and(|m| m.key().0 == pid && m.key().2 == start) {
+        if now.get(i).is_some_and(|m| m.key().0 == pid && m.key().2 == a_start) {
             return Some(i);
         }
-        ppid = up;
+        if outside(pid, a_start) {
+            return None;
+        }
+        (ppid, start) = (up, a_start);
     }
     None
 }
@@ -1551,12 +1567,10 @@ impl Tree {
             if find_in(&next, o.pid, o.start_us).is_some() {
                 continue;
             }
-            // still running outside the tree (orphaned to launchd): no
-            // member will reap it
-            if procs.iter().any(|p| p.pid == o.pid && p.start_us == o.start_us) {
-                continue;
-            }
-            if let Some(p) = heir(&self.members, &next, o) {
+            // a process still running outside the tree (orphaned to
+            // launchd): no member will reap it
+            let outside = |pid, start| procs.iter().any(|p| p.pid == pid && p.start_us == start);
+            if let Some(p) = heir(&self.members, &next, o, outside) {
                 let p = &mut next[p];
                 p.cred_u = p.cred_u.saturating_add(o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u));
                 p.cred_s = p.cred_s.saturating_add(o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
@@ -1660,7 +1674,9 @@ impl ProcIo {
             if find_io(&next, o.pid, o.start).is_some() {
                 continue;
             }
-            if let Some(p) = heir(&self.members, &next, o) {
+            // a process moved to another cgroup cannot be told apart from
+            // one that exited
+            if let Some(p) = heir(&self.members, &next, o, |_, _| false) {
                 let p = &mut next[p];
                 for k in 0..2 {
                     p.cred[k] = p.cred[k].saturating_add(o.io[k].saturating_add(o.cred[k]));
@@ -2824,6 +2840,29 @@ mod tests {
         assert_eq!((tr.u, tr.s), (104_000, 31_000));
     }
 
+    /// The lease's pid moves to the wrapper because the command exited
+    /// (and the wrapper reaped it): the command's counted CPU offsets the
+    /// wrapper's child-time jump though the wrapper was not in the tree.
+    #[test]
+    fn a_lease_pid_change_after_the_command_exited_counts_it_once() {
+        let e = |pid, ppid, start_us| ProcEntry { pid, ppid, start_us };
+        let mut j = Job::new(Lease { pid: 11, ..Lease::default() }, "pid-11", 100);
+        j.tree = Some(Box::default());
+        j.tree_root = 11;
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&[e(10, 1, 5), e(11, 10, 6)], 11, 6, |p| (p == 11).then(|| cpu(60_000, 0))));
+        assert_eq!(tr.u, 60_000);
+        restart_tree(&mut j, &Lease { pid: 10, ..Lease::default() });
+        let tr = j.tree.as_mut().unwrap();
+        assert!(tr.sample(&[e(10, 1, 5)], 10, 5, |p| (p == 10).then(|| cpu(1_000, 60_000))));
+        assert_eq!(tr.u, 61_000);
+        // a root's parent that started after it is a reused pid: no credit
+        let mut tr = Tree::default();
+        assert!(tr.sample(&[e(10, 1, 50), e(11, 10, 6)], 11, 6, |p| (p == 11).then(|| cpu(60_000, 0))));
+        assert!(tr.sample(&[e(10, 1, 50)], 10, 50, |p| (p == 10).then(|| cpu(1_000, 5_000))));
+        assert_eq!(tr.u, 66_000);
+    }
+
     #[test]
     fn tree_job_json_has_null_pressure_and_gpu() {
         let mut j = Job::new(Lease::default(), "pid-1", 100);
@@ -3022,6 +3061,31 @@ mod tests {
         u.insert(10, cpu(1_000, 5_000));
         assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
         assert_eq!(tr.u, 106_000);
+    }
+
+    /// 13 exits and 12 reaps it, then 11 exits and 12 is orphaned to
+    /// launchd: 13's CPU is in 12's child time, which the root never
+    /// reaps, so it leaves the root no credit.
+    #[test]
+    fn tree_orphaned_reaper_keeps_its_childrens_credit() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(3_000, 0));
+        u.insert(13, cpu(100_000, 0));
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7), pe(13, 12, 8)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        u.insert(10, cpu(1_000, 2_000));
+        u.insert(12, cpu(3_000, 100_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // the root reaps another child it ran 3000 in: all of it counts
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(12, 1, 7)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 109_000);
     }
 
     /// A process of [`TreeSim`]: its counters as the kernel keeps them.

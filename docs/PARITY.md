@@ -2500,7 +2500,8 @@ tracked as its process tree. Rule, the same in all eleven:
 - a member that vanished passes its counted CPU (own, reaped children,
   credit) as a credit to its nearest ancestor still in the tree (its
   parent, or further up, by the tree of the last sample, when the parent
-  vanished in the same tick or its pid was reused; none when the member
+  vanished in the same tick or its pid was reused, or the parent of a
+  former root the job now follows; none when the member or that ancestor
   runs on outside the tree), which absorbs the jump in that ancestor's
   reaped-children time, so reaped work counts once. Unreadable members keep
   their last counters with no memory. Totals only grow;
