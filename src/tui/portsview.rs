@@ -47,8 +47,8 @@ pub struct View {
 }
 
 /// The request: no environment variables.
-pub fn encode_request(b: &mut Vec<u8>) {
-    crate::proto::listening::encode_request(b, &[] as &[&str]);
+pub fn request_frame(b: &mut Vec<u8>) {
+    crate::proto::listening::request_frame(b, &[] as &[&str]);
 }
 
 /// An address as shown: the wildcard and loopback ones as they are, any
@@ -104,7 +104,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::with_capacity(8);
-        encode_request(&mut b);
+        request_frame(&mut b);
         if cn.send(&b).is_ok() {
             self.pending = true;
         }

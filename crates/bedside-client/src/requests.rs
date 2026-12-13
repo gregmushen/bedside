@@ -115,7 +115,7 @@ impl AgentsRequest {
     /// The request frame.
     pub fn frame(&self) -> Vec<u8> {
         let mut b = Vec::with_capacity(19 + 16 * self.ranges.len());
-        proto::usage::encode(&mut b, &self.request());
+        proto::usage::request_frame(&mut b, &self.request());
         b
     }
 }
@@ -180,7 +180,7 @@ impl ListeningRequest {
             return Err(invalid(format!("{} environment variables asked for; at most {}", self.env.len(), proto::listening::MAX_ENV_NAMES)));
         }
         let mut b = Vec::with_capacity(8 + self.env.iter().map(|n| n.len() + 2).sum::<usize>());
-        proto::listening::encode_request(&mut b, &self.env);
+        proto::listening::request_frame(&mut b, &self.env);
         Ok(b)
     }
 }
@@ -193,7 +193,18 @@ fn decode_changes(p: &[u8]) -> Result<proto::changes::Changes, ConnError> {
 
 fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     let mut b = Vec::with_capacity(5 + proto::changes::CURSOR_LEN);
-    proto::changes::encode_request(&mut b, cursor);
+    proto::changes::request_frame(&mut b, cursor);
+    b
+}
+
+/// A `N` payload, or Corrupt.
+fn decode_sensors(p: &[u8]) -> Result<proto::sensors::Sensors, ConnError> {
+    proto::sensors::parse(p).map_err(|_| ConnError::corrupt("sensors answer"))
+}
+
+fn sensors_frame() -> Vec<u8> {
+    let mut b = Vec::with_capacity(5);
+    proto::empty_frame(&mut b, proto::req::SENSORS);
     b
 }
 
@@ -228,7 +239,7 @@ fn decode_procs(p: &[u8]) -> Result<Processes, ConnError> {
 /// A `p` request frame.
 fn procs_frame(key: SortKey, n: u16) -> Vec<u8> {
     let mut b = Vec::with_capacity(8);
-    proto::procs::encode_request(&mut b, key, n);
+    proto::procs::request_frame(&mut b, key, n);
     b
 }
 
@@ -239,7 +250,7 @@ fn procs_pids_frame(pids: &[u32]) -> Result<Vec<u8>, ConnError> {
     let n = pids.len().min(proto::procs::MAX_PIDS);
     let mut b = Vec::with_capacity(12 + 4 * n);
     let n = n as u16;
-    proto::procs::encode_request_pids(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
+    proto::procs::request_pids_frame(&mut b, SortKey::Cpu, n, pids).ok_or_else(|| {
         let m = format!("{} pids asked for; at most {}", pids.len(), proto::procs::MAX_PIDS);
         ConnError::Io(std::io::Error::new(std::io::ErrorKind::InvalidInput, m))
     })?;
@@ -315,6 +326,28 @@ impl Client {
     /// no limit) instead of the client's timeout.
     pub fn listening_with_timeout(&mut self, req: &ListeningRequest, timeout: Option<Duration>) -> Result<Listening, ConnError> {
         crate::decode_listening(&self.request_with_timeout(&req.frame()?, resp::LISTENING, timeout)?)
+    }
+
+    /// The host's sensor readings (`n` → `N`; docs/PROTOCOL.md,
+    /// "Sensors"): every temperature, fan, voltage, current and power
+    /// reading it exposes, with its group, name, unit and, where the host
+    /// gives one, its upper bound ([`proto::sensors::Reading::max`]).
+    /// [`proto::sensors::Sensors::sort_by_group`] orders them for display.
+    /// Daemons whose info has `sensors=1` ([`crate::Info::serves_sensors`])
+    /// answer it; the info names no sensors, as they are read when asked.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::proto::sensors::Unit;
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// for r in c.sensors()?.readings.iter().filter(|r| r.unit == Unit::Celsius) {
+    ///     println!("{} {}: {:?} °C (max {:?})", r.group.name(), r.label, r.number(), r.max);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
+        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
     }
 
     /// The host's coding agents (`g`): the `G` answer's JSON text
@@ -411,6 +444,12 @@ impl Client {
 }
 
 impl Subscription {
+    /// The host's sensor readings, as [`Client::sensors`], on the
+    /// subscribed connection.
+    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
+        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
+    }
+
     /// The processes of `pids`, as [`Client::processes_by_pid`], on the
     /// subscribed connection.
     pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
@@ -475,7 +514,7 @@ mod tests {
     #[test]
     fn agents_frames() {
         let mut b = Vec::new();
-        proto::usage::encode(&mut b, &proto::usage::AgentsRequest::default());
+        proto::usage::request_frame(&mut b, &proto::usage::AgentsRequest::default());
         assert_eq!(AgentsRequest::new().frame(), b);
         let t = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let r = AgentsRequest::new().days_since(t).without_details().periods(Some(90)).skip_cached();
@@ -547,7 +586,7 @@ mod tests {
         let p = c.processes_by_pid(&[42, 43]).unwrap();
         assert_eq!((p.len(), p[0].pid, p[0].mem), (1, 42, Some(4096)));
         let mut want = Vec::new();
-        proto::procs::encode_request_pids(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
+        proto::procs::request_pids_frame(&mut want, SortKey::Cpu, 2, &[42, 43]).unwrap();
         assert_eq!(d.request().unwrap(), (proto::req::PROCS, want[5..].to_vec()));
         assert!(c.processes_by_pid(&[]).unwrap().is_empty());
         let many: Vec<u32> = (0..=proto::procs::MAX_PIDS as u32).collect();
@@ -585,6 +624,29 @@ mod tests {
         d.frame(resp::CHANGES, text.as_bytes()).unwrap();
         assert_eq!(s.changes(&ans.cursor).unwrap().cursor, ans.cursor);
         assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.as_bytes().to_vec()));
+    }
+
+    /// sensors asks `n` and reads the typed answer, on a client and a
+    /// subscription; an answer that is not text is Corrupt.
+    #[test]
+    fn sensors_requests() {
+        use crate::testing::FakeDaemon;
+        use proto::sensors::{Group, Reading, Sensors, Unit, Value};
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut s = Sensors::default();
+        s.t = Some(1_800_000_000);
+        let mut fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0));
+        fan.max = Some(5000.0);
+        s.readings = vec![fan, Reading::new(Group::Battery, "State", Unit::None, Value::Text("charging".into()))];
+        d.sensors(&s).unwrap();
+        assert_eq!(c.sensors().unwrap(), s);
+        assert_eq!(d.request().unwrap(), (proto::req::SENSORS, vec![]));
+        d.frame(resp::SENSORS, b"\xff").unwrap();
+        assert!(matches!(c.sensors(), Err(ConnError::Corrupt { what: "sensors answer" })));
+        d.directory(&[("cpu", 10)]).unwrap();
+        let Ok(mut sub) = c.subscribe() else { panic!("subscribed") };
+        d.sensors(&s).unwrap();
+        assert_eq!(sub.sensors().unwrap().readings[0].fraction(), Some(0.24));
     }
 
     #[test]

@@ -57,8 +57,8 @@ impl<'a> Source<'a> {
         match crate::auth::open(addr, token, 5000) {
             Ok(mut cn) => {
                 let mut b = Vec::new();
-                proto::simple(&mut b, proto::req::INFO);
-                proto::simple(&mut b, proto::req::SUBSCRIBE);
+                proto::empty_frame(&mut b, proto::req::INFO);
+                proto::empty_frame(&mut b, proto::req::SUBSCRIBE);
                 cn.send(&b)?;
                 let info = String::from_utf8_lossy(&cn.await_frame(resp::INFO, proto::ms(5000))?).into_owned();
                 let dir = cn.await_frame(resp::DIRECTORY, proto::ms(5000))?;
@@ -179,7 +179,7 @@ impl<'a> Source<'a> {
     pub fn query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<RFrame> {
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
-            proto::encode_query(&mut b, start, end, step, names);
+            proto::query_frame(&mut b, start, end, step, names);
             cn.send(&b)?;
             let (_, payload) = cn.await_any(&[resp::COMPACT], proto::ms(60_000))?;
             let f = proto::decode_history(&payload)?;
@@ -211,7 +211,7 @@ impl<'a> Source<'a> {
         self.not_copy("jobs")?;
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
-            proto::encode_jobs(&mut b, since, 0);
+            proto::jobs_frame(&mut b, since, 0);
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::JOBS, proto::ms(30_000))?).into_owned());
         }
         let mut out = String::from("{\"live\":[],\"done\":[");
@@ -244,7 +244,7 @@ impl<'a> Source<'a> {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
             }
             let mut b = Vec::new();
-            proto::usage::encode(&mut b, req);
+            proto::usage::request_frame(&mut b, req);
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, proto::ms(30_000))?).into_owned());
         }
         Ok(crate::features::agents_offline_answer(&self.cfg.data_dir, sys::now(), req))
@@ -1897,7 +1897,7 @@ fn listening(cfg: &Config, host: Option<&str>, env: &[String]) -> io::Result<pro
     match crate::auth::open(addr, token, 5000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
-            proto::listening::encode_request(&mut b, env);
+            proto::listening::request_frame(&mut b, env);
             match cn.request(&b, resp::LISTENING, proto::ms(30_000)) {
                 Ok(p) => Ok(proto::listening::parse(&p)?),
                 Err(e) => Err(e.into()),

@@ -62,8 +62,15 @@ parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
 read what a planner of `[retention]` and `[budget]` needs and set them
 (the daemon writes its own config file and reloads), on the local socket
 only, from daemons whose info has `storage_cfg=1`
-(`Info::serves_storage_cfg()`). Processes, sensors and jobs have no method: build
-the frame with `proto` and send it with `request(frame, want)`.
+(`Info::serves_storage_cfg()`). `Client::sensors()` returns the host's
+sensor readings typed (`proto::sensors::Sensors`: group, name, unit,
+value and upper bound), from daemons whose info has `sensors=1`
+(`Info::serves_sensors()`; the info names no sensors, the answer does).
+Jobs have no method: build
+the frame with `proto` and send it with `request(frame, want)`. Every
+`proto` function named `*_frame` writes that whole frame (length, type,
+payload): pass its output to `request` as it is, never wrapped again;
+`decode*` and `parse*` read the payload `request` returns.
 
 A program that looks on its own schedule (a UI on a timer) calls
 `Subscription::latest()` instead: it takes every sample that arrived since
@@ -95,7 +102,10 @@ answers and events share one connection. `Info::serves_events()` says
 whether the daemon has events (its info's `caps`); a daemon from before
 events refuses the subscribe with `Server` `Corrupt`, so a client asks
 first and polls otherwise. `subscribe()` works with every protocol-4
-daemon.
+daemon. A refused subscribe hands the client back: the error is a
+`SubscribeError`, whose `into_client()` returns the `Client` on the same
+connection when the daemon answered `E` (over SSH, no new session to
+subscribe again without events); it converts into its `ConnError` for `?`.
 
 ```rust,no_run
 use bedside_client::{Client, EventKind};
@@ -107,7 +117,7 @@ loop {
     let e = live.next_event(None)?;
     match e.kind {
         EventKind::AgentWaiting(a) => println!("{} session {} waits for input", a.kind, a.id),
-        EventKind::JobEnded(j) => println!("job {} ({}) ended at {:?}", j.lease, j.label, j.end),
+        EventKind::JobEnded(j) => println!("job {} ({}) ended at {:?}", j.lease.as_deref().unwrap_or("-"), j.label, j.end),
         EventKind::ListenerOpened(l) => println!("{} {}:{} opened by {}", l.proto.name(), l.addr, l.port, l.name),
         EventKind::AlertFired(a) => println!("alert: {}", a.msg),
         EventKind::Resync { dropped } => println!("{dropped} events lost: ask for the state again"),
@@ -116,6 +126,19 @@ loop {
 }
 # Ok::<(), bedside_client::ConnError>(())
 ```
+
+Events and samples are taken apart: events wait in the subscription
+until `events()` or `next_event()` takes them, and `next()`, `latest()`
+and `latest_or_wait()` read past them without dropping them.
+`latest()`/`latest_or_wait()` return only the newest sample (older
+samples are dropped, their events are not), so a program on a timer calls
+`latest_or_wait()` for the display and then drains `events()` each tick;
+events nobody drains pile up into one `Resync`. An event of a name this
+version does not know comes as `EventKind::Unknown(name)`; a line that
+does not read is not an event, and `malformed_events()` hands it out for
+logging. Fields the daemon leaves out (not known, or withheld) are `None`;
+`AgentSession::state` is an `AgentState` (`Working`, `Idle`, `Recent`,
+`Gone`, or `Other` for one this version does not know).
 
 Events say what changes after the subscribe: ask for the state as it is
 first (agents, jobs, `listening()`, `alerts()`) and apply them to it. The
@@ -266,7 +289,9 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
   in the same process (a socket pair) that a test drives frame by frame:
   `info`, `directory`, `sample`, `history`, `events` (an `H` frame of
   typed events), `changes` (a `Y` answer), `error`, `request` (what the
-  client sent), or `serve` to answer requests from a thread.
+  client sent, checked as a daemon checks it: a malformed request is
+  answered with the daemon's `E` and fails the test; `raw_request` takes
+  it unchecked), or `serve` to answer requests from a thread.
 
 ## Layers
 

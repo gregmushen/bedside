@@ -9,7 +9,7 @@ use super::term::{Screen, Style};
 use super::{BLOCKS, Info, State, btheme, cut, sf, ulen};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
-use crate::sensors;
+use crate::proto::sensors::{Reading, Unit};
 use crate::sys;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -44,7 +44,7 @@ pub struct PanelState {
     pub hdr: procs::Header,
     pub rows: Vec<procs::Row>,
     pub have_procs: bool,
-    pub ents: Vec<sensors::Entry>,
+    pub ents: Vec<Reading>,
     pub have_sensors: bool,
     pub p_req_ns: u64,
     pub s_req_ns: u64,
@@ -89,7 +89,7 @@ pub struct PanelData {
     hdr: procs::Header,
     rows: Vec<procs::Row>,
     have_procs: bool,
-    ents: Vec<sensors::Entry>,
+    ents: Vec<Reading>,
     have_sensors: bool,
     proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
 }
@@ -171,11 +171,10 @@ impl PanelState {
     }
 
     pub fn on_sensors(&mut self, payload: &[u8]) {
-        self.ents = sensors::parse(payload, MAX_SENSORS);
-        self.ents.sort_by(|a, b| {
-            let (ga, gb) = (sensors::group_rank(&a.group), sensors::group_rank(&b.group));
-            ga.cmp(&gb).then_with(|| if ga == sensors::GROUPS.len() { a.group.cmp(&b.group) } else { std::cmp::Ordering::Equal })
-        });
+        // an answer that is not text: none readable
+        let mut got = crate::proto::sensors::parse_at_most(payload, MAX_SENSORS).unwrap_or_default();
+        got.sort_by_group();
+        self.ents = got.readings;
         self.have_sensors = true;
     }
 
@@ -622,8 +621,10 @@ pub fn supports_procs(info: &Info) -> bool {
     info.get("procs").is_some_and(|v| !v.is_empty())
 }
 
+/// The daemon answers `n`: `sensors=1`, as bedside-client's
+/// `Info::serves_sensors` reads it.
 pub fn supports_sensors(info: &Info) -> bool {
-    info.get("sensors").is_some()
+    info.get("sensors") == Some("1")
 }
 
 pub fn has_key(info: &Info, k: Key) -> bool {
@@ -1411,11 +1412,14 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
 
 // ---------------------------------------------------------------- sensors
 
-fn unit_text(cx: &btop::Ctx, e: &sensors::Entry) -> super::SBuf<24> {
-    let Some(v) = e.value else {
-        return if e.text.is_empty() { sf!(24, "-") } else { sf!(24, "{}", e.text) };
+fn unit_text(cx: &btop::Ctx, e: &Reading) -> super::SBuf<24> {
+    let Some(v) = e.number() else {
+        return match e.text() {
+            Some(t) if !t.is_empty() => sf!(24, "{}", t),
+            _ => sf!(24, "-"),
+        };
     };
-    match e.unit.as_str() {
+    match e.unit.name() {
         "C" => sf!(24, "{}", cx.temp(v)),
         "rpm" => sf!(24, "{:.0}rpm", v),
         "V" => sf!(24, "{:.2}V", v),
@@ -1441,12 +1445,12 @@ fn unit_text(cx: &btop::Ctx, e: &sensors::Entry) -> super::SBuf<24> {
     }
 }
 
-fn value_style(cx: &btop::Ctx, e: &sensors::Entry) -> Style {
-    let Some(v) = e.value else { return cx.inactive() };
-    if e.unit == "C" {
+fn value_style(cx: &btop::Ctx, e: &Reading) -> Style {
+    let Some(v) = e.number() else { return cx.inactive() };
+    if e.unit == Unit::Celsius {
         return cx.temp_style(v);
     }
-    if e.unit == "ago" && v <= 0.0 {
+    if e.unit == Unit::SecondsAgo && v <= 0.0 {
         return cx.warn_st();
     }
     if let Some(m) = e.max
@@ -1491,7 +1495,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
     let ents = &pv.ents;
     let mut spans: Vec<GroupSpan> = Vec::with_capacity(12);
     for (i, ent) in ents.iter().enumerate() {
-        let g = ent.group.as_str();
+        let g = ent.group.name();
         if spans.last().is_none_or(|sp| sp.name != g) {
             if spans.len() == 32 {
                 break;
@@ -1500,8 +1504,8 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
         }
         let sp = spans.last_mut().unwrap();
         sp.n += 1;
-        if let Some(v) = ent.value
-            && ent.unit == "C"
+        if let Some(v) = ent.number()
+            && ent.unit == Unit::Celsius
         {
             sp.temps = true;
             sp.max = Some(sp.max.map_or(v, |m| m.max(v)));
@@ -1525,11 +1529,11 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             let y = gi % in_.r.h;
             let mut best: Option<usize> = None;
             for e in sp.first..sp.first + sp.n {
-                let Some(v) = ents[e].value else { continue };
-                if sp.temps && ents[e].unit != "C" {
+                let Some(v) = ents[e].number() else { continue };
+                if sp.temps && ents[e].unit != Unit::Celsius {
                     continue;
                 }
-                if best.is_none_or(|b| v > ents[b].value.unwrap()) {
+                if best.is_none_or(|b| ents[b].number().is_none_or(|bv| v > bv)) {
                     best = Some(e);
                 }
             }
@@ -1593,7 +1597,7 @@ pub(crate) fn sensors_box(st: &mut State, cx: &btop::Ctx, s: &mut Screen, r: Rec
             sorted.extend(sp.first..sp.first + sp.n);
             // a stable sort, as std.mem.sort (insertion sort for small n) is
             sorted.sort_by(|&a, &b| {
-                let (va, vb) = (ents[a].value.unwrap_or(-1e9), ents[b].value.unwrap_or(-1e9));
+                let (va, vb) = (ents[a].number().unwrap_or(-1e9), ents[b].number().unwrap_or(-1e9));
                 vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
             });
         }

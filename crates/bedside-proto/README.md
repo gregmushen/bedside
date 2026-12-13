@@ -15,9 +15,9 @@ event loop, another transport) or to serve the protocol.
 use bedside_proto::{self as proto, req, resp};
 
 let mut out = Vec::new();
-proto::auth::encode_hello(&mut out); // the first frame of every connection
-proto::simple(&mut out, req::INFO); // the daemon answers `I`
-proto::encode_query(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
+proto::auth::hello_frame(&mut out); // the first frame of every connection
+proto::empty_frame(&mut out, req::INFO); // the daemon answers `I`
+proto::query_frame(&mut out, 1_800_000_000, 1_800_003_600, 60, &["cpu", "mem.used"]);
 // ... send `out`, read frames back: `A` (auth::parse_challenge), `I`, then
 // for the answer of type `C`:
 // let history = proto::decode_history(&payload)?;
@@ -31,14 +31,25 @@ history bucket's n, min, avg and max in real units, `RFrame::buckets(name)`
 each with its start time, and `align` widens a range to whole steps.
 `decode_live` reads an `L` frame: the values and the sample's time to
 the millisecond (`LiveTime`). The requests with a payload have encoders
-that write every field: `encode_query`, `encode_jobs`, `Subscribe`, `usage::AgentsRequest`,
-`procs::encode_request_pids`, `listening::encode_request`.
+that write every field: `query_frame`, `jobs_frame`, `job_series_frame`,
+`Subscribe::frame`, `usage::request_frame`, `procs::request_pids_frame`,
+`listening::request_frame`, `changes::request_frame`.
+
+One naming rule holds throughout: a `*_frame` function appends a whole
+frame (length, type, payload), ready to send as it is; `decode*` and
+`parse*` read a payload (the bytes after the type); `write*` write a text
+answer's payload. `frame` wraps a payload built by hand, `split_frame`
+cuts a frame into its type and payload, and `check_request` checks a
+request's payload with the decoders a daemon uses.
+
 The text answers have parsers and writers too: `alerts` (`w` → `W`:
 `alerts::parse`, `alerts::write_line`), `listening` (`t` → `T`, the
 listening sockets: `listening::parse`, `listening::write`) and `storage`
 (`v` → `V`, the storage facts: `storage::parse`, `storage::write`; the
-`u` request that sets `[retention]` and `[budget]`: `storage::encode_set`,
-`storage::decode_set`).
+`u` request that sets `[retention]` and `[budget]`: `storage::set_frame`,
+`storage::decode_set`) and `sensors` (`n` → `N`: `sensors::parse` gives
+readings with a typed `Group` and `Unit`, a value and the upper bound
+when the host gives one; `sensors::write_row`, `sensors::write`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):

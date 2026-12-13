@@ -1048,7 +1048,7 @@ impl Fleet {
             {
                 h.groups_req_ns = now;
                 let mut b = Vec::with_capacity(16);
-                super::jobsview::encode_groups_request(&mut b, days, sys::now());
+                super::jobsview::groups_request_frame(&mut b, days, sys::now());
                 let _ = cn.send(&b);
             }
             let (tracked, a) = match sub {
@@ -1065,7 +1065,7 @@ impl Fleet {
                 // with the details at any privacy: the view numbers them
                 crate::agentzone::encode_periods(&mut b, o.rate_skip, o.agent_days, &crate::agentzone::view(), sys::now());
             } else {
-                super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
+                super::jobsview::request_frame(&mut b, h.jobs_feed.since(sys::now()));
             }
             let _ = cn.send(&b);
         }
@@ -1218,8 +1218,8 @@ fn drain(h: &mut FHost) {
                         break;
                     }
                     h.hs = None;
-                    proto::simple(&mut out, proto::req::INFO);
-                    proto::encode_subscribe(&mut out);
+                    proto::empty_frame(&mut out, proto::req::INFO);
+                    proto::subscribe_frame(&mut out);
                     if cn.send(&out).is_err() {
                         h.lost();
                         break;
@@ -1329,7 +1329,7 @@ fn prefill(h: &mut FHost) {
     let step = h.interval_s;
     let end = sys::now();
     let mut b = Vec::new();
-    proto::encode_query(&mut b, end - PREFILL_SAMPLES * step as i64, end, step, &names);
+    proto::query_frame(&mut b, end - PREFILL_SAMPLES * step as i64, end, step, &names);
     if let Some(cn) = h.conn.as_mut() {
         let _ = cn.send(&b);
     }
@@ -2220,7 +2220,7 @@ mod tests {
         assert_ne!(&*state_label(h).0, "live");
         // the daemon's challenge: no token needed
         let mut fr = Vec::new();
-        proto::auth::encode_challenge(&mut fr, proto::auth::Mode::Off, None);
+        proto::auth::challenge_frame(&mut fr, proto::auth::Mode::Off, None);
         std::io::Write::write_all(&mut b, &fr).unwrap();
         assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);
@@ -2229,7 +2229,7 @@ mod tests {
         assert!(warn);
         // a live frame (t = 1 s, no values)
         let mut fr = Vec::new();
-        proto::encode_live(&mut fr, 1000, std::iter::empty());
+        proto::live_frame(&mut fr, 1000, std::iter::empty());
         std::io::Write::write_all(&mut b, &fr).unwrap();
         assert!(matches!(h.conn.as_mut().unwrap().fill(proto::ms(1000)), Ok(Fill::Ready)));
         drain(h);

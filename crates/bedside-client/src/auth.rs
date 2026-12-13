@@ -388,7 +388,7 @@ impl Handshake {
     /// version.
     pub fn first_frame(&mut self, b: &mut Vec<u8>) {
         let at = b.len();
-        bedside_proto::auth::encode_hello(b);
+        bedside_proto::auth::hello_frame(b);
         self.hello = b[at + 5..].to_vec();
     }
 
@@ -441,7 +441,7 @@ impl Handshake {
             (bedside_proto::auth::Mode::Required, Some(k)) => {
                 let prologue = bedside_proto::auth::noise_prologue(&self.hello, payload, &k.name);
                 let (init, msg) = crate::secure::Initiator::start(&k.secret, &prologue).map_err(|e| AuthError::Other(e.to_string()))?;
-                bedside_proto::auth::encode_key_exchange(out, &k.name, &msg);
+                bedside_proto::auth::key_exchange_frame(out, &k.name, &msg);
                 self.init = Some(init);
                 Ok(None)
             }
@@ -551,7 +551,7 @@ pub fn run(mut cn: Conn, mut hs: Handshake, timeout: Option<Duration>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bedside_proto::auth::{Mode, Nonce, encode_challenge, hex};
+    use bedside_proto::auth::{Mode, Nonce, challenge_frame, hex};
 
     const S1: Secret = [7u8; 32];
     const N1: Nonce = [1u8; 32];
@@ -586,7 +586,7 @@ mod tests {
 
     fn challenge(mode: Mode, nonce: Option<&Nonce>) -> Vec<u8> {
         let mut ch = Vec::new();
-        encode_challenge(&mut ch, mode, nonce);
+        challenge_frame(&mut ch, mode, nonce);
         ch.split_off(5)
     }
 
@@ -654,7 +654,7 @@ mod tests {
         let (a, b) = LocalStream::pair().unwrap();
         let mut peer = Stream::Local(a);
         let mut ch = Vec::new();
-        encode_challenge(&mut ch, Mode::Off, None);
+        challenge_frame(&mut ch, Mode::Off, None);
         peer.write_all(&ch).unwrap();
         assert!(run(Conn::new(Stream::Local(b)), Handshake::with_key(None), Some(Duration::MAX)).is_ok());
     }

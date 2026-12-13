@@ -178,7 +178,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
         pend |= PEND_AGENTS;
     }
     if h.info.get("jobs") == Some("1") {
-        proto::encode_jobs(&mut b, start, proto::JOBS_GROUPS);
+        proto::jobs_frame(&mut b, start, proto::JOBS_GROUPS);
         pend |= PEND_JOBS;
     }
     let mut names = crate::energy::inputs(&h.dir.names);
@@ -186,7 +186,7 @@ pub(super) fn ask_period(h: &mut FHost, days: u16, agent_days: u16, now_ns: u64)
         names.push(format!("{TAG}{start}"));
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
         let stop = now.max(start + 1);
-        proto::encode_query(&mut b, start, stop, energy_step(stop - start), &refs);
+        proto::query_frame(&mut b, start, stop, energy_step(stop - start), &refs);
         pend |= PEND_ENERGY;
     }
     if !b.is_empty() && cn.send(&b).is_ok() {
@@ -203,7 +203,7 @@ pub(super) fn ask_live_jobs(h: &mut FHost, now_ns: u64) {
     let Some(cn) = h.conn.as_mut() else { return };
     h.live_jobs_req_ns = now_ns;
     let mut b = Vec::with_capacity(16);
-    super::super::jobsview::encode_request(&mut b, sys::now());
+    super::super::jobsview::request_frame(&mut b, sys::now());
     if cn.send(&b).is_ok() {
         h.pending |= PEND_JOBS;
     }

@@ -35,12 +35,12 @@ pub use bedside_client::auth::fingerprint;
 use bedside_client::auth::read_private;
 pub use bedside_client::auth::{Handshake as ClientHs, KeyError};
 #[cfg(all(any(test, fuzzing), feature = "net"))]
-pub use bedside_proto::auth::encode_key_exchange;
+pub use bedside_proto::auth::key_exchange_frame;
 pub use bedside_proto::auth::{
-    MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, encode_challenge, err, hello_version, hex, req, resp, unhex, valid_name, version_error,
+    MAX_NAME, Mode, NONCE_LEN, Nonce, SECRET_LEN, Secret, challenge_frame, err, hello_version, hex, req, resp, unhex, valid_name, version_error,
 };
 #[cfg(any(test, fuzzing))]
-pub use bedside_proto::auth::{encode_hello, parse_challenge};
+pub use bedside_proto::auth::{hello_frame, parse_challenge};
 #[cfg(feature = "net")]
 pub use bedside_proto::auth::{noise_prologue, parse_key_exchange};
 

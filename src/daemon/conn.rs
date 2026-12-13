@@ -875,7 +875,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             let mut b = Vec::new();
             for _ in 0..4000 {
-                proto::simple(&mut b, b'z');
+                proto::empty_frame(&mut b, b'z');
             }
             // bounded, so the old code (which looped until the input
             // stopped) fails rather than hangs
@@ -935,7 +935,7 @@ mod tests {
         let now = sys::now();
         let mut reqs = Vec::new();
         for _ in 0..20 {
-            reqs.extend(query_frame(now - 200_000, now, 1, &["cpu"]));
+            reqs.extend(query_bytes(now - 200_000, now, 1, &["cpu"]));
         }
         (&c).write_all(&reqs).unwrap();
         d.read_client(0);

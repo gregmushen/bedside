@@ -14,8 +14,8 @@ use std::time::Duration;
 /// The coding-agents request (`g`, [`usage::AgentsRequest`]) without
 /// ranges: per-day rows from `since` (0: none), `flags` (`AGENTS_*`), and
 /// the last `days` days as a period (0: none) with `AGENTS_PERIODS`.
-pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
-    usage::encode(b, &usage::AgentsRequest::new(since, flags, days));
+pub fn agents_frame(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
+    usage::request_frame(b, &usage::AgentsRequest::new(since, flags, days));
 }
 
 /// A timeout of `n` milliseconds, as the client calls take it.
@@ -118,9 +118,17 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
         let mut buf = vec![0u8; 64 << 10];
         loop {
             match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                // a signal is no end of input: ending here closed the
+                // client's connection before its answers came (#225)
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    crate::elog!("connect --stdio: reading stdin: {e}");
+                    break;
+                }
                 Ok(n) => {
-                    if up.write_all(&buf[..n]).is_err() {
+                    if let Err(e) = up.write_all(&buf[..n]) {
+                        crate::elog!("connect --stdio: writing to the daemon: {e}");
                         break;
                     }
                 }

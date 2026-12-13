@@ -839,7 +839,7 @@ impl<'a> Daemon<'a> {
     fn write_live(&self, b: &mut Vec<u8>) {
         let vals = self.sample.vals.iter().map(|&v| if v == MISSING { proto::NONE } else { proto::clamp32(v) });
         let ms = self.sample.t.saturating_mul(1000).saturating_add(i64::from(self.sample_ms));
-        proto::encode_live(b, ms, vals);
+        proto::live_frame(b, ms, vals);
     }
 }
 
@@ -920,7 +920,7 @@ pub fn fuzz_requests(data: &[u8]) {
         let d = slot.get_or_insert_with(fuzz_daemon);
         // after the hello, which this target does not fuzz (handshake does)
         let mut b = Vec::with_capacity(9 + inbuf.len());
-        auth::encode_hello(&mut b);
+        auth::hello_frame(&mut b);
         b.extend_from_slice(&inbuf);
         fuzz_answer(d, flags & 1 != 0, ip, b);
     });
@@ -970,7 +970,7 @@ pub fn fuzz_records(data: &[u8]) {
         let i = d.clients.len() - 1;
         // the handshake, as bedside-client makes it
         let mut a = Vec::new();
-        auth::encode_hello(&mut a);
+        auth::hello_frame(&mut a);
         let mut got = Vec::new();
         let mut take = |d: &mut Daemon, input: Vec<u8>, got: &mut Vec<u8>| -> Option<(u8, Vec<u8>)> {
             d.clients[i].inbuf = input;
@@ -992,7 +992,7 @@ pub fn fuzz_records(data: &[u8]) {
         let prologue = auth::noise_prologue(&a[5..], &ch, "fuzz");
         let Ok((init, m1)) = bedside_client::secure::Initiator::start(&[0x5a; 32], &prologue) else { panic!("initiator") };
         let mut x = Vec::new();
-        auth::encode_key_exchange(&mut x, "fuzz", &m1);
+        auth::key_exchange_frame(&mut x, "fuzz", &m1);
         let Some((auth::resp::KEY_EXCHANGE, m2)) = take(d, x, &mut got) else { panic!("no key exchange") };
         let Ok(mut ch) = init.finish(&m2) else { panic!("daemon's proof") };
         assert!(d.clients[i].sec.is_some());
@@ -1042,7 +1042,7 @@ fn fuzz_frames(rest: &[u8]) -> Option<(std::net::Ipv4Addr, Vec<u8>)> {
             && let Some(k) = proto::procs::SortKey::ALL.into_iter().find(|k| k.as_u8() == key)
         {
             let mut b = Vec::new();
-            proto::procs::encode_request_pids(&mut b, k, n, &pids).expect("at most MAX_PIDS");
+            proto::procs::request_pids_frame(&mut b, k, n, &pids).expect("at most MAX_PIDS");
             assert!(payload.starts_with(&b[5..]), "a pid list reads back");
         }
         let ty = match ty {
@@ -1121,9 +1121,9 @@ mod tests {
         (root, cfg)
     }
 
-    pub(super) fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
+    pub(super) fn query_bytes(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
         let mut b = Vec::new();
-        proto::encode_query(&mut b, start, stop, step, names);
+        proto::query_frame(&mut b, start, stop, step, names);
         b
     }
 
@@ -1186,7 +1186,7 @@ mod tests {
         assert!(info.contains("\nstore.raw=0,,2592000,") && info.contains("\nstore.limit=auto\n"), "{info}");
         std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
         let mut reload = Vec::new();
-        proto::simple(&mut reload, req::RELOAD);
+        proto::empty_frame(&mut reload, req::RELOAD);
         let mut c = attach(&mut d);
         d.clients[0].tcp = true;
         c.write_all(&reload).unwrap();
@@ -1237,13 +1237,13 @@ mod tests {
         assert!(String::from_utf8_lossy(&d.info).contains("\nstorage_cfg=1\n"));
         let mut c = attach(&mut d);
         let mut get = Vec::new();
-        proto::simple(&mut get, req::STORAGE);
+        proto::empty_frame(&mut get, req::STORAGE);
         let mut set = storage::Settings::default();
         set.retention[0] = Some(7 * 86400);
         set.budget[0] = Some(Some(64 << 20));
         set.total = Some(Some(1 << 30));
         let mut put = Vec::new();
-        storage::encode_set(&mut put, &set);
+        storage::set_frame(&mut put, &set);
         // over TCP: neither
         d.clients[0].tcp = true;
         for f in [&get, &put] {
@@ -1313,7 +1313,7 @@ mod tests {
         let mut c = attach(&mut d);
         fn facts(d: &mut Daemon, c: &mut LocalStream) -> sp::Input {
             let mut get = Vec::new();
-            proto::simple(&mut get, req::STORAGE);
+            proto::empty_frame(&mut get, req::STORAGE);
             c.write_all(&get).unwrap();
             d.read_client(0);
             let (ty, body) = read_answer(d, c);
@@ -1323,7 +1323,7 @@ mod tests {
         fn apply(d: &mut Daemon, c: &mut LocalStream, i: &sp::Input, ch: &Choice) {
             let (st, auto) = sp::plan(i, ch).storage(ch);
             let mut put = Vec::new();
-            proto::storage::encode_set(&mut put, &sp::settings(&st, auto));
+            proto::storage::set_frame(&mut put, &sp::settings(&st, auto));
             c.write_all(&put).unwrap();
             d.read_client(0);
             let (ty, body) = read_answer(d, c);
@@ -1499,7 +1499,7 @@ interval=0.25
         ));
         let mut c = attach(&mut d);
         let mut s = Vec::new();
-        proto::encode_subscribe(&mut s);
+        proto::subscribe_frame(&mut s);
         c.write_all(&s).unwrap();
         d.read_client(0);
         assert!(d.clients[0].subscribed);

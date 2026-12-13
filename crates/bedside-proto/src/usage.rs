@@ -18,7 +18,7 @@
 //!
 //! let r = AgentsRequest::new(0, 0, 0).with_ranges(usage::BY_KIND, vec![(1_800_000_000, 1_800_086_400)]);
 //! let mut b = Vec::new();
-//! usage::encode(&mut b, &r);
+//! usage::request_frame(&mut b, &r);
 //! assert_eq!(usage::decode(&b[5..]).unwrap(), r);
 //! ```
 use crate::codec::{Corrupt, Put as _, Reader};
@@ -76,7 +76,7 @@ impl AgentsRequest {
 }
 
 /// The `g` frame of `r` (at most [`MAX_RANGES`] of its ranges).
-pub fn encode(b: &mut Vec<u8>, r: &AgentsRequest) {
+pub fn request_frame(b: &mut Vec<u8>, r: &AgentsRequest) {
     let at = crate::begin(b, crate::req::AGENTS);
     b.i64le(r.since);
     b.push(r.flags);
@@ -123,7 +123,7 @@ mod tests {
     fn the_request_is_fixed_and_round_trips() {
         let mut b = Vec::new();
         let r = AgentsRequest { since: 7, flags: crate::AGENTS_PERIODS, days: 90, ..Default::default() };
-        encode(&mut b, &r);
+        request_frame(&mut b, &r);
         assert_eq!((b[4], b.len()), (crate::req::AGENTS, 5 + 14));
         assert_eq!(decode(&b[5..]).unwrap(), r);
         for cut in 0..b.len() - 5 {
@@ -132,14 +132,14 @@ mod tests {
         assert!(decode(&[&b[5..], &[0]].concat()).is_err(), "a byte too many");
         let r = AgentsRequest { since: 0, flags: crate::AGENTS_NO_DETAILS, days: 0, by: BY_KEY, ranges: vec![(0, 900), (900, 1800)] };
         b.clear();
-        encode(&mut b, &r);
+        request_frame(&mut b, &r);
         assert_eq!(decode(&b[5..]).unwrap(), r);
         // cut short, backwards, too many
         assert!(decode(&b[5..b.len() - 1]).is_err());
         let mut bad = r.clone();
         bad.ranges = vec![(10, 5)];
         b.clear();
-        encode(&mut b, &bad);
+        request_frame(&mut b, &bad);
         assert!(decode(&b[5..]).is_err());
         let mut p = vec![0u8; 8];
         p.extend_from_slice(&[0, 0, 0, BY_KIND]);
@@ -150,11 +150,11 @@ mod tests {
         let mut many = r.clone();
         many.ranges = vec![(0, 400 * 86400); 100];
         b.clear();
-        encode(&mut b, &many);
+        request_frame(&mut b, &many);
         assert!(decode(&b[5..]).is_err());
         many.ranges.truncate(20);
         b.clear();
-        encode(&mut b, &many);
+        request_frame(&mut b, &many);
         assert!(decode(&b[5..]).is_ok());
     }
 }

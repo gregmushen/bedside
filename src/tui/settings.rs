@@ -161,7 +161,7 @@ impl<'c> State<'c> {
             && self.info.get("storage_cfg") == Some("1")
         {
             let mut b = Vec::new();
-            proto::simple(&mut b, proto::req::STORAGE);
+            proto::empty_frame(&mut b, proto::req::STORAGE);
             let r = proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::STORAGE, proto::ms(3000)));
             match r {
                 Ok(t) => {
@@ -204,7 +204,7 @@ impl<'c> State<'c> {
     fn info_refresh_soon(&mut self) {
         if let Some(c) = self.conn.as_mut() {
             let mut b = Vec::with_capacity(8);
-            proto::simple(&mut b, proto::req::INFO);
+            proto::empty_frame(&mut b, proto::req::INFO);
             let _ = c.send(&b);
         }
     }
@@ -256,7 +256,7 @@ impl<'c> State<'c> {
         let msg = match self.storage.src.clone() {
             Src::Daemon(addr) => {
                 let mut b = Vec::new();
-                proto::storage::encode_set(&mut b, &crate::storageplan::settings(&st, auto));
+                proto::storage::set_frame(&mut b, &crate::storageplan::settings(&st, auto));
                 match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(5000))) {
                     Ok(_) => "applied: the daemon wrote its config file and reloaded".to_string(),
                     Err(e) => {
@@ -275,7 +275,7 @@ impl<'c> State<'c> {
                     _ => self.cfg.socket.clone(),
                 };
                 let mut b = Vec::new();
-                proto::simple(&mut b, proto::req::RELOAD);
+                proto::empty_frame(&mut b, proto::req::RELOAD);
                 match proto::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, proto::ms(3000))) {
                     Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
                     Err(e) => format!("saved to {}; daemon not reached ({}): applies when it starts", path.display(), proto::conn_why(&e)),

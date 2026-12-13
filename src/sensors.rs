@@ -7,62 +7,12 @@
 // The Linux readers (procfs, hwmon) are compiled everywhere so their
 // tests run on any host; the few macOS-only items say so one by one.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-use std::fmt::Write as _;
 
-/// Group order for display. Unknown groups sort last.
-pub const GROUPS: [&str; 12] = ["cpu", "gpu", "soc", "memory", "drives", "battery", "fans", "board", "power", "other", "voltage", "current"];
-
-pub fn group_rank(g: &str) -> usize {
-    GROUPS.iter().position(|x| *x == g).unwrap_or(GROUPS.len())
-}
-
-#[derive(Clone, Default, Debug)]
-pub struct Entry {
-    pub group: String,
-    pub label: String,
-    /// C rpm V A W % mAh min cycles, or "" (count or text)
-    pub unit: String,
-    pub value: Option<f64>,
-    /// upper bound for a meter: fan max rpm, critical temperature, design capacity
-    pub max: Option<f64>,
-    /// non-numeric value (battery state)
-    pub text: String,
-}
+pub use crate::proto::sensors::{write_row, write_text};
 
 /// `s` with tabs and line breaks (the wire format's separators) as spaces.
 pub fn field(out: &mut String, s: &str) {
     out.extend(s.chars().map(|ch| if ch == '\t' || ch == '\n' || ch == '\r' { ' ' } else { ch }));
-}
-
-fn fmt_val(out: &mut String, unit: &str, v: f64) {
-    let _ = match unit {
-        "V" | "A" => write!(out, "{:.3}", v),
-        "W" | "C" => write!(out, "{:.2}", v),
-        _ => write!(out, "{:.0}", v),
-    };
-}
-
-/// group TAB label TAB unit TAB value [TAB max]
-pub fn write_row(out: &mut String, group: &str, label: &str, unit: &str, value: Option<f64>, max: Option<f64>) {
-    let Some(v) = value else { return };
-    if !v.is_finite() {
-        return;
-    }
-    field(out, group);
-    out.push('\t');
-    field(out, label);
-    out.push('\t');
-    field(out, unit);
-    out.push('\t');
-    fmt_val(out, unit, v);
-    if let Some(m) = max
-        && m.is_finite()
-        && m > 0.0
-    {
-        out.push('\t');
-        fmt_val(out, unit, m);
-    }
-    out.push('\n');
 }
 
 /// The Raspberry Pi firmware's under-voltage alarm: "now" (value 0 in unit
@@ -77,49 +27,6 @@ pub fn write_under_voltage(out: &mut String, alarm: bool, age_s: Option<u64>) {
         (false, Some(a)) => write_row(out, g, label, "ago", Some(a.max(1) as f64), None),
         (false, None) => write_text(out, g, label, "no"),
     }
-}
-
-/// A text value (unit empty): "battery TAB State TAB TAB charging".
-pub fn write_text(out: &mut String, group: &str, label: &str, text: &str) {
-    field(out, group);
-    out.push('\t');
-    field(out, label);
-    out.push_str("\t\t");
-    field(out, text);
-    out.push('\n');
-}
-
-/// Parse an `N` payload: `key=value` header lines up to an empty line, then
-/// rows (at most `max`).
-pub fn parse(payload: &[u8], max: usize) -> Vec<Entry> {
-    let text = String::from_utf8_lossy(payload);
-    let mut it = text.split('\n');
-    for line in it.by_ref() {
-        if line.is_empty() {
-            break;
-        }
-    }
-    let mut rows = Vec::new();
-    for line in it {
-        if rows.len() == max {
-            break;
-        }
-        if line.is_empty() {
-            continue;
-        }
-        let mut f = line.split('\t');
-        let (Some(group), Some(label), Some(unit), Some(v)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
-        let mut e = Entry { group: group.into(), label: label.into(), unit: unit.into(), ..Default::default() };
-        e.value = v.parse::<f64>().ok().filter(|x| x.is_finite());
-        if e.value.is_none() {
-            e.text = v.into();
-        }
-        if let Some(m) = f.next() {
-            e.max = m.parse::<f64>().ok();
-        }
-        rows.push(e);
-    }
-    rows
 }
 
 // ---------------------------------------------------------------- battery
@@ -712,33 +619,10 @@ mod tests {
         // seen in this very second but already clear: not "now"
         write_under_voltage(&mut b, false, Some(0));
         assert_eq!(&b[5..], "power\tUnder-voltage\t\tno\npower\tUnder-voltage\tago\t0\npower\tUnder-voltage\tago\t720\npower\tUnder-voltage\tago\t1\n");
-        let rows = parse(b.as_bytes(), 8);
-        assert_eq!((rows[0].value, rows[0].text.as_str()), (None, "no"));
-        assert_eq!((rows[1].unit.as_str(), rows[1].value), ("ago", Some(0.0)));
-        assert_eq!(rows[2].value, Some(720.0));
-    }
-
-    #[test]
-    fn n_payload_round_trip() {
-        let mut b = String::from("t=1800000000\nfuture=1\n\n");
-        write_row(&mut b, "cpu", "k10temp Tctl", "C", Some(70.875), Some(95.0));
-        write_row(&mut b, "fans", "nct6798 fan2\twith tab", "rpm", Some(1203.0), None);
-        write_row(&mut b, "voltage", "in0", "V", None, None); // missing: no row
-        write_text(&mut b, "battery", "State", "charging");
-        b += "gpu\tg0\tW\t-\nbad line\n";
-        let rows = parse(b.as_bytes(), 8);
-        assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].group, "cpu");
-        assert_eq!(rows[0].label, "k10temp Tctl");
-        assert!((rows[0].value.unwrap() - 70.88).abs() < 0.001);
-        assert_eq!(rows[0].max, Some(95.0));
-        assert_eq!(rows[1].label, "nct6798 fan2 with tab");
-        assert_eq!(rows[1].value, Some(1203.0));
-        assert!(rows[1].max.is_none());
-        assert_eq!(rows[2].text, "charging");
-        assert!(rows[2].value.is_none());
-        assert!(rows[3].value.is_none());
-        assert!(group_rank("cpu") < group_rank("fans") && group_rank("bogus") == GROUPS.len());
+        let rows = crate::proto::sensors::parse(b.as_bytes()).unwrap().readings;
+        assert_eq!((rows[0].number(), rows[0].text()), (None, Some("no")));
+        assert_eq!((rows[1].unit.name(), rows[1].number()), ("ago", Some(0.0)));
+        assert_eq!(rows[2].number(), Some(720.0));
     }
 
     #[test]
@@ -791,23 +675,23 @@ mod tests {
         h.refresh_all(crate::sys::mono_ns());
         let mut b = String::from("\n");
         h.write(&mut b);
-        let rows = parse(b.as_bytes(), 32);
+        let rows = crate::proto::sensors::parse(b.as_bytes()).unwrap().readings;
         // hwmon0 (k10temp) first, hwmon2 before hwmon10; the -273 sensor is dropped
         assert_eq!(rows[0].label, "k10temp Tctl");
-        assert_eq!(rows[0].group, "cpu");
+        assert_eq!(rows[0].group.name(), "cpu");
         assert_eq!(rows[1].label, "k10temp Tccd1");
         assert_eq!(rows[2].label, "nct6798 temp1");
-        assert_eq!(rows[2].group, "board");
+        assert_eq!(rows[2].group.name(), "board");
         assert_eq!(rows[3].label, "nct6798 temp7");
         assert_eq!(rows[3].max, Some(100.0));
-        assert_eq!(rows[4].group, "fans");
+        assert_eq!(rows[4].group.name(), "fans");
         assert_eq!(rows[4].max, Some(2400.0));
-        assert_eq!(rows[5].group, "voltage");
-        assert!((rows[5].value.unwrap() - 1.218).abs() < 1e-9);
+        assert_eq!(rows[5].group.name(), "voltage");
+        assert!((rows[5].number().unwrap() - 1.218).abs() < 1e-9);
         assert_eq!(rows[6].label, "amdgpu vddnb");
-        assert_eq!(rows[6].group, "gpu");
+        assert_eq!(rows[6].group.name(), "gpu");
         assert_eq!(rows[7].label, "amdgpu power1");
-        assert_eq!(rows[7].value, Some(32.0)); // input, not average
+        assert_eq!(rows[7].number(), Some(32.0)); // input, not average
         assert_eq!(rows.len(), 8);
         assert_eq!(h.board_max(), Some(52.0));
     }

@@ -64,7 +64,7 @@ impl<'c> State<'c> {
         if !self.hist_asked && self.prefill.is_none() {
             self.hist_asked = true;
             let mut b = Vec::new();
-            proto::changes::encode_request(&mut b, &proto::changes::Cursor::NONE);
+            proto::changes::request_frame(&mut b, &proto::changes::Cursor::NONE);
             if let Some(cn) = self.conn.as_mut() {
                 let _ = cn.send(&b);
             }
@@ -76,7 +76,7 @@ impl<'c> State<'c> {
         let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
-        proto::encode_query(&mut b, end - span, end, step, &self.graph_names());
+        proto::query_frame(&mut b, end - span, end, step, &self.graph_names());
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);

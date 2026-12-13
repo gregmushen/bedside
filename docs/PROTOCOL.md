@@ -577,15 +577,20 @@ line `t=<unix milliseconds>` (when the daemon looked), then one line per
 event, tab-separated `key=value` fields in any order, the first `ev`.
 Unknown `ev` names and keys must be ignored, and values hold no tabs or
 newlines (control characters become spaces; a text value is at most
-1024 bytes, cut on a character boundary).
+1024 bytes, cut on a character boundary). A field that is not known, or
+withheld, is left out rather than sent empty or as 0; the fields the
+table says are always sent are. A line without `ev` first, with a field
+without `=`, without a field it must have, or with a number that does not
+read is not one a daemon sends: a client skips it (and may log it), and
+reads the rest of the frame.
 
 | `ev` | when | fields |
 |------|------|--------|
-| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state`, `pid`, `model`, `start`, `last`; with details `details=1`, `session`, `cwd`, `repo`, `worktree`, `branch`, `title` |
+| `agent.started` | a session starts running: its process appears, or its log is written again after it ended | `id`, `kind`, `state` (always); `pid`, `model`, `start`, `last` when known; with details `details=1`, and `session`, `cwd`, `repo`, `worktree` (not the main one), `branch`, `title` when known |
 | `agent.working` | a running session starts working (`idle` → `working`, as `g` tells them apart) | as `agent.started` |
 | `agent.waiting` | a running session waits for input (`working` → `idle`) | as `agent.started` |
 | `agent.ended` | it stops running: its process exits (`state=recent`), or it leaves `g`'s list (`state=gone`) | as `agent.started` |
-| `job.started` | an agent-coord job starts | `lease`, `label`, `unit`, `start`; `agent` (agent-coord's) and `repo` where `agent_details` allows, and the label and unit as `j` gives them |
+| `job.started` | an agent-coord job starts | `label` (always); `lease`, `unit` and `start` when known; `agent` (agent-coord's) and `repo` when known and `agent_details` allows, and the label and unit as `j` gives them |
 | `job.ended` | it ends | as `job.started`, and `end` (Unix seconds, when the daemon saw it end; the same `end` as its `j` summary and its `jobs.done` alert, which follow about 10 s later) |
 | `listener.opened` | a socket starts listening (one row per socket and process, as in `T`) | `proto`, `addr` and `port`, always (the kernel's socket tables have them, also for a socket whose process cannot be read); `pid`, `ppid`, `uid`, each left out on its own when not known (a socket's `uid` may be known without its process); `name` (empty when not known); `args` where `[api] proc_args` allows |
 | `listener.closed` | it stops | as `listener.opened` |
@@ -603,8 +608,9 @@ is the daemon's number for a session (below 2^53), the same in all its
 events and in `g`'s `live` rows while the daemon runs, in every view: it
 is how a client matches events to the sessions it holds where the
 session id is withheld (it is a keyed hash, which says nothing of the
-session id). `start` and `last` are Unix seconds, `pid` 0 is
-no process found.
+session id). `start` and `last` are Unix seconds; `pid` is left out when
+no process was found. `state` is `working`, `idle`, `recent` or `gone`; a
+client keeps one it does not know as it is.
 
 ```
 t=1800000001250
@@ -618,8 +624,8 @@ ev=alert.fired	state=active	rule=disk_full	subject=fs.root.free%	since=180000000
 same `[api]` settings and its session (local, a token's encrypted
 session, or TCP with `auth = "off"`): a session's `details` and its
 fields, and a job's `agent`, `repo`, `label` and a service's `unit` name,
-where `agent_details` allows, as for `g` and `j` (else empty, "job N"
-with the number `j` and `w` give it, and empty); a listening process's
+where `agent_details` allows, as for `g` and `j` (else left out, "job N"
+with the number `j` and `w` give it, and left out); a listening process's
 `args` where `proc_args` allows, as for `t` (environment variables are
 never sent with events); a waiting session's alert with
 `subject=agents.<kind>` and no place or title in `msg` where
@@ -855,6 +861,11 @@ Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
 
+The info has no sensor names, units or limits (only `sensors=1`): they
+come in the `N` answer, read when asked. `bedside_proto::sensors` parses
+and writes it, with typed groups and units; bedside-client's
+`Client::sensors` asks for it.
+
 Sources:
 
 - **Linux**: every hwmon `temp*/fan*/in*/curr*/power*_input` (power
@@ -877,8 +888,13 @@ Sources:
   the meaning of most keys is undocumented. Fans (`F<n>Ac`, max `F<n>Mx`) and
   the battery (AppleSmartBattery: charge, state, health from
   `AppleRawMaxCapacity`/`DesignCapacity`, cycles, power, voltage, current,
-  temperature, time remaining, adapter watts). Temperatures re-read at most
-  every 10 s, rails every 30 s (each SMC read costs ~90 µs).
+  temperature, time remaining, adapter watts). At most every 4 s the
+  daemon re-reads the next 40 temperatures and 8 rails in turn (each SMC
+  read costs ~90 µs), so on a Mac with many keys a reading may be some
+  tens of seconds old. Temperatures come without `max`: the SMC publishes
+  no limit for them (Apple Silicon has no Tjmax key; an Intel Mac's
+  Tjmax is in a CPU register that needs root), and macOS manages the
+  limits itself (the `thermal` series is its pressure level).
 
 ### Query semantics
 
@@ -1217,13 +1233,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
-| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; every 5 s) |
-| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux) |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; Windows `CallNtPowerInformation`; every 5 s) |
+| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; `procs.run` on Windows too) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed |
-| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux: `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux and Windows; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
@@ -1232,7 +1248,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
-| `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
+| `arc.size` | MiB | 1 | ZFS ARC |
+| `arc.hit` | % | 1 | ZFS ARC hit rate |
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
 | `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
@@ -1240,7 +1257,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `d.<d>.u` | % | 1 | busy time |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
-| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
+| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
 | `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
@@ -1264,10 +1281,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages) |
 | `p.sys` | W | 10 | whole Mac, battery controller |
+| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `p.wall` | W | 10 | smart plug |
-| `batt` | % | 1 | battery charge; `ac` 1 on external power (macOS, and Linux `power_supply` batteries) |
-| `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power) |
+| `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
+| `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
+| `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage; every 10 s on macOS) |
 | `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |

@@ -158,7 +158,7 @@ pub fn valid_name(s: &str) -> bool {
 // --------------------------------------------------------------- messages
 
 /// The hello (`a`): this protocol's [`VERSION`](crate::VERSION).
-pub fn encode_hello(b: &mut Vec<u8>) {
+pub fn hello_frame(b: &mut Vec<u8>) {
     let at = crate::begin(b, req::HELLO);
     b.extend_from_slice(&crate::VERSION.to_le_bytes());
     crate::end(b, at);
@@ -241,7 +241,7 @@ pub fn parse_challenge(payload: &[u8]) -> Result<Challenge, Corrupt> {
 
 /// An `A` frame: this protocol's version, the mode and, unless off, the
 /// nonce.
-pub fn encode_challenge(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>) {
+pub fn challenge_frame(b: &mut Vec<u8>, mode: Mode, nonce: Option<&Nonce>) {
     let at = crate::begin(b, resp::CHALLENGE);
     b.extend_from_slice(&crate::VERSION.to_le_bytes());
     b.push(mode as u8);
@@ -273,7 +273,7 @@ pub const RECORD_TAG: usize = 16;
 pub const MAX_RECORD_PLAIN: usize = MAX_RECORD - RECORD_TAG;
 
 /// An `x` frame: the client's name and its first Noise message.
-pub fn encode_key_exchange(b: &mut Vec<u8>, name: &str, msg: &[u8]) {
+pub fn key_exchange_frame(b: &mut Vec<u8>, name: &str, msg: &[u8]) {
     let at = crate::begin(b, req::KEY_EXCHANGE);
     crate::str16(b, name);
     b.extend_from_slice(msg);
@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn hello_and_challenge() {
         let mut b = Vec::new();
-        encode_hello(&mut b);
+        hello_frame(&mut b);
         assert_eq!(b, [5, 0, 0, 0, b'a', 4, 0, 0, 0]);
         assert_eq!(hello_version(&b[5..]), Some(crate::VERSION));
         assert_eq!(version_error(hello_version(&b[5..])), None);
@@ -344,11 +344,11 @@ mod tests {
         assert_eq!(parse_version_error("AuthFailed"), None);
         let n = [9u8; NONCE_LEN];
         b.clear();
-        encode_challenge(&mut b, Mode::Required, Some(&n));
+        challenge_frame(&mut b, Mode::Required, Some(&n));
         assert_eq!(&b[4..10], [b'A', 4, 0, 0, 0, 2]);
         assert_eq!(parse_challenge(&b[5..]).unwrap(), Challenge { version: 4, mode: Mode::Required, nonce: Some(n) });
         b.clear();
-        encode_challenge(&mut b, Mode::Off, None);
+        challenge_frame(&mut b, Mode::Off, None);
         assert_eq!(parse_challenge(&b[5..]).unwrap(), Challenge { version: 4, mode: Mode::Off, nonce: None });
         assert!(parse_challenge(&[&b[5..], &[0]].concat()).is_err(), "trailing bytes");
         assert!(parse_challenge(&[4, 0, 0, 0, 7]).is_err(), "unknown mode");
@@ -372,7 +372,7 @@ mod tests {
     fn key_exchange_frames() {
         let mut b = Vec::new();
         let msg = [5u8; NOISE_MSG1_LEN];
-        encode_key_exchange(&mut b, "laptop", &msg);
+        key_exchange_frame(&mut b, "laptop", &msg);
         assert_eq!(b[4], b'x');
         assert_eq!(parse_key_exchange(&b[5..]).unwrap(), ("laptop", &msg[..]));
         assert!(parse_key_exchange(&b[5..b.len() - 1]).is_err(), "short");

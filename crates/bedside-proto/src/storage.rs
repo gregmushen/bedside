@@ -47,7 +47,7 @@
 //! s.budget[0] = Some(Some(120 << 20));
 //! s.auto[0] = true;
 //! let mut frame = Vec::new();
-//! storage::encode_set(&mut frame, &s);
+//! storage::set_frame(&mut frame, &s);
 //! assert_eq!(storage::decode_set(&frame[5..]).unwrap(), s);
 //! ```
 
@@ -259,7 +259,7 @@ pub const MAX_SET: usize = 4096;
 /// A `u` frame for `s`: text lines `retention.<c>=<seconds>`,
 /// `budget.<c>=<bytes>|off`, `budget.total=<bytes>|off|auto`,
 /// `auto=<c>,<c>` and `auto.retention=<c>,<c>`.
-pub fn encode_set(b: &mut Vec<u8>, s: &Settings) {
+pub fn set_frame(b: &mut Vec<u8>, s: &Settings) {
     let mut t = String::new();
     for (name, r) in CATEGORIES.iter().zip(s.retention) {
         if let Some(r) = r {
@@ -381,7 +381,7 @@ mod tests {
         s.total = Some(None);
         s.auto = [true, false, false, false];
         let mut b = Vec::new();
-        encode_set(&mut b, &s);
+        set_frame(&mut b, &s);
         assert_eq!(b[4], crate::req::SET_STORAGE);
         let text = std::str::from_utf8(&b[5..]).unwrap();
         assert_eq!(text, "retention.raw=86400\nretention.jobs=604800\nbudget.raw=5242880\nbudget.1m=off\nbudget.total=off\nauto=raw\n");
@@ -399,7 +399,7 @@ mod tests {
         let mut a = Settings { total_auto: true, total: Some(None), retention: [Some(400 * 86400), None, None, None], ..Settings::default() };
         a.retention_auto[0] = true;
         let mut b = Vec::new();
-        encode_set(&mut b, &a);
+        set_frame(&mut b, &a);
         assert_eq!(std::str::from_utf8(&b[5..]).unwrap(), "retention.raw=34560000\nbudget.total=auto\nauto.retention=raw\n");
         assert_eq!(decode_set(&b[5..]).unwrap(), a);
         assert!(decode_set(b"auto.retention=wal").is_err());

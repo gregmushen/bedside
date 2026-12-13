@@ -302,7 +302,7 @@ impl Conn {
 mod tests {
     use super::*;
     use crate::transport::LocalStream;
-    use bedside_proto::simple;
+    use bedside_proto::empty_frame;
 
     const SEC: Option<Duration> = Some(Duration::from_secs(1));
 
@@ -327,8 +327,8 @@ mod tests {
         let mut peer = Stream::Local(a);
         // good frames first, then a length past the limit and junk after it
         let mut data = Vec::new();
-        simple(&mut data, resp::INFO);
-        simple(&mut data, resp::LIVE);
+        empty_frame(&mut data, resp::INFO);
+        empty_frame(&mut data, resp::LIVE);
         data.extend_from_slice(&(MAX_FRAME + 1).to_le_bytes());
         data.extend_from_slice(&[0x55; 1000]);
         peer.write_all(&data).unwrap();

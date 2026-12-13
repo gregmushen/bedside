@@ -224,7 +224,7 @@ fn check_host(h: &Host, auth_logged: &mut bool) -> bool {
     match crate::auth::open(&h.addr, &h.token, 3000) {
         Ok(mut cn) => {
             let mut b = Vec::new();
-            crate::proto::simple(&mut b, crate::proto::req::INFO);
+            crate::proto::empty_frame(&mut b, crate::proto::req::INFO);
             cn.request(&b, crate::proto::resp::INFO, crate::proto::ms(5000)).is_ok()
         }
         Err(crate::proto::ConnError::Auth(e)) => {
@@ -1138,7 +1138,7 @@ pub fn report(cfg: &Config, host: Option<&str>, json: bool) -> io::Result<()> {
                 return crate::report::write_out(&if json { "{\"alerts\":[],\"rules\":false}\n".to_string() } else { format!("{label} {what}\n") });
             }
             let mut b = Vec::new();
-            crate::proto::simple(&mut b, crate::proto::req::ALERTS);
+            crate::proto::empty_frame(&mut b, crate::proto::req::ALERTS);
             let p = cn.request(&b, crate::proto::resp::ALERTS, crate::proto::ms(30_000))?;
             (wire::parse(&p).list, label, false)
         }
