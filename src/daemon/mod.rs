@@ -389,6 +389,10 @@ impl<'a> Daemon<'a> {
             s += &format!("agents={}\n", a.info_value());
         }
         s += &format!("auth={}\n", self.mode.name());
+        // protocol features beyond the requests of version 4: pushed
+        // events (`s` flag 1 → `H`) and the change cursor (`y` → `Y`),
+        // served by every build
+        s += &format!("caps={},{}\n", proto::info::CAP_CHANGES, proto::info::CAP_EVENTS);
         if self.alerts.is_some() {
             // the daemon answers `w`
             s += "alerts=1\n";

@@ -121,7 +121,15 @@
 //! [`Subscription::next_event`] waits for the next; samples arriving
 //! meanwhile are held for [`Subscription::next`]. A client that stops
 //! reading loses events to one [`EventKind::Resync`], after which it asks
-//! for the state again.
+//! for the state again. [`Info::serves_events`] says whether the daemon
+//! has events, before subscribing.
+//!
+//! # Syncing after a reconnect
+//!
+//! A client that keeps its own copy of a host's history, agent usage or
+//! jobs asks [`Client::changes`] with the [`Cursor`] of its last sync and
+//! fetches only what changed since ([`Info::serves_changes`] says whether
+//! the daemon answers it); its documentation walks through the flow.
 //!
 //! # Timeouts and cancelling
 //!
@@ -740,8 +748,10 @@ impl Client {
     /// follows the daemon's `[api]` disclosure settings, as for the
     /// answers: without agent details a session is known by its
     /// [`AgentSession::id`] only, without `proc_args` a listening process
-    /// comes without its command line. A daemon from before events
-    /// (protocol 4 without them) refuses it: `Server` `Corrupt`.
+    /// comes without its command line. Daemons whose info lists events
+    /// ([`Info::serves_events`]) serve it; a daemon from before events
+    /// (protocol 4 without them) refuses it: `Server` `Corrupt`, and a
+    /// client polls instead.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {

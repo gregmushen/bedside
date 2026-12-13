@@ -124,7 +124,8 @@ impl<'c> State<'c> {
     /// The daemon's answer to the changes request: the first time its
     /// history holds (the oldest of its tiers).
     pub(super) fn on_changes(&mut self, payload: &[u8]) {
-        let c = proto::changes::parse(payload);
+        // a malformed answer says nothing: the retention stands in
+        let Ok(c) = proto::changes::parse(payload) else { return };
         self.hist_oldest = c.history_oldest.iter().flatten().min().copied();
     }
 

@@ -27,6 +27,14 @@
 //! ```
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// In `caps` ([`Info::caps`]): the daemon pushes events (`s` with flag 1 →
+/// `H`; [`crate::events`]).
+pub const CAP_EVENTS: &str = "events";
+
+/// In `caps` ([`Info::caps`]): the daemon answers the change cursor
+/// request (`y` → `Y`; [`crate::changes`]).
+pub const CAP_CHANGES: &str = "changes";
+
 /// A parsed info answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
@@ -175,6 +183,44 @@ impl Info {
     /// The daemon tracks agent-coord jobs (`jobs=1`).
     pub fn tracks_jobs(&self) -> bool {
         self.get("jobs") == Some("1")
+    }
+
+    /// The protocol features the daemon has beyond the requests of its
+    /// version (`caps`, comma-separated; docs/PROTOCOL.md, "Info keys"), in
+    /// the order sent: [`CAP_EVENTS`], [`CAP_CHANGES`], and in later
+    /// versions others, which a client ignores. Empty from a daemon
+    /// that sends no `caps`.
+    ///
+    /// ```
+    /// use bedside_proto::info::{self, Info};
+    ///
+    /// let i = Info::parse(b"proto=4\ncaps=changes,events,later\n");
+    /// assert_eq!(i.caps().collect::<Vec<_>>(), ["changes", "events", "later"]);
+    /// assert!(i.has_cap(info::CAP_EVENTS) && i.serves_events() && i.serves_changes());
+    /// assert!(!Info::parse(b"proto=4\n").serves_events());
+    /// ```
+    pub fn caps(&self) -> impl Iterator<Item = &str> {
+        self.get("caps").unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty())
+    }
+
+    /// Whether `caps` lists `cap` ([`Info::caps`]).
+    pub fn has_cap(&self, cap: &str) -> bool {
+        self.caps().any(|c| c == cap)
+    }
+
+    /// The daemon pushes events on a subscription that asks for them (`s`
+    /// with flag 1 → `H` frames; [`crate::events`]): `caps` has
+    /// [`CAP_EVENTS`]. Without it, a client polls instead (a daemon
+    /// without events answers flag 1 with `E` `Corrupt`).
+    pub fn serves_events(&self) -> bool {
+        self.has_cap(CAP_EVENTS)
+    }
+
+    /// The daemon answers the change cursor request (`y` → `Y`;
+    /// [`crate::changes`]): `caps` has [`CAP_CHANGES`]. Without it, a
+    /// client that reconnects fetches everything again.
+    pub fn serves_changes(&self) -> bool {
+        self.has_cap(CAP_CHANGES)
     }
 
     /// The raw sampling interval (`interval`) as a [`Duration`]: how often
@@ -419,6 +465,16 @@ mod tests {
         assert_eq!(i.iter().count(), 5);
         assert_eq!(Info::parse(b""), Info::default());
         assert!(Info::parse(b"alerts=1\n").serves_alerts() && !i.serves_alerts());
+        assert!(!i.serves_events() && !i.serves_changes() && i.caps().next().is_none());
+    }
+
+    #[test]
+    fn caps_are_a_list() {
+        let i = Info::parse(b"caps= events ,,changes2,future\n");
+        assert_eq!(i.caps().collect::<Vec<_>>(), ["events", "changes2", "future"]);
+        assert!(i.serves_events() && !i.serves_changes(), "a name is matched whole");
+        assert!(Info::parse(b"caps=changes\n").serves_changes());
+        assert!(Info::parse(b"caps=\n").caps().next().is_none());
     }
 
     #[test]

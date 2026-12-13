@@ -131,6 +131,61 @@ impl FakeDaemon {
         self.raw(&b)
     }
 
+    /// Send an events frame (`H`) of `events`, seen at `t_ms` (Unix
+    /// milliseconds), as a daemon puts them between the samples of a
+    /// subscription with events ([`Client::subscribe_events`]). An empty
+    /// list sends the header alone.
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::{EventKind, Job};
+    ///
+    /// let (client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// daemon.directory(&[("cpu", 10)]).unwrap();
+    /// let mut job = Job::default();
+    /// job.lease = "L7".into();
+    /// daemon.events(1_800_000_000_250, &[EventKind::JobStarted(job), EventKind::Resync { dropped: 2 }]).unwrap();
+    ///
+    /// let mut live = client.subscribe_events().unwrap();
+    /// let e = live.next_event(None).unwrap();
+    /// assert!(matches!(&e.kind, EventKind::JobStarted(j) if j.lease == "L7"));
+    /// assert_eq!(e.t_ms, 1_800_000_000_250);
+    /// assert_eq!(live.next_event(None).unwrap().kind, EventKind::Resync { dropped: 2 });
+    /// ```
+    pub fn events(&mut self, t_ms: i64, events: &[proto::events::EventKind]) -> io::Result<()> {
+        let mut text = String::new();
+        proto::events::write_header(&mut text, t_ms);
+        for e in events {
+            proto::events::write_line(&mut text, e);
+        }
+        self.frame(resp::EVENTS, text.as_bytes())
+    }
+
+    /// Send a changes answer (`Y`) of `c`, as for a `y` request
+    /// ([`Client::changes`]). A test of a malformed answer sends its own
+    /// text with [`FakeDaemon::frame`] (type [`resp::CHANGES`]).
+    ///
+    /// ```
+    /// use bedside_client::testing::FakeDaemon;
+    /// use bedside_client::{Changes, Cursor};
+    ///
+    /// let (mut client, mut daemon) = FakeDaemon::pair().unwrap();
+    /// let mut ch = Changes::default();
+    /// ch.t = 1_800_000_000;
+    /// ch.full = true;
+    /// ch.history_from = Some(1_799_000_000);
+    /// daemon.changes(&ch).unwrap();
+    ///
+    /// let got = client.changes(&Cursor::NONE).unwrap();
+    /// assert!(got.full && got.history_start(0) == Some(1_799_000_000));
+    /// assert_eq!(daemon.request().unwrap().0, bedside_client::proto::req::CHANGES);
+    /// ```
+    pub fn changes(&mut self, c: &proto::changes::Changes) -> io::Result<()> {
+        let mut text = String::new();
+        proto::changes::write(&mut text, c);
+        self.frame(resp::CHANGES, text.as_bytes())
+    }
+
     /// Send an error answer (`E`): one of [`proto::err`], or any name.
     pub fn error(&mut self, name: &str) -> io::Result<()> {
         self.frame(resp::ERR, name.as_bytes())
@@ -214,6 +269,41 @@ mod tests {
         assert!(matches!(c.listening(), Err(ConnError::Server(crate::ServerError::UnknownRequest))));
         drop(c);
         h.join().unwrap().unwrap();
+    }
+
+    /// events and changes answers, and a daemon without them
+    #[test]
+    fn events_and_changes() {
+        use proto::changes::{Changes, Cursor, Span};
+        use proto::events::EventKind;
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.info("proto=4\ncaps=changes,events\n").unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
+        d.events(5_000, &[]).unwrap();
+        d.events(6_000, &[EventKind::Resync { dropped: 1 }]).unwrap();
+        d.sample(7, &[Some(1.5)]).unwrap();
+        let mut ch = Changes::default();
+        ch.t = 9;
+        ch.cursor = Cursor::from_bytes([3; proto::changes::CURSOR_LEN]);
+        ch.agents = Some(Span::new(Some(4), Some(2)));
+        let mut c = c;
+        assert!(c.info().unwrap().serves_events());
+        let mut s = c.subscribe_events().unwrap();
+        let e = s.next_event(None).unwrap();
+        assert_eq!((e.t_ms, e.kind), (6_000, EventKind::Resync { dropped: 1 }));
+        assert_eq!(s.next().unwrap().cpu(), Some(1.5));
+        // (sent once the samples before it are taken: `next` skips other
+        // frames)
+        d.changes(&ch).unwrap();
+        assert_eq!(s.changes(&Cursor::NONE).unwrap(), ch);
+        assert_eq!(d.request().unwrap().0, req::INFO);
+        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![proto::SUBSCRIBE_EVENTS]));
+        assert_eq!(d.request().unwrap(), (req::CHANGES, vec![0; proto::changes::CURSOR_LEN]));
+        // a malformed answer, and a daemon from before `y`
+        d.frame(resp::CHANGES, b"t=9\n").unwrap();
+        assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Corrupt { what: "changes answer" })));
+        d.error(proto::err::CORRUPT).unwrap();
+        assert!(matches!(s.changes(&Cursor::NONE), Err(ConnError::Server(crate::ServerError::Corrupt))));
     }
 
     #[test]
