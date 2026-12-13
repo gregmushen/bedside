@@ -1983,7 +1983,7 @@ mod tests {
         };
         let job =
             Job { lease: "L9".into(), label: "build".into(), agent: "secret-agent".into(), repo: "/home/me/secret-repo".into(), start: 100, ..Job::default() };
-        vec![
+        let mut v = vec![
             EventKind::AgentStarted(session.clone()),
             EventKind::AgentWaiting(AgentSession { state: "idle".into(), ..session.clone() }),
             EventKind::AgentWorking(session.clone()),
@@ -1992,9 +1992,14 @@ mod tests {
             EventKind::JobEnded(Job { end: Some(200), ..job }),
             EventKind::ListenerOpened(l.clone()),
             EventKind::ListenerClosed(l),
-            EventKind::AlertFired(alert.clone()),
-            EventKind::AlertCleared(proto::alerts::Alert { state: proto::alerts::State::Cleared, until: Some(170), ..alert }),
-        ]
+        ];
+        // a build without alerts has none to send (nor the rules to hide
+        // a place in one)
+        if cfg!(feature = "alerts") {
+            v.push(EventKind::AlertFired(alert.clone()));
+            v.push(EventKind::AlertCleared(proto::alerts::Alert { state: proto::alerts::State::Cleared, until: Some(170), ..alert }));
+        }
+        v
     }
 
     /// The `H` payloads among `frames`.
@@ -2055,7 +2060,7 @@ mod tests {
             assert!(text.contains("ev=agent.started\tid=1\tkind=claude\tstate=working\tpid=4242"), "{what}: {text}");
             // a job keeps its label
             assert!(text.contains("ev=job.started\tlease=L9\tlabel=build\t"), "{what}: {text}");
-            if !open {
+            if !open && cfg!(feature = "alerts") {
                 assert!(text.contains("subject=agents.claude\t") && text.contains("msg=claude session waiting for input for 2m"), "{what}: {text}");
             }
         };
