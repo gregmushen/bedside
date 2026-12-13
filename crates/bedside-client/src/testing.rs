@@ -406,6 +406,32 @@ mod tests {
         assert_eq!(d.raw_request().unwrap(), (req::JOBS, vec![0; 8]));
     }
 
+    /// A refused subscribe gives the client back on the same connection;
+    /// a lost connection gives none.
+    #[test]
+    fn refused_subscribe_returns_the_client() {
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.error(proto::err::CORRUPT).unwrap();
+        d.info("host=back\n").unwrap();
+        d.directory(&[("cpu", 10)]).unwrap();
+        d.sample(5, &[Some(2.5)]).unwrap();
+        let Err(e) = c.subscribe_events() else { panic!("subscribed") };
+        assert!(e.has_client() && matches!(e.error(), ConnError::Server(crate::ServerError::Corrupt)), "{e:?}");
+        assert_eq!(e.to_string(), ConnError::Server(crate::ServerError::Corrupt).to_string());
+        let mut c = e.into_client().unwrap();
+        assert_eq!(c.info().unwrap().host(), Some("back"));
+        assert_eq!(c.subscribe().unwrap().next().unwrap().cpu(), Some(2.5));
+        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![proto::SUBSCRIBE_EVENTS]));
+        assert_eq!(d.request().unwrap().0, req::INFO);
+        assert_eq!(d.request().unwrap(), (req::SUBSCRIBE, vec![]));
+        // the daemon hangs up: nothing to give back
+        let (c, mut d) = FakeDaemon::pair().unwrap();
+        d.close().unwrap();
+        let Err(e) = c.subscribe() else { panic!("subscribed") };
+        let (e, client) = e.into_parts();
+        assert!(e.is_closed() && client.is_none(), "{e:?}");
+    }
+
     #[test]
     fn close_is_closed() {
         let (mut c, mut d) = FakeDaemon::pair().unwrap();

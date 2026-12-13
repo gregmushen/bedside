@@ -98,7 +98,10 @@ answers and events share one connection. `Info::serves_events()` says
 whether the daemon has events (its info's `caps`); a daemon from before
 events refuses the subscribe with `Server` `Corrupt`, so a client asks
 first and polls otherwise. `subscribe()` works with every protocol-4
-daemon.
+daemon. A refused subscribe hands the client back: the error is a
+`SubscribeError`, whose `into_client()` returns the `Client` on the same
+connection when the daemon answered `E` (over SSH, no new session to
+subscribe again without events); it converts into its `ConnError` for `?`.
 
 ```rust,no_run
 use bedside_client::{Client, EventKind};

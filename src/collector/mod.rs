@@ -352,7 +352,7 @@ pub fn pull_host(opts: &Opts, t: &Target, stop: fn() -> bool) -> Result<Pulled, 
     }
     let reported = copy::kv(&info, "host").unwrap_or("").to_string();
     let interval = copy::kv(&info, "interval").and_then(|v| v.parse::<f64>().ok()).map_or(1, |v| v.clamp(1.0, 3600.0) as i64);
-    let mut sub = c.subscribe().map_err(|e| why(&e))?;
+    let mut sub = c.subscribe().map_err(|e| why(&ConnError::from(e)))?;
     // the host's clock, not ours: a bucket is complete when its time has
     // passed there
     let host_now = sub.latest_or_wait(Some(Duration::from_secs(2 * interval as u64 + 5))).map_err(|e| why(&e))?.time();

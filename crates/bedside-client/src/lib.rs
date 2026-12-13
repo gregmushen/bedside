@@ -750,7 +750,10 @@ impl Client {
     /// waits long enough for a daemon that samples less often than the
     /// timeout. (With the usual interval of a second, that changes
     /// nothing.)
-    pub fn subscribe(self) -> Result<Subscription, ConnError> {
+    ///
+    /// The client is given back when the daemon refuses the subscribe:
+    /// see [`SubscribeError`].
+    pub fn subscribe(self) -> Result<Subscription, SubscribeError> {
         self.subscribe_with(proto::Subscribe::default())
     }
 
@@ -768,7 +771,26 @@ impl Client {
     /// comes without its command line. Daemons whose info lists events
     /// ([`Info::serves_events`]) serve it; a daemon from before events
     /// (protocol 4 without them) refuses it: `Server` `Corrupt`, and a
-    /// client polls instead.
+    /// client polls instead. The refusal gives the client back
+    /// ([`SubscribeError::into_client`]), on the same connection: over SSH
+    /// no new session is needed to subscribe without events.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// let c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// let live = match c.subscribe_events() {
+    ///     Ok(s) => s,
+    ///     // refused: subscribe without events on the same connection,
+    ///     // and poll for what changed
+    ///     Err(e) => match e.into_parts() {
+    ///         (_, Some(c)) => c.subscribe()?,
+    ///         (e, None) => return Err(e),
+    ///     },
+    /// };
+    /// # let _ = live;
+    /// # Ok(())
+    /// # }
+    /// ```
     ///
     /// ```no_run
     /// # fn main() -> Result<(), bedside_client::ConnError> {
@@ -785,18 +807,26 @@ impl Client {
     /// }
     /// # }
     /// ```
-    pub fn subscribe_events(self) -> Result<Subscription, ConnError> {
+    pub fn subscribe_events(self) -> Result<Subscription, SubscribeError> {
         self.subscribe_with(proto::Subscribe::new(proto::SUBSCRIBE_EVENTS))
     }
 
     /// Subscribe with the request `sub` ([`Client::subscribe`],
-    /// [`Client::subscribe_events`]).
-    pub fn subscribe_with(mut self, sub: proto::Subscribe) -> Result<Subscription, ConnError> {
+    /// [`Client::subscribe_events`]). When the daemon refuses it (an `E`
+    /// answer), the error gives the client back ([`SubscribeError`]).
+    pub fn subscribe_with(mut self, sub: proto::Subscribe) -> Result<Subscription, SubscribeError> {
         let mut b = Vec::with_capacity(6);
         sub.frame(&mut b);
-        self.conn.send_req(&b)?;
+        if let Err(e) = self.conn.send_req(&b) {
+            return Err(SubscribeError::lost(e.into()));
+        }
         // late answers of requests that timed out are skipped on the way
-        let (_, p) = self.pend.await_answer(&mut self.conn, &[], self.timeout, true)?;
+        let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, true) {
+            Ok((_, p)) => p,
+            // the daemon answered E: the connection stays as it was
+            Err(e @ ConnError::Server(_)) => return Err(SubscribeError { error: e, client: Some(Box::new(self)) }),
+            Err(e) => return Err(SubscribeError::lost(e)),
+        };
         let timeout = match (self.timeout, self.interval) {
             (Some(t), Some(i)) => Some(t.max(two_intervals(i))),
             (t, _) => t,
@@ -812,7 +842,7 @@ impl Client {
             interval: self.interval,
             events: VecDeque::new(),
         };
-        s.set_directory()?;
+        s.set_directory().map_err(SubscribeError::lost)?;
         Ok(s)
     }
 
@@ -825,6 +855,93 @@ impl Client {
     /// answers of requests that timed out are no longer skipped).
     pub fn into_conn(self) -> Conn {
         self.conn
+    }
+}
+
+/// A subscribe that failed ([`Client::subscribe`],
+/// [`Client::subscribe_events`], [`Client::subscribe_with`]): the error,
+/// and the client when the connection is still usable.
+///
+/// A subscribe takes the [`Client`] (the [`Subscription`] owns its
+/// connection from then on). When the daemon refuses it with an `E`
+/// answer ([`ConnError::Server`], such as `Corrupt` from a daemon without
+/// events), the connection is as it was before the subscribe, and
+/// [`SubscribeError::into_client`] gives the client back to use, or to
+/// subscribe again another way, without connecting again (over SSH, a new
+/// session). Any other failure (I/O, a timeout, the connection closing, a
+/// malformed directory) leaves no usable connection, and no client.
+///
+/// It converts into its [`ConnError`] (`?` in a function that returns
+/// `Result<_, ConnError>`), and displays as that error.
+///
+/// ```
+/// use bedside_client::testing::FakeDaemon;
+/// use bedside_client::{ConnError, ServerError};
+///
+/// let (client, mut daemon) = FakeDaemon::pair().unwrap();
+/// // a daemon from before events refuses the flag; then subscribes plainly
+/// daemon.error(bedside_client::proto::err::CORRUPT).unwrap();
+/// daemon.directory(&[("cpu", 10)]).unwrap();
+/// let Err(refused) = client.subscribe_events() else { panic!("subscribed") };
+/// assert!(matches!(refused.error(), ConnError::Server(ServerError::Corrupt)));
+/// let live = refused.into_client().unwrap().subscribe().unwrap();
+/// assert_eq!(live.directory().series.len(), 1);
+/// ```
+pub struct SubscribeError {
+    error: ConnError,
+    client: Option<Box<Client>>,
+}
+
+impl SubscribeError {
+    /// A failure that took the connection with it.
+    fn lost(error: ConnError) -> SubscribeError {
+        SubscribeError { error, client: None }
+    }
+
+    /// Why the subscribe failed.
+    pub fn error(&self) -> &ConnError {
+        &self.error
+    }
+
+    /// Whether the client comes back ([`SubscribeError::into_client`]):
+    /// the daemon refused the subscribe, and the connection is usable.
+    pub fn has_client(&self) -> bool {
+        self.client.is_some()
+    }
+
+    /// The client, when the daemon refused the subscribe; None when the
+    /// connection was lost.
+    pub fn into_client(self) -> Option<Client> {
+        self.client.map(|c| *c)
+    }
+
+    /// The error and the client (as [`SubscribeError::into_client`]).
+    pub fn into_parts(self) -> (ConnError, Option<Client>) {
+        (self.error, self.client.map(|c| *c))
+    }
+}
+
+impl From<SubscribeError> for ConnError {
+    fn from(e: SubscribeError) -> ConnError {
+        e.error
+    }
+}
+
+impl std::fmt::Debug for SubscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubscribeError").field("error", &self.error).field("client", &self.client.is_some()).finish()
+    }
+}
+
+impl std::fmt::Display for SubscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for SubscribeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.error.source()
     }
 }
 

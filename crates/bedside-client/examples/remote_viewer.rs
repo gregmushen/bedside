@@ -58,7 +58,7 @@ fn main() {
 
     // a sample comes every interval: a host silent for two intervals and a
     // second (Subscription::sample_wait) is gone
-    let mut live = client.subscribe().unwrap_or_else(|e| fail(&addr, e));
+    let mut live = client.subscribe().unwrap_or_else(|e| fail(&addr, e.into()));
     let silent = live.sample_wait();
     let mut shown = 0;
     let tick = Duration::from_secs(1);
