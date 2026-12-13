@@ -927,6 +927,7 @@ impl Client {
 /// `Result<_, ConnError>`), and displays as that error.
 ///
 /// ```
+/// # #[cfg(feature = "testing")] {
 /// use bedside_client::testing::FakeDaemon;
 /// use bedside_client::{ConnError, ServerError};
 ///
@@ -938,6 +939,7 @@ impl Client {
 /// assert!(matches!(refused.error(), ConnError::Server(ServerError::Corrupt)));
 /// let live = refused.into_client().unwrap().subscribe().unwrap();
 /// assert_eq!(live.directory().series.len(), 1);
+/// # }
 /// ```
 pub struct SubscribeError {
     error: ConnError,
