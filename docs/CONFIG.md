@@ -143,7 +143,7 @@ agent_details = "auto"        # agent session ids, repos, paths and titles: the 
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
-| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert); the others get kinds, models and totals. See the table below |
+| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert), and the agent-coord agent and repository of each job (the jobs view and finished-job alerts; the job's label is always sent); the others get kinds, models and totals. See the table below |
 
 Who gets the details under each value of `proc_args`, `proc_env` and
 `agent_details` (each is set on its own). A local client is one of the

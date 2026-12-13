@@ -412,7 +412,10 @@ A waiting session's message names its place and title ("claude session
 in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
 client that `[api] agent_details` keeps the details from (as for `g`,
 below) the subject is `agents.<kind>` and the message "claude session
-waiting for input for 2m".
+waiting for input for 2m". A finished job's message ends with the
+agent-coord agent that held it ("job train finished after 1h (L7); it
+used the GPU; leased by wt-3"); such a client gets the message without
+"; leased by …" (the label stays).
 
 ```
 t=1797069060
@@ -776,6 +779,11 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 `"spark"`: the last 60 `cpu` readings (cores, oldest first, `null` = none).
 A numeric field the host cannot measure is `null` (macOS: the pressure and
 GPU fields); clients treat it as unavailable ("n/a"), not as an error.
+
+A job's agent-coord agent (`as`) and repository (`repo`), in `live` and
+`done` alike, are agent details: a client that `[api] agent_details`
+keeps them from (as for `g`, below) gets both empty. The `label` is
+always sent.
 
 ### `G` object (coding agents)
 

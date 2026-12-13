@@ -365,9 +365,9 @@ impl Daemon<'_> {
                     Some(j) => {
                         let links = crate::links::agents_for_jobs(self.agents.as_mut(), j, sys::now(), details);
                         if groups {
-                            j.write_groups_json(s, since, &links);
+                            j.write_groups_json(s, since, &links, details);
                         } else {
-                            j.write_json_with_agents(s, since, &links);
+                            j.write_json_with_agents(s, since, &links, details);
                         }
                     }
                     None => s.push_str("{\"live\":[],\"done\":[]}"),

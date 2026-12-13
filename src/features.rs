@@ -412,10 +412,10 @@ mod off {
         pub fn stop_ended(&mut self) {
             match *self {}
         }
-        pub fn write_json_with_agents(&self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink]) {
+        pub fn write_json_with_agents(&self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink], _details: bool) {
             match *self {}
         }
-        pub fn write_groups_json(&mut self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink]) {
+        pub fn write_groups_json(&mut self, _out: &mut String, _since: i64, _agents: &[crate::links::AgentLink], _details: bool) {
             match *self {}
         }
         pub fn series(&self, _key: &str) -> crate::store::QueryResult {
