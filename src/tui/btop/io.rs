@@ -177,6 +177,13 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
             && let Cow::Owned(m) = crate::tui::masked(cx.privacy, 2, "disk", ei + 1, &e.label)
         {
             e.label = Cow::Owned(m);
+        } else if e.kind == DiskKind::Fs
+            && cx.privacy == 1
+            && let Some(mount) = st.info.get2("fs.", &e.label)
+            && let Cow::Owned(m) = cx.anon.mount(cx.privacy, mount)
+        {
+            // mounted in a home directory: its name can name the work
+            e.label = Cow::Owned(m);
         }
         let g = in_.sub(0, y, in_.r.w, e.rows(mode));
         y += e.rows(mode);

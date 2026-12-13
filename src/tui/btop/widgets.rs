@@ -63,8 +63,11 @@ pub(crate) struct Ctx<'a> {
     /// the content gets the full edge-to-edge width and one more row per box.
     pub bare: bool,
     /// Screenshot privacy (`State::privacy`): 1 hides host names and
-    /// addresses, 2 also hardware and OS identity.
+    /// addresses, and work (jobs, agents, repositories, sessions) as
+    /// "job 3" and the like; 2 also hardware and OS identity.
     pub privacy: u8,
+    /// the numbers of those labels, kept while the TUI runs
+    pub anon: &'a crate::tui::anon::Anon,
 }
 
 pub const BARE_BELOW: usize = 64;
@@ -72,12 +75,30 @@ pub const BARE_BELOW: usize = 64;
 impl Ctx<'static> {
     /// btop's default palette and options, not bare (tests).
     #[cfg(test)]
-    pub const DEFAULT: Ctx<'static> = Ctx { th: &btheme::DEFAULT_THEME, o: &btheme::Opts::DEFAULT, bare: false, privacy: 0 };
+    pub const DEFAULT: Ctx<'static> = Ctx { th: &btheme::DEFAULT_THEME, o: &btheme::Opts::DEFAULT, bare: false, privacy: 0, anon: &crate::tui::anon::SHARED };
 }
 
 impl<'a> Ctx<'a> {
-    pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts, privacy: u8) -> Self {
-        Ctx { th, o, bare: false, privacy }
+    pub fn new(th: &'a btheme::Theme, o: &'a btheme::Opts, privacy: u8, anon: &'a crate::tui::anon::Anon) -> Self {
+        Ctx { th, o, bare: false, privacy, anon }
+    }
+
+    /// `real` (a job label, agent, repository or session), or its label at
+    /// privacy 1 and above ("job 3").
+    pub fn work<'s>(&self, k: crate::tui::anon::Kind, real: &'s str) -> std::borrow::Cow<'s, str> {
+        self.anon.work(self.privacy, k, real)
+    }
+
+    /// A program's name as this privacy level shows it (`args`: its
+    /// command line, which says where it was started from).
+    pub fn program<'s>(&self, name: &'s str, args: &str) -> std::borrow::Cow<'s, str> {
+        self.anon.program(self.privacy, name, args)
+    }
+
+    /// A message with the paths in home directories hidden at privacy 1
+    /// and above.
+    pub fn scrub<'s>(&self, text: &'s str) -> std::borrow::Cow<'s, str> {
+        self.anon.scrub(self.privacy, text)
     }
 
     /// A region of the screen to draw in with this context.

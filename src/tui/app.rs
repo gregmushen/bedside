@@ -147,7 +147,7 @@ impl App<'_> {
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.agents.maybe_request(cn, self.st.look.opts(), self.st.privacy);
+                self.st.agents.maybe_request(cn, self.st.look.opts());
             }
             if !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
@@ -172,7 +172,7 @@ impl App<'_> {
             let mut timeout: i32 = 1000;
             let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
-                f.set_sub(sub, self.st.look.opts(), self.st.privacy);
+                f.set_sub(sub, self.st.look.opts());
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -319,9 +319,9 @@ impl App<'_> {
     /// asked for any.
     fn gather_fleet_shown(st: &mut State) -> bool {
         let sub = st.fleet_sub();
-        let (o, privacy) = (*st.look.opts(), st.privacy);
+        let o = *st.look.opts();
         let Some(f) = st.fleet.as_mut() else { return false };
-        f.gather_sub(sub, 3000, &o, privacy);
+        f.gather_sub(sub, 3000, &o);
         true
     }
 
@@ -337,7 +337,7 @@ impl App<'_> {
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
                 if sub != fleet::Sub::Cards {
-                    f.gather_sub(sub, 3000, st.look.opts(), st.privacy);
+                    f.gather_sub(sub, 3000, st.look.opts());
                 }
             }
             let added = st.fleet.as_mut().map(|f| f.take_added()).unwrap_or_default();
@@ -360,7 +360,7 @@ impl App<'_> {
                         st.jobs.maybe_request(cn, st.info.get("jobs") == Some("1"), st.look.opts().job_days);
                     }
                     if st.show_agents {
-                        st.agents.maybe_request(cn, st.look.opts(), st.privacy);
+                        st.agents.maybe_request(cn, st.look.opts());
                     }
                     st.alerts.maybe_request(cn, &st.info);
                     let gone = matches!(cn.fill(proto::ms(200)), Ok(Fill::Eof) | Err(_));

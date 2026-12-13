@@ -181,7 +181,8 @@ fn draw_banner(s: &mut Screen, rg: Reg, bg: Ink, small: bool, build: &Build) {
     }
     let n = rg.text(s, x, y, &ver, rg.cx.gtext());
     rg.text(s, x + n, y, mark, rg.cx.hi_st());
-    if let Some(l) = build.label() {
+    // the branch can name the work: not at privacy 1 and above
+    if let Some(l) = build.label().filter(|_| rg.cx.privacy == 0) {
         let dim = Style { dim: true, ..rg.cx.gtext() };
         let fit = |w: usize| if ulen(l) > w { format!("{}…", cut(l, w - 1)) } else { l.to_string() };
         if small {

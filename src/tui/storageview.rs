@@ -315,7 +315,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         (None, None) => {
             in_.text(s, 1, 0, super::cut("this host's daemon does not report storage use", w - 1), cx.gtext());
             if !v.msg.is_empty() {
-                in_.text(s, 1, 1, super::cut(&v.msg, w - 1), cx.gtext());
+                in_.text(s, 1, 1, super::cut(&cx.scrub(&v.msg), w - 1), cx.gtext());
             }
             close(s, hits, h - 1);
             return;
@@ -533,7 +533,8 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
         let (l, st) = if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
             (m, cx.warn_st())
         } else {
-            let on = input.fs.as_ref().map_or(String::new(), |f| format!(" for {}", f.mount));
+            // a filesystem mounted in a home directory: "fs 1" at privacy
+            let on = input.fs.as_ref().map_or(String::new(), |f| format!(" for {}", cx.anon.mount(cx.privacy, &f.mount)));
             let r = budget::fmt_size(rec.bytes());
             let why = match ch.total {
                 Total::Auto if rec.auto_capped() => format!("auto caps at {} ({r} recommended{on})", budget::fmt_size(sp::AUTO_CAP)),
@@ -583,7 +584,7 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
     if edit {
         if msg_line {
             let (l, st) = if !v.msg.is_empty() {
-                (v.msg.clone(), cx.warn_st())
+                (cx.scrub(&v.msg).into_owned(), cx.warn_st())
             } else if v.dirty() {
                 ("unsaved: Enter shows what changes before anything is written".to_string(), cx.gtext())
             } else if v.row == 0 {
@@ -616,7 +617,8 @@ pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, fig
             hits.add(in_.r.x + x0, in_.r.y + keys_y, x - x0, 1, a);
         }
     } else {
-        let why = if v.msg.is_empty() { "read-only over TCP" } else { v.msg.as_str() };
+        let msg = cx.scrub(&v.msg);
+        let why = if v.msg.is_empty() { "read-only over TCP" } else { &msg };
         let line = format!("{why} · on that host: bedside storage --target auto");
         if msg_line {
             in_.text(s, 1, msg_y, super::cut(&line, w - 1), cx.gtext());

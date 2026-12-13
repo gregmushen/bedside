@@ -5,6 +5,7 @@
 //! the list. In the fleet view (`f`, then `j`) it
 //! lists every host's jobs at once, each tagged with its host and priced at
 //! its host's price per kWh.
+use super::anon::Kind;
 use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
 use super::{BLOCKS, ListScroll, SBuf, more_tag, pct_color, sf, ulen, watts_str};
@@ -93,8 +94,10 @@ impl Row {
         r
     }
 
-    fn name(&self) -> &str {
-        if self.label.is_empty() { &self.lease } else { &self.label }
+    /// The label, or the lease without one: "job 3" at privacy 1 and
+    /// above (a lease is a number: it stays).
+    fn name(&self, cx: &Ctx) -> std::borrow::Cow<'_, str> {
+        if self.label.is_empty() { std::borrow::Cow::Borrowed(&self.lease) } else { cx.work(Kind::Job, &self.label) }
     }
 
     fn same_job(&self, o: &Row) -> bool {
@@ -499,17 +502,19 @@ impl View {
                 break;
             }
             shown += 1;
-            s.text(0, y, r.name(), Style::BOLD, name_w);
+            s.text(0, y, &r.name(cx), Style::BOLD, name_w);
             let mut x = name_w + 1;
             if !r.host.is_empty() {
                 x += s.text(x, y, &super::fmt_cut(64, format_args!("{} ", r.host)), Style::fg(Color::Cyan), w.saturating_sub(x));
             }
-            x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
+            x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", cx.work(Kind::Agent, &r.who), r.lease)), Style::DIM, w.saturating_sub(x));
             if !r.agent_kind.is_empty() && x + 4 < w {
-                let tag = if !r.agent_session.is_empty() && cx.privacy == 0 {
+                let tag = if r.agent_session.is_empty() {
+                    sf!(48, " · {}", r.agent_kind)
+                } else if cx.privacy == 0 {
                     sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
                 } else {
-                    sf!(48, " · {}", r.agent_kind)
+                    sf!(48, " · {} {}", r.agent_kind, cx.work(Kind::Session, &r.agent_session))
                 };
                 s.text(x, y, &tag, Style::fg(Color::Cyan), w.saturating_sub(x));
             }
@@ -571,7 +576,7 @@ impl View {
                 break;
             }
             shown += 1;
-            s.text(0, y, r.name(), Style::PLAIN, name_w);
+            s.text(0, y, &r.name(cx), Style::PLAIN, name_w);
             let tm = sys::local_tm(r.end as i64);
             let host = if r.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&r.host, 16)) };
             let line = sf!(
@@ -643,7 +648,8 @@ impl View {
                 break;
             }
             *shown += 1;
-            s.text(0, *y, if g.label.is_empty() { "-" } else { &g.label }, Style::PLAIN, name_w);
+            let name = if g.label.is_empty() { std::borrow::Cow::Borrowed("-") } else { cx.work(Kind::Job, &g.label) };
+            s.text(0, *y, &name, Style::PLAIN, name_w);
             let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
             let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, cx.human(g.vram_peak, "")) } else { sf!(48, "") };
             let cost = match g.price.or(price) {
