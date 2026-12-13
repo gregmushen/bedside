@@ -345,7 +345,7 @@ served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
 A daemon with `storage_cfg=1` in its info (built with
 storage) answers two requests for a planner of `[retention]` and
 `[budget]`, such as the TUI's storage page and `bedside storage`
-(docs/STORAGE.md, "One total per machine"). Both are served on the local
+(docs/STORAGE.md, "One disk limit per machine"). Both are served on the local
 socket or pipe only (`bedside connect --stdio` over ssh counts as local):
 they reveal the host's paths and files and change what it deletes, so a TCP
 client gets `E` `LocalOnly`, authenticated or not. bedside-proto's
@@ -363,9 +363,10 @@ ignored and later versions may append fields:
 | `fs.mount` | `/` | mount point of the filesystem holding the data directory (absent when unknown) |
 | `fs.size`, `fs.free` | `1999...`, `1200...` | its size, and the bytes free to the daemon's user |
 | `store.<c>`, `store.total` | `store.raw=9646899,2306867,2592000,52428800,102` | as in the info (below) |
-| `auto` | `auto=raw,1m` | the budgets a planner owns: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand |
+| `auto` | `auto=raw,1m` | the budgets not set by hand: `[budget]` lines whose comment ends with `# auto`, and categories with no line; a line without it (`"off"` included) was set by hand. Under `total = "auto"` the planner owns them; under a size they are applied as written and the mark only says the user did not set them (docs/STORAGE.md, "What the config file says") |
 | `auto.retention` | `auto.retention=1m,15m,jobs` | the retentions a planner owns, the same way (`[retention]` lines) |
 | `auto.total` | `auto.total=1` | `[budget] total` is `"auto"` or absent: the `store.total` budget is the daemon's recommendation for its machine |
+| `interval_ms` | `interval_ms=2000` | milliseconds between raw samples (the page names the raw row "every 2 s"); absent from older daemons |
 | `file` | `file=raw,1800000000,1800003600,123456,0` | one file a budget counts: category, start and end of its span (Unix seconds), bytes, and `1` when no budget deletes it (the newest of its kind, or the current one); one line per file, oldest first |
 
 `u` carries text lines, each optional:

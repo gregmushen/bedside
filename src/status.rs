@@ -145,11 +145,14 @@ pub fn reload(cfg: &Config) -> io::Result<()> {
 /// `bedside storage [--target SIZE|auto|off] [--dry-run]`: the storage
 /// planner of the TUI's storage page for this machine (crate::storageplan).
 /// Without `--target` it shows the settings in use and the recommended
-/// total; with it, the total becomes that ("auto": the recommendation
-/// capped at 256M, re-evaluated by the daemon), and the planner's rows are planned for it
-/// (rows set by hand stay as they are). The local daemon applies them (`u`, or the file
-/// written here and `l` for a daemon without `storage_cfg=1`); with no
-/// daemon running the config file is written for its next start.
+/// disk limit; with it, the limit becomes that, as a limit edit on the
+/// page does: "auto" gives the limit and every row back to the planner
+/// (the recommendation capped at 256M, re-evaluated by the daemon); a
+/// size scales every row's size by the same ratio (within each row's
+/// minimum and ceiling); "off" keeps the rows. The local daemon applies
+/// them (`u`, or the file written here and `l` for a daemon without
+/// `storage_cfg=1`); with no daemon running the config file is written
+/// for its next start.
 #[cfg(feature = "storage")]
 pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Result<()> {
     use crate::storageplan::{self as sp, Choice, Input, Total};
@@ -180,13 +183,16 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         daemon = Some((cn, serves));
     }
     let file_st = || crate::config::load_storage(&cfg.config_path);
-    let input = match input {
+    let mut input = match input {
         Some(i) => i,
         None => {
             let (st, marks) = file_st()?;
             sp::resolve(&cfg.data_dir, &cfg.config_path, &st, marks, now).0
         }
     };
+    if input.raw_every <= 0.0 {
+        input.raw_every = sp::raw_every(cfg);
+    }
     let rec = sp::recommend(&input);
     let total = match target {
         None => None,
@@ -197,13 +203,21 @@ pub fn storage_cmd(cfg: &Config, target: Option<&str>, dry_run: bool) -> io::Res
         }),
     };
     let base = Choice::current(&input);
-    let choice = total.map(|t| Choice { total: t, ..base });
+    let mut edge = None;
+    let choice = total.map(|t| {
+        let mut c = base;
+        edge = c.set_limit(&input, t);
+        c
+    });
     let mut o = storage_report(&input, &base, choice.as_ref());
+    if let Some(m) = edge {
+        let _ = writeln!(o, "{m}");
+    }
     if total.is_none() {
         let _ = writeln!(
             o,
             "
-bedside storage --target auto|SIZE|off sets the total; auto is the recommendation capped at {} (here {}), followed as the disk and growth change (--dry-run first shows what it does)",
+bedside storage --target auto|SIZE|off sets the disk limit: a size scales every row by the same ratio; auto is the recommendation capped at {} (here {}), followed as the disk and growth change (--dry-run first shows what it does)",
             budget::fmt_size(sp::AUTO_CAP),
             budget::fmt_size(rec.auto_bytes())
         );
@@ -223,7 +237,8 @@ dry run: nothing written
         });
         return print(&o);
     }
-    let (st, auto) = sp::plan(&input, &choice).storage(&choice);
+    let p = sp::plan(&input, &choice);
+    let (st, auto) = p.storage(&choice);
     match daemon {
         Some((mut cn, true)) => {
             let mut b = Vec::new();
@@ -233,8 +248,8 @@ dry run: nothing written
             let _ = writeln!(
                 o,
                 "
-set {}: {}",
-                sp::plan(&input, &choice).total_text(&choice),
+set disk limit {}: {}",
+                p.total_text(&choice, &sp::tier_names(&input)),
                 String::from_utf8_lossy(&m)
             );
         }
@@ -273,10 +288,11 @@ wrote {}",
     print(&o)
 }
 
-/// The plan as text: where the data is, the recommendation, the total and
-/// each row (budget, retention, the history it leaves, what goes at once).
+/// The plan as text: where the data is, the recommendation, the disk
+/// limit and each row (how far back it goes, what it uses, whose it is,
+/// what goes at once), in the storage page's words.
 #[cfg(feature = "storage")]
-fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: Option<&crate::storageplan::Choice>) -> String {
+pub(crate) fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::Choice, ch: Option<&crate::storageplan::Choice>) -> String {
     use crate::storageplan as sp;
     let mut o = String::new();
     let h = crate::textfmt::human_bytes;
@@ -295,47 +311,28 @@ fn storage_report(input: &crate::storageplan::Input, base: &crate::storageplan::
     let old = sp::plan_now(input);
     let p = ch.map_or(old, |c| sp::plan(input, c));
     let ch = ch.unwrap_or(base);
-    let (was, now) = (sp::current_total_text(input), p.total_text(ch));
-    if !sp::total_changes(input, &p, ch) {
-        let _ = writeln!(o, "total        {now}, projected ~{} (a limit, not reserved)", h(p.steady));
-    } else {
-        let _ = writeln!(o, "total        {was} → {now}, projected ~{} (a limit, not reserved)", h(p.steady));
-    }
+    let names = sp::tier_names(input);
+    let (was, now) = (sp::current_total_text(input), p.total_text(ch, &names));
+    let lim = if sp::total_changes(input, &p, ch) { format!("{was} → {now}") } else { now };
+    let _ = writeln!(o, "disk limit   {lim}, levels off at ~{} (a limit, not reserved)", h(p.steady));
     let del = sp::deletions(input, &p);
-    let _ = writeln!(o, "{:<6} {:>11} {:>12} {:>18} {:>20} {:>12} {:>11}  now", "store", "used", "per day", "budget", "keep", "history", "size");
-    let btxt = |p: &sp::Plan, c: usize| {
-        let r = &p.rows[c];
-        match (r.auto, r.budget) {
-            (false, Some(b)) => budget::fmt_size(b),
-            (false, None) => "off".into(),
-            (true, Some(b)) => format!("auto {}", budget::fmt_size(b)),
-            (true, None) => "auto".into(),
-        }
-    };
+    let _ = writeln!(o, "{:<13} {:>10} {:>11} {:>24} {:>21}  {:<6}now", "detail", "used", "per day", "goes back", "uses", "");
+    let status = |r: &sp::Row| if r.set { "set" } else { "auto" };
     for c in 0..4 {
-        let r = &p.rows[c];
+        let (r, was) = (&p.rows[c], &old.rows[c]);
         let pd = format!("{}{}", if r.estimated { "~" } else { "" }, h(r.rate));
-        let mut b = btxt(&p, c);
-        if btxt(&old, c) != b || old.rows[c].budget != r.budget {
-            b = format!("{} → {b}", btxt(&old, c));
-        }
-        let ktxt = |r: &sp::Row| if r.ret_auto { format!("auto {}", crate::textfmt::fmt_ret(r.retention)) } else { crate::textfmt::fmt_ret(r.retention) };
-        let keep = if ktxt(&old.rows[c]) != ktxt(r) { format!("{} → {}", ktxt(&old.rows[c]), ktxt(r)) } else { ktxt(r) };
-        let hist = if r.days + 0.5 < r.retention as f64 / sp::DAY as f64 {
-            format!("≈ {}", crate::textfmt::fmt_days(r.days))
-        } else {
-            crate::textfmt::fmt_days(r.days)
-        };
+        let arrow = |a: String, b: String| if a == b { b } else { format!("{a} → {b}") };
+        let back = arrow(sp::goes_back_text(was.days), sp::goes_back_text(r.days));
+        let uses = arrow(sp::uses_text(was.proj), sp::uses_text(r.proj));
+        let st = arrow(status(was).into(), status(r).into());
         let gone = del.map(|d| sp::deleted_line(&d[c], input.now)).unwrap_or_default();
-        let size = format!("~{}", h(r.proj));
-        let line =
-            format!("{:<6} {:>11} {:>12} {:>18} {:>20} {:>12} {:>11}  {gone}", budget::NAMES[c], h(input.usage[c].bytes as f64), pd, b, keep, hist, size);
+        let line = format!("{:<13} {:>10} {:>11} {back:>24} {uses:>21}  {st:<6}{gone}", names[c], h(input.usage[c].bytes as f64), pd);
         let _ = writeln!(o, "{}", line.trim_end());
     }
-    if let Some(m) = p.below_minimum() {
+    if let Some(m) = p.below_minimum().or_else(|| p.over_limit()) {
         let _ = writeln!(o, "{m}");
     }
-    o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the budgets\n");
+    o.push_str("agents/, jobs/live.state and the open hour (the WAL) are outside the limit\n");
     o
 }
 
@@ -362,33 +359,37 @@ fn storage(o: &mut String, cfg: &Config, now: i64, daemon_info: Option<&str>) {
     }
     let limit = match st.budgets.total {
         Some(t) if auto.total => {
-            format!("{} for all history (auto: what this machine's disk and growth suggest, at most 256M; a limit, not reserved)", budget::fmt_size(t))
+            format!("{} ★auto for all history (what this machine's disk and growth suggest, at most 256M; a limit, not reserved)", budget::fmt_size(t))
         }
         Some(t) => format!("{} for all history ([budget] total; a limit, not reserved)", budget::fmt_size(t)),
-        None => "none ([budget] total = \"off\")".to_string(),
+        None => "no limit ([budget] total = \"off\")".to_string(),
     };
-    let _ = writeln!(o, "limit      {limit}");
+    let _ = writeln!(o, "disk limit {limit}");
     let mut tiers = cfg.tiers;
     for (t, ret) in [&mut tiers.raw, &mut tiers.m1, &mut tiers.m15].into_iter().zip(st.retention) {
         t.retention = ret;
     }
     let u = budget::usage(&cfg.data_dir, &tiers, st.retention[3], &st.budgets, now);
-    storage_table(o, &u, &auto.retention);
+    // whose each row is, in the storage page's words
+    let set: [bool; 4] = crate::storageplan::Choice::configured(&st, auto).set;
+    let every = get("interval").and_then(|v| v.trim().parse::<f64>().ok()).filter(|&v| v > 0.0).unwrap_or_else(|| crate::storageplan::raw_every(cfg));
+    let names = crate::storageplan::names_every(every);
+    storage_table(o, &u, &names, &set);
 }
 
-fn storage_table(o: &mut String, u: &[budget::Usage; 5], auto: &[bool; 4]) {
-    let _ = writeln!(o, "{:<6} {:>6} {:>11} {:>12} {:>17}  retention", "store", "files", "size", "per day", "oldest");
+fn storage_table(o: &mut String, u: &[budget::Usage; 5], names: &[String; 4], set: &[bool; 4]) {
+    let _ = writeln!(o, "{:<13} {:>6} {:>11} {:>12} {:>17}  goes back", "detail", "files", "size", "per day", "oldest");
     for (i, x) in u[..4].iter().enumerate() {
         let _ = writeln!(
             o,
-            "{:<6} {:>6} {:>11} {:>12} {:>17}  {}d{}",
-            budget::NAMES[i],
+            "{:<13} {:>6} {:>11} {:>12} {:>17}  {}d {}",
+            names[i],
             x.files,
             crate::textfmt::human_bytes(x.bytes as f64),
             x.per_day.map_or("-".into(), crate::textfmt::human_bytes),
             if x.files > 0 { sys::fmt_local(x.oldest) } else { "-".into() },
             x.retention.div_euclid(86400),
-            if auto[i] { " (auto)" } else { "" }
+            if set[i] { "set" } else { "auto" }
         );
     }
     let st = budget::total_steady(u);
@@ -641,11 +642,12 @@ mod tests {
         let total =
             budget::Usage { files: 77, bytes: (10 << 20) + 4096, oldest: 0, per_day: Some(2.0 * 1048576.0 + 1024.0), retention: 0, budget: Some(1 << 30) };
         let mut o = String::new();
-        storage_table(&mut o, &[raw, m1, m1, jobs, total], &[false, true, true, false]);
+        let names = ["every 2 s", "every minute", "every 15 min", "jobs"].map(String::from);
+        storage_table(&mut o, &[raw, m1, m1, jobs, total], &names, &[true, false, false, true]);
         let lines: Vec<&str> = o.lines().collect();
-        assert_eq!(lines[0], "store   files        size      per day            oldest  retention");
-        assert!(lines[1].starts_with("raw        73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d"), "{}", lines[1]);
-        assert!(lines[2].starts_with("1m          0         0 B            -                 -  730d (auto)"), "{}", lines[2]);
+        assert_eq!(lines[0], "detail         files        size      per day            oldest  goes back");
+        assert!(lines[1].starts_with("every 2 s         73    10.0 MiB      2.0 MiB ") && lines[1].ends_with("  30d set"), "{}", lines[1]);
+        assert!(lines[2].starts_with("every minute       0         0 B            -                 -  730d auto"), "{}", lines[2]);
         assert_eq!(lines[6], "  raw   10.0 MiB, ~2.0 MiB/day, 30 d → ~60.0 MiB steady; budget 50.0 MiB holds ~25 d");
         assert_eq!(lines[7], "  1m    0 B, 2 y retention (no complete files yet); no budget");
         assert_eq!(lines[9], "  jobs  4.0 KiB, ~1.0 KiB/day, 180 d → ~180.0 KiB steady; no budget");
