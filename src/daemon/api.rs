@@ -791,7 +791,7 @@ mod tests {
             proto::changes::encode_request(&mut b, cur);
             let (ty, p) = roundtrip(d, 0, c, &b);
             assert_eq!(ty, resp::CHANGES, "{}", String::from_utf8_lossy(&p));
-            parse(&p)
+            parse(&p).unwrap()
         };
         let first = ask(&mut d, &mut c, &Cursor::NONE);
         assert!(first.full && first.history_from.is_none(), "nothing stored yet: {first:?}");
@@ -1059,7 +1059,7 @@ mod tests {
         proto::changes::encode_request(&mut f, &cursor);
         let (ty, p) = ask(&mut d, &mut c, &mut t, &f);
         assert_eq!(ty, resp::CHANGES);
-        let ch = proto::changes::parse(&p);
+        let ch = proto::changes::parse(&p).unwrap();
         assert!(!ch.full && ch.history_from == Some(t0), "{ch:?}");
         eprintln!("{}", String::from_utf8_lossy(&p));
         for &(i, step) in &steps {
@@ -2018,6 +2018,10 @@ mod tests {
         let mut d = test_daemon(&cfg);
         d.build_info();
         let mut c = attach(&mut d);
+        // the info says it serves both, and it does (events below; `y`: changes_answer_follows_the_stores)
+        let (ty, p) = roundtrip(&mut d, 0, &mut c, &frame(req::INFO, b""));
+        let info = bedside_proto::info::Info::parse(&p);
+        assert!(ty == resp::INFO && info.serves_events() && info.serves_changes(), "{info:?}");
         for bad in [vec![2], vec![1, 0], vec![0x81], vec![0, 0]] {
             let mut b = Vec::new();
             let at = proto::begin(&mut b, req::SUBSCRIBE);

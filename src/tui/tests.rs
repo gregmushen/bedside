@@ -1539,7 +1539,12 @@ fn zooming_asks_once_per_connection_how_far_the_history_goes() {
     // an answer from the daemon is taken
     let mut w = Vec::new();
     let at = proto::begin(&mut w, resp::CHANGES);
-    w.extend_from_slice(b"t=1800000000\nhistory.oldest.raw=1799000000\nhistory.oldest.15m=1790000000\n");
+    let mut ch = proto::changes::Changes::default();
+    ch.t = 1_800_000_000;
+    ch.history_oldest = [Some(1_799_000_000), None, Some(1_790_000_000)];
+    let mut text = String::new();
+    proto::changes::write(&mut text, &ch);
+    w.extend_from_slice(text.as_bytes());
     proto::end(&mut w, at);
     std::io::Write::write_all(&mut b, &w).unwrap();
     let cn = st.conn.as_mut().unwrap();

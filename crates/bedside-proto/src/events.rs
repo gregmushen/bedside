@@ -11,7 +11,7 @@
 //! |------|--------|
 //! | `agent.started`, `agent.working`, `agent.waiting`, `agent.ended` | `id`, `kind`, `state`, `pid`, `model`, `start`, `last`; with details also `details=1`, `session`, `cwd`, `repo`, `worktree`, `branch`, `title` |
 //! | `job.started`, `job.ended` | `lease`, `label`, `unit`, `agent`, `repo` (empty where `[api] agent_details` withholds them), `start`; `end` when ended |
-//! | `listener.opened`, `listener.closed` | `proto`, `addr`, `port`, `pid`, `ppid`, `uid`, `name`; `args` where `[api] proc_args` allows |
+//! | `listener.opened`, `listener.closed` | `proto`, `addr`, `port` (always sent); `pid`, `ppid`, `uid` (each left out when not known), `name`; `args` where `[api] proc_args` allows |
 //! | `alert.fired`, `alert.cleared` | the fields of a `W` line ([`crate::alerts`]) |
 //! | `resync` | `dropped`: events this subscriber lost (its queue overflowed): ask for the state again |
 //!
@@ -264,7 +264,11 @@ fn get<'a>(fields: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
 }
 
 /// Parse one event line; None for a line that is not an event this crate
-/// knows (no `ev`, an unknown name, or fields it needs missing).
+/// knows (no `ev`, an unknown name, or fields it needs missing). A
+/// listener event needs `proto`, `addr` and `port`, which a daemon always
+/// sends (a socket is known by them, from the kernel's tables, also when
+/// its process cannot be read); `pid`, `ppid` and `uid` are each left out
+/// when not known. One without them is not an event of a daemon.
 pub fn parse_line(line: &str) -> Option<EventKind> {
     let line = line.trim_end_matches(['\r', '\n']);
     let fields: Vec<(&str, &str)> = line.split('\t').filter_map(|f| f.split_once('=')).collect();
@@ -432,6 +436,13 @@ mod tests {
         assert!(matches!(&got[0].kind, EventKind::JobStarted(j) if j.lease == "L2" && j.end.is_none()));
         assert_eq!(got[1].kind, EventKind::Resync { dropped: 0 });
         assert!(parse(b"").is_empty());
+        // a listener is known by its protocol, address and port; the
+        // process is optional
+        let l = parse(b"t=1\nev=listener.closed\tproto=udp\taddr=::1\tport=53\tname=\n");
+        assert!(matches!(&l[0].kind, EventKind::ListenerClosed(l) if l.port == 53 && l.pid.is_none() && l.uid.is_none()), "{l:?}");
+        for bad in ["ev=listener.opened\tport=53", "ev=listener.opened\tproto=tcp\tport=53", "ev=listener.opened\tproto=tcp\taddr=x\tport=53"] {
+            assert_eq!(parse_line(bad), None, "{bad}");
+        }
         // without details, nothing of where the session runs
         let mut s = String::new();
         write_line(&mut s, &EventKind::AgentWaiting(agent(false)));

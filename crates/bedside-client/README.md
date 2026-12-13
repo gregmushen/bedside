@@ -91,9 +91,11 @@ stopping to listen, alerts firing and clearing. `Subscription::events()`
 takes those that have arrived without waiting; `next_event(timeout)` waits
 for the next. Samples that arrive meanwhile are held for `next()` and the
 others, and events that arrive during a request are kept, so samples,
-answers and events share one connection. A daemon from before events
-refuses the subscribe with `Server` `Corrupt`; `subscribe()` works with
-every protocol-4 daemon.
+answers and events share one connection. `Info::serves_events()` says
+whether the daemon has events (its info's `caps`); a daemon from before
+events refuses the subscribe with `Server` `Corrupt`, so a client asks
+first and polls otherwise. `subscribe()` works with every protocol-4
+daemon.
 
 ```rust,no_run
 use bedside_client::{Client, EventKind};
@@ -124,6 +126,35 @@ by its `AgentSession::id`, with no `details`, and a listening process
 comes without its command line. A client that stops reading loses its
 oldest events to one `EventKind::Resync` (the daemon keeps at most 1024
 for it, this crate `MAX_EVENTS`); it then asks for the state again.
+
+### Syncing after a reconnect
+
+A client that keeps its own copy of a host's history, agent usage or
+finished jobs asks `Client::changes(&cursor)` (and
+`Subscription::changes`) when it reconnects, with the `Cursor` of its last
+complete sync (`Cursor::NONE`, also `Cursor::default()`, the first time),
+and fetches only what is listed: per store, the time from which what it
+holds may have changed (`Changes::history_start(tier)`,
+`Span::start()`). It replaces what it holds from there on, keeps what is
+older, and stores the answer's new cursor once every fetch arrived.
+`Changes::full` means the cursor was not this daemon's: the starts are the
+oldest times kept, so the same steps re-fetch everything.
+`Info::serves_changes()` says whether the daemon answers it; an answer
+that does not read is `ConnError::Corrupt`.
+
+```rust,no_run
+use bedside_client::{Client, Cursor};
+
+let stored: Option<Cursor> = std::fs::read_to_string("nas.cursor").ok().and_then(|s| s.parse().ok());
+let mut c = Client::open("/run/user/1000/bedside.sock", None)?;
+let ch = c.changes(&stored.unwrap_or_default())?;
+if let Some(from) = ch.history_start(1) {
+    let h = c.history(from - from.rem_euclid(60), ch.t + 60, 60, &["cpu"])?;
+    println!("{} 1m buckets from {from}{}", h.nb, if ch.full { " (everything kept)" } else { "" });
+}
+std::fs::write("nas.cursor", ch.cursor.to_string())?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
 
 `Client::listening()` (and `Subscription::listening()`) lists the host's
 listening TCP and UDP sockets with the process holding each (pid, name,
@@ -233,7 +264,8 @@ stays `Io`). Resolving a TCP host's name is bounded by the timeout too.
   and TCP without auth, and the only dependency is `libc` (Unix).
 - `testing`: `testing::FakeDaemon`, a client connected to a fake daemon
   in the same process (a socket pair) that a test drives frame by frame:
-  `info`, `directory`, `sample`, `history`, `error`, `request` (what the
+  `info`, `directory`, `sample`, `history`, `events` (an `H` frame of
+  typed events), `changes` (a `Y` answer), `error`, `request` (what the
   client sent), or `serve` to answer requests from a thread.
 
 ## Layers
