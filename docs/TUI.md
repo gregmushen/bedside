@@ -300,10 +300,10 @@ footer shows it.
   | agent-coord agents (`as`) and worktrees | `agent 1` … | jobs view, agents view (`repo 2 (agent 1)`) |
   | repositories | `repo 1` … | agents view, fleet agents view |
   | agent sessions: titles and ids | `session 1` … | agents view, the jobs view's agent tag |
-  | programs started from a home directory | `process 1` … (other paths: the program's own name, `python3`) | process box, detail card, fleet cards' busiest program |
+  | programs started from a home directory (by their path or their command line's first word) | `process 1` … (other paths: the program's own name, `python3`) | process box, detail card, fleet cards' busiest program |
   | command lines and arguments, users | not shown | process box, detail card (`python3 (arguments hidden by privacy mode)`) |
   | filesystems mounted in a home directory | `fs 1` … | disks box, storage page |
-  | other paths in a home directory | `path 1` … | status line, storage page messages |
+  | other paths in a home directory (with spaces: up to their closing quote or the end of the clause) | `path 1` … | status line, storage page messages |
   | alerts | `alert 1` with its times and limit | alerts list |
   | the dev build's branch | `development build` | the dev bar, the `?` banner |
 

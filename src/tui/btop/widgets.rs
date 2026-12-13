@@ -89,9 +89,10 @@ impl<'a> Ctx<'a> {
         self.anon.work(self.privacy, k, real)
     }
 
-    /// A program's name as this privacy level shows it.
-    pub fn program<'s>(&self, name: &'s str) -> std::borrow::Cow<'s, str> {
-        self.anon.program(self.privacy, name)
+    /// A program's name as this privacy level shows it (`args`: its
+    /// command line, which says where it was started from).
+    pub fn program<'s>(&self, name: &'s str, args: &str) -> std::borrow::Cow<'s, str> {
+        self.anon.program(self.privacy, name, args)
     }
 
     /// A message with the paths in home directories hidden at privacy 1

@@ -1212,7 +1212,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let thr = if row.threads > 0 { sf!(16, " thr {}", row.threads) } else { sf!(16, "") };
     let ppid = if row.ppid > 0 { sf!(16, " ppid {}", row.ppid) } else { sf!(16, "") };
     let user = if cx.privacy == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
-    let shown = cx.program(&row.name);
+    let shown = cx.program(&row.name, &row.args);
     let name: &str = &shown;
     let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
     g.text(s, 0, 0, cut(&l0, w), cx.title_st());
@@ -1374,7 +1374,7 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRo
         nx += 1;
         avail -= 1;
     }
-    let shown = cx.program(&row.name);
+    let shown = cx.program(&row.name, &row.args);
     let name: &str = if row.name.is_empty() { "?" } else { &shown };
     let nw = ulen(name).min(avail.saturating_sub(1));
     in_.text(s, nx, y, cut(name, nw), if selected { cx.hi_st() } else { PLAIN });

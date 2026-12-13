@@ -1145,9 +1145,11 @@ fn privacy_state(cfg: &Config) -> State<'_> {
     st.dir.vals[n - 1] = 120_000;
     st.tracks.sync(&st.dir.names);
     // programs: one in a home directory, one running a script from one
-    let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=3\nwindow=2.00\n\n");
+    let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=4\nwindow=2.00\n\n");
     pb.push_str("2001\tzquser\t190.5\t1048576\t0\t0\t-\t-\t1.25\t/home/u/zqproj/target/release/zqtool\t/home/u/zqproj/target/release/zqtool --zqarg=1\n");
     pb.push_str("2002\tzquser\t180.5\t1048576\t0\t0\t-\t-\t1.25\tpython3\tpython3 /home/u/zqscript.py --zqarg\n");
+    // Linux names a program by its comm (the file's name alone)
+    pb.push_str("2004\tzquser\t175.5\t1048576\t0\t0\t-\t-\t1.25\tzqcomm\t/home/u/zqproj2/zqcomm --x\n");
     pb.push_str("2003\troot\t170.5\t1048576\t0\t0\t-\t-\t1.25\t/usr/bin/zsh\t/usr/bin/zsh -c cd /home/u/zqrepo\n");
     st.pv.on_procs(pb.as_bytes());
     let now = sys::now();
@@ -1167,7 +1169,7 @@ fn privacy_state(cfg: &Config) -> State<'_> {
         0,
     );
     st.alerts.on_alerts(b"t=1000\nstate=active\trule=zqrule\tsince=700\tmsg=job zqjob-build on /home/u/zqmount\n");
-    st.set_status(format_args!("saved [btop] and [theme] to /home/u/zqcfg/config.toml"));
+    st.set_status(format_args!("saved [btop] and [theme] to /home/u/zqcfg zqb zqc/config.toml; reloaded"));
     let (a, _) = LocalStream::pair().unwrap();
     st.conn = Some(Conn::new(Stream::Local(a)));
     st
@@ -1228,7 +1230,7 @@ fn privacy_shows_no_work_names_in_any_view() {
                 if let Some(i) = st.storage.input.as_mut() {
                     i.fs = Some(crate::storageplan::Fs { mount: "/home/u/zqfs".into(), size: 2 << 40, free: 1 << 40 });
                 }
-                st.storage.msg = "save failed: /home/u/zqcfg/config.toml: denied".into();
+                st.storage.msg = "save failed: '/home/u/zqcfg zqb/config.toml' denied".into();
             }),
             ("help", "zqbranch", |st| st.show_help = true),
         ];

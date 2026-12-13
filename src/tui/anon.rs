@@ -90,16 +90,19 @@ impl Anon {
     }
 
     /// A program's name as shown: at privacy 1 the last part of a path
-    /// ("process N" for a path in a home directory, where the program's own
-    /// name can name the work), at 2 always "process N".
-    pub fn program<'a>(&self, privacy: u8, name: &'a str) -> Cow<'a, str> {
-        match privacy {
-            0 => Cow::Borrowed(name),
-            1 if !name.contains(['/', '\\']) => Cow::Borrowed(name),
-            1 if !in_home(name) => Cow::Borrowed(base(name)),
-            _ if name.is_empty() => Cow::Borrowed(name),
-            _ => Cow::Owned(self.label(Kind::Process, name)),
+    /// ("process N" for a program in a home directory, where its own name
+    /// can name the work), at 2 always "process N". `args` is its command
+    /// line (empty when unknown): Linux names a program by its `comm`, the
+    /// file's name alone, and the command line says where it was started
+    /// from.
+    pub fn program<'a>(&self, privacy: u8, name: &'a str, args: &str) -> Cow<'a, str> {
+        if privacy == 0 || name.is_empty() {
+            return Cow::Borrowed(name);
         }
+        if privacy == 1 && !in_home(name) && !in_home(args) {
+            return Cow::Borrowed(base(name));
+        }
+        Cow::Owned(self.label(Kind::Process, name))
     }
 
     /// A mount point as shown: "fs N" at privacy 1 and above for one in a
@@ -111,31 +114,26 @@ impl Anon {
     /// Free text (status lines, messages) with every path in a home
     /// directory replaced by "path N" at privacy 1 and above.
     pub fn scrub<'a>(&self, privacy: u8, text: &'a str) -> Cow<'a, str> {
-        if privacy == 0 || !HOME_MARKS.iter().any(|m| text.contains(m)) && home().is_none_or(|h| !text.contains(h)) {
+        if privacy == 0 || path_start(text).is_none() {
             return Cow::Borrowed(text);
         }
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
-        while !rest.is_empty() {
-            // the next word, with the blanks before it
-            let start = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
-            out.push_str(&rest[..start]);
-            rest = &rest[start..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let word = &rest[..end];
-            rest = &rest[end..];
-            // where a path in a home directory starts in it ("unix:/home/…",
-            // "'/Users/…'"), up to the punctuation that ends a sentence
-            match path_start(word) {
-                Some(i) => {
-                    let p = word[i..].trim_end_matches(END);
-                    out.push_str(&word[..i]);
-                    out.push_str(&self.label(Kind::Path, p));
-                    out.push_str(&word[i + p.len()..]);
-                }
-                None => out.push_str(word),
-            }
+        while let Some(i) = path_start(rest) {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            // a path can hold spaces: it runs to the quote that opened it,
+            // else to what ends a clause ("; ", ": ", ", ", " (", " · ") or
+            // the end of the text (more hidden rather than less)
+            let len = match rest[..i].chars().next_back() {
+                Some(q @ ('\'' | '"' | '`')) => tail.find(q).unwrap_or(tail.len()),
+                _ => ["; ", ": ", ", ", " (", " · ", " - ", "\n", "\t"].iter().filter_map(|sep| tail.find(sep)).min().unwrap_or(tail.len()),
+            };
+            let p = tail[..len].trim_end_matches(END);
+            out.push_str(&self.label(Kind::Path, p));
+            rest = &tail[p.len()..];
         }
+        out.push_str(rest);
         Cow::Owned(out)
     }
 }
@@ -160,7 +158,7 @@ pub(crate) fn in_home(p: &str) -> bool {
     path_start(p) == Some(0)
 }
 
-/// Where a path in a home directory starts in `word`.
+/// Where the first path in a home directory starts in `word`.
 fn path_start(word: &str) -> Option<usize> {
     let mut best: Option<usize> = None;
     let mut see = |i: usize| best = Some(best.map_or(i, |b| b.min(i)));
@@ -176,12 +174,15 @@ fn path_start(word: &str) -> Option<usize> {
     {
         see(i);
     }
-    // "/root" alone
-    let t = word.trim_end_matches(END);
-    if let Some(i) = t.rfind("/root")
-        && i + 5 == t.len()
-    {
-        see(i);
+    // "/root" alone, at the end of the text or of a clause
+    let mut from = 0;
+    while let Some(k) = word[from..].find("/root") {
+        let i = from + k;
+        if word[i + 5..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-' && c != '.') {
+            see(i);
+            break;
+        }
+        from = i + 5;
     }
     best
 }
@@ -223,13 +224,17 @@ mod tests {
         assert_eq!(a.work(1, Kind::Job, ""), "");
         // programs: a plain name stays at 1; a path keeps its last part,
         // unless it is in a home directory; at 2 every name is a number
-        assert_eq!(a.program(1, "sshd"), "sshd");
-        assert_eq!(a.program(1, "/usr/bin/python3"), "python3");
-        assert_eq!(a.program(1, "/home/u/secret-proj/target/release/tool"), "process 1");
-        assert_eq!(a.program(1, "/Users/u/x/run.sh"), "process 2");
-        assert_eq!(a.program(2, "sshd"), "process 3");
-        assert_eq!(a.program(2, "/home/u/secret-proj/target/release/tool"), "process 1");
-        assert_eq!(a.program(0, "/home/u/secret"), "/home/u/secret");
+        assert_eq!(a.program(1, "sshd", "/usr/sbin/sshd -D"), "sshd");
+        assert_eq!(a.program(1, "/usr/bin/python3", ""), "python3");
+        assert_eq!(a.program(1, "python3", "python3 /home/u/secret.py"), "python3", "a script's path is an argument");
+        assert_eq!(a.program(1, "/home/u/secret-proj/target/release/tool", ""), "process 1");
+        assert_eq!(a.program(1, "/Users/u/x/run.sh", ""), "process 2");
+        // Linux: the name is the file's name alone; the command line says
+        // it was started from a home directory
+        assert_eq!(a.program(1, "secret-tool", "/home/u/secret-proj/secret-tool --x"), "process 3");
+        assert_eq!(a.program(2, "sshd", ""), "process 4");
+        assert_eq!(a.program(2, "/home/u/secret-proj/target/release/tool", ""), "process 1");
+        assert_eq!(a.program(0, "/home/u/secret", ""), "/home/u/secret");
         // mounts in a home directory only
         assert_eq!(a.mount(1, "/"), "/");
         assert_eq!(a.mount(1, "/Volumes/Backup"), "/Volumes/Backup");
@@ -239,7 +244,12 @@ mod tests {
         assert_eq!(a.scrub(1, "saved to /home/u/.config/bedside/config.toml; reloaded"), "saved to path 1; reloaded");
         assert_eq!(a.scrub(1, "no daemon on unix:/Users/u/s.sock (x)"), "no daemon on unix:path 2 (x)");
         assert_eq!(a.scrub(1, "open '/home/u/.config/bedside/config.toml': denied"), "open 'path 1': denied");
-        assert_eq!(a.scrub(1, "C:\\Users\\u\\secret ok"), "path 3 ok");
+        assert_eq!(a.scrub(1, "C:\\Users\\u\\secret, ok"), "path 3, ok");
+        // a path with spaces: hidden whole, to its quote or clause end
+        assert_eq!(a.scrub(1, "saved to /home/u/Client Secret/config.toml; the daemon reloaded it"), "saved to path 4; the daemon reloaded it");
+        assert_eq!(a.scrub(1, "open '/home/u/Client Secret/c.toml' failed"), "open 'path 5' failed");
+        assert_eq!(a.scrub(1, "saved to /home/u/Client Secret/config.toml"), "saved to path 4");
+        assert_eq!(a.scrub(1, "home is /root, ok"), "home is path 6, ok");
         assert_eq!(a.scrub(1, "nothing here /usr/lib"), "nothing here /usr/lib");
         assert_eq!(a.scrub(0, "/home/u/x"), "/home/u/x");
         assert!(in_home("/root/x") && in_home("/root") && !in_home("/rootfs") && !in_home("/usr/home"));

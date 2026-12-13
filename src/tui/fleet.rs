@@ -113,6 +113,9 @@ pub struct FHost {
     h_watts: Hist,
     /// busiest process (daemons with `procs=` in their info), every 5 s
     top_name: String,
+    /// the busiest program was started from a home directory (privacy
+    /// shows it as "process N")
+    top_home: bool,
     top_cpu: Option<f64>,
     top_req_ns: u64,
     /// active alerts (daemons with `alerts=1`), asked for every 10 s
@@ -185,6 +188,7 @@ impl FHost {
             h_ram: Hist::default(),
             h_watts: Hist::default(),
             top_name: String::new(),
+            top_home: false,
             top_cpu: None,
             top_req_ns: 0,
             alerts_active: 0,
@@ -368,6 +372,8 @@ impl FHost {
                 // 32 characters, then at most 32 bytes ending on a character
                 // boundary (a daemon other than ours may send any name)
                 self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
+                // started from a home directory: its name can name the work
+                self.top_home = super::anon::in_home(&r.args) || super::anon::in_home(&r.name);
                 self.top_cpu = r.cpu;
             }
             None => self.top_name.clear(),
@@ -1856,7 +1862,11 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if cx.privacy >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", cx.program(&h.top_name), cpu) });
+        parts.push(if cx.privacy >= 2 {
+            sf!(48, "top {:.0}%", cpu)
+        } else {
+            sf!(48, "top {} {:.0}%", cx.program(&h.top_name, if h.top_home { "~/" } else { "" }), cpu)
+        });
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {
@@ -2444,8 +2454,9 @@ mod tests {
             let h = &mut f.hosts[i];
             let info = format!("{}agents=claude\njobs=1\n", h.info.as_str());
             h.info.set(info.as_bytes());
-            h.top_name = "/home/u/zqproj/target/zqtool".into();
-            h.top_cpu = Some(99.0);
+            // Linux: the comm only; the command line was in a home directory
+            h.on_top(b"sort=cpu\nkeys=cpu\n\n7\tu\t99.0\t1\t0\t0\t-\t-\t1\tzqtool\t/home/u/zqproj/zqtool --x\n");
+            assert!(h.top_home && h.top_name == "zqtool", "{}", h.top_name);
             h.agents.raw = agents.to_vec();
             h.agents.at_ns = sys::mono_ns();
             h.jobs_feed.merge(jobs.as_bytes(), now);
