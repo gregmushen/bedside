@@ -80,12 +80,17 @@ It keeps bedside's own panels and adds a process box and a sensors box. It is
 the only view.
 
 - **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
-  Apple, or an APU's Radeon), the GPU total is mirrored below it; on other
-  hosts, the CPU is. A centred info box holds:
+  Apple, or an APU's Radeon), the GPU total is mirrored below it, the
+  divider naming a lone GPU's model (`total ▲▼ RTX 3090`; `gpu-totals`
+  for several); on other hosts, the CPU is. A centred info box, titled
+  with the CPU model and clock, holds:
   - the CPU row and per-core rows with history and %, plus temperatures
     where the host reports them per core;
   - load, GPU rows and the GPU detail line (NVIDIA clock and throttle
-    reason, power against the limit, AMD shared memory);
+    reason, power against the limit, AMD shared memory). A GPU row is
+    labelled with its model where there is room (`RTX 3090`, `Apple M1
+    Pro GPU`, shortened to `M1 Pro GPU` when tight, in place of the row's
+    small histories), else `GPU` / `GPU0`;
   - E/P averages and the busiest core.
 
   With the GPU box on, the GPU rows and the mirrored GPU graph move there.

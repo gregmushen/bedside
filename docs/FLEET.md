@@ -37,7 +37,9 @@ host is told to upgrade itself.
 
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
-mirrored below when there is room, power and battery in the border, and a
+mirrored below when there is room, power and battery in the top border,
+the CPU and GPU models in the bottom one (`Ryzen 5 5600X 6-Core · RTX
+3090`; the CPU's alone when both do not fit), and a
 line with network, busiest disk, hottest sensor, load and the busiest
 process. The view keeps its own connections with the same backoff (name
 lookups run on a thread, every address is tried) and fills the graphs with

@@ -40,7 +40,16 @@ fn cpu_watts(st: &State) -> Option<f64> {
 }
 
 pub(super) struct GpuRow<'a> {
-    label: crate::tui::SBuf<8>,
+    /// What the row is labelled with: the model when there is room (see
+    /// fit_gpu_labels), else "GPU" or "GPU0".
+    label: crate::tui::SBuf<48>,
+    /// The label column's width, shared by the rows so their meters line up.
+    lw: usize,
+    generic: crate::tui::SBuf<8>,
+    /// The model (None at privacy 2), and whether another GPU has the same
+    /// (as shortened: "NVIDIA GeForce RTX 3090" and "RTX 3090" are the same).
+    name: Option<&'a str>,
+    dup: bool,
     prefix: &'a str,
     util: Option<f64>,
     used: Option<f64>,
@@ -51,9 +60,35 @@ pub(super) struct GpuRow<'a> {
     kind: GpuKind,
 }
 
+impl GpuRow<'_> {
+    fn named(&self) -> bool {
+        *self.label != *self.generic
+    }
+
+    /// The model at tier 0 (as named) or 1 (vendor words dropped), with
+    /// "#1" after it when another GPU has the same model; the generic label
+    /// at tier 2 or without a model.
+    pub(super) fn name_at(&self, tier: u8) -> crate::tui::SBuf<48> {
+        match self.name {
+            Some(n) if tier < 2 => {
+                let n = if tier == 0 { n } else { short_gpu_name(n) };
+                if self.dup {
+                    // a long model gives way to the number, which tells the rows apart
+                    let num = sf!(8, " #{}", self.gi);
+                    sf!(48, "{}{num}", sys::str_prefix(n, 48 - num.len()))
+                } else {
+                    sf!(48, "{n}")
+                }
+            }
+            _ => sf!(48, "{}", &*self.generic),
+        }
+    }
+}
+
 pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
     let d = &st.dir;
     let ng = st.gpus().count();
+    let names: Vec<Option<&str>> = (0..ng).map(|gi| st.gpu_name(gi)).collect();
     st.gpus()
         .enumerate()
         .map(|(gi, g)| {
@@ -66,8 +101,14 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
                 GpuKind::Amd => d.get("p.apu.gfx").or_else(|| k("pw")),
                 GpuKind::Apple => d.get("p.gpu"),
             };
+            let generic = if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") };
+            let name = names[gi];
             GpuRow {
-                label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
+                label: sf!(48, "{}", &*generic),
+                lw: (ulen(&generic) + 1).max(4),
+                generic,
+                name,
+                dup: name.is_some_and(|a| names.iter().flatten().filter(|b| short_gpu_name(b) == short_gpu_name(a)).count() > 1),
                 prefix: pre,
                 util: k("u"),
                 used: k(used),
@@ -79,6 +120,25 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
             }
         })
         .collect()
+}
+
+/// Label the GPU rows with their models where a row `w` wide still has
+/// room for a meter, the %, memory, temperature and power (the model takes
+/// the place of the histories): as named, then without vendor words ("RTX
+/// 3090", "M1 Pro GPU"), then that with a meter and the % (the other parts
+/// as they fit, memory last to go), else "GPU"/"GPU0". All rows take the
+/// same form and label width, so their meters line up.
+pub(super) fn fit_gpu_labels(cx: &Ctx, rows: &mut [GpuRow], w: usize) {
+    for (tier, all) in [(0u8, true), (1, true), (1, false), (2, false)] {
+        let lw = rows.iter().map(|r| ulen(&r.name_at(tier)) + 1).max().unwrap_or(0).max(4);
+        if tier == 2 || rows.iter().all(|r| lw + 8 + gpu_right_w(cx, r, all) <= w) {
+            for r in rows.iter_mut() {
+                r.label = r.name_at(tier);
+                r.lw = lw;
+            }
+            return;
+        }
+    }
 }
 
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
@@ -199,13 +259,14 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true);
     }
     let nc = count_cores(st);
-    let gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
+    let mut gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
     let ng = gr.len();
     let has_load = d.has("load1");
 
     if narrow {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
         let w = in_.r.w;
+        fit_gpu_labels(cx, &mut gr, w);
         let num_rows = core_number_rows(st, nc, w);
         let nd = gr.iter().filter(|g| has_detail(st, g)).count();
         let ndet = usize::from(nd > 0 && in_.r.h >= 1 + num_rows + ng + nd + usize::from(has_load) + 4);
@@ -328,6 +389,7 @@ pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: boo
         load_line(st, s, pin.sub(0, y, pin.r.w, 1), true);
         y += 1;
     }
+    fit_gpu_labels(cx, &mut gr, pin.r.w);
     for g in &gr {
         if y >= pin.r.h {
             break;
@@ -415,13 +477,14 @@ pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
     }
-    let rows = gpu_rows(st);
+    let mut rows = gpu_rows(st);
     let ng = rows.len();
     if ng == 0 {
         return;
     }
     let per = in_.r.h / ng;
     if per < 3 {
+        fit_gpu_labels(cx, &mut rows, in_.r.w);
         for (i, g) in rows.iter().enumerate().take(in_.r.h) {
             gpu_line(st, s, in_.sub(0, i, in_.r.w, 1), g);
         }
@@ -491,11 +554,8 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
     let d = &st.dir;
     let pre = row.prefix;
-    // title: name, then "37% 61°C 182W" on the right
-    let name = match st.gpus().nth(row.gi) {
-        Some(gp) if cx.privacy < 2 => sf!(48, "{}", gp.name),
-        _ => sf!(48, "{}", &*row.label),
-    };
+    // title: model (without vendor words when tight), then "37% 61°C
+    // 182W" on the right
     let util = if st.zoomed() { crate::tui::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };
     let pct = pct_txt(util, "-");
     let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
@@ -508,6 +568,8 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
     let nw = w.saturating_sub(rw + 1);
     if nw > 0 {
+        let name = row.name_at(0);
+        let name = if ulen(&name) <= nw { name } else { row.name_at(1) };
         g.text(s, 0, 0, cut(&name, nw), BOLD);
     }
     if rw <= w {
@@ -627,8 +689,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     match bo.cpu_lower {
         btheme::CpuLower::Auto => {
             if !gpu_ms.is_empty() {
-                let lbl = sf!(40, "{} ▲▼ gpu-totals", bo.cpu_upper.as_str());
-                draw_split(s, &lbl, &gpu_ms);
+                draw_split(s, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), &gpu_ms);
                 return;
             }
             if bo.cpu_upper != btheme::CpuStat::Total {
@@ -638,8 +699,7 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
             }
         }
         btheme::CpuLower::Gpu => {
-            let lbl = sf!(40, "{} ▲▼ gpu-totals", bo.cpu_upper.as_str());
-            draw_split(s, &lbl, &gpu_ms);
+            draw_split(s, &gpu_split_label(st, ng, w, bo.cpu_upper.as_str()), &gpu_ms);
             return;
         }
         other => {
@@ -659,6 +719,23 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     let up = h.div_ceil(2);
     g.graph_at(s, 0, 0, w, up, &up_src, o);
     g.graph_at(s, 0, up, w, h - up, &up_src, graph::Opts { dir: lower_dir, ..o });
+}
+
+/// The divider label over the GPU half of the CPU graph: "total ▲▼ RTX
+/// 3090" naming a lone GPU as the core panel names the CPU (without vendor
+/// words when tight), else "total ▲▼ gpu-totals" (several GPUs, privacy 2).
+fn gpu_split_label(st: &State, ng: usize, w: usize, upper: &str) -> crate::tui::SBuf<96> {
+    if ng == 1
+        && let Some(n) = st.gpu_name(0)
+    {
+        for cand in [n, short_gpu_name(n)] {
+            let lbl = sf!(96, "{upper} ▲▼ {cand}");
+            if w > ulen(&lbl) + 2 {
+                return lbl;
+            }
+        }
+    }
+    sf!(96, "{upper} ▲▼ gpu-totals")
 }
 
 pub(super) fn spark_opts(cx: &Ctx, grad: Grad) -> graph::Opts {
@@ -776,32 +853,49 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     wr.row + 1
 }
 
-/// "GPU ■■■ 10% ⣀⣀⣿⣿ 26G/32G ⣀⣀⣤⣤ 57°C 0.06W": meter, %, utilization
-/// history, memory, temperature history and temperature, power; fields go
-/// from the right when narrow.
-pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
-    let cx = g.cx;
-    let w = g.r.w;
+type GpuLineParts = (crate::tui::SBuf<32>, crate::tui::SBuf<16>, crate::tui::SBuf<16>, [usize; 5]);
+
+/// A GPU row's memory, temperature and power texts, and the widths of its
+/// optional parts (util history, memory, temperature history, temperature,
+/// watts; 0 for those it has no data for).
+fn gpu_line_parts(cx: &Ctx, row: &GpuRow) -> GpuLineParts {
     let mem = match (row.used, row.total) {
         (Some(u), Some(tt)) => sf!(32, "{}/{}", cx.mib(u), cx.mib(tt)),
         _ => sf!(32, ""),
     };
     let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
-    let lw = (ulen(&row.label) + 1).max(4);
-    // optional parts, dropped from the right: watts, temp, temp history,
-    // memory, util history
     let mut lens = [6, ulen(&mem), 6, ulen(&temp), ulen(&watts)];
-    if mem.is_empty() {
-        lens[1] = 0;
-    }
     if row.temp.is_none() {
         lens[2] = 0;
     }
+    (mem, temp, watts, lens)
+}
+
+/// The width of a GPU row's %, and with `all` its memory, temperature and
+/// power too (not the histories).
+fn gpu_right_w(cx: &Ctx, row: &GpuRow, all: bool) -> usize {
+    let lens = gpu_line_parts(cx, row).3;
+    let parts = if all { &[lens[1], lens[3], lens[4]][..] } else { &[] };
+    5 + parts.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>()
+}
+
+/// "RTX 3090 ■■■ 10% ⣀⣀⣿⣿ 26G/32G ⣀⣀⣤⣤ 57°C 0.06W": model (or "GPU", see
+/// fit_gpu_labels), meter, %, utilization
+/// history, memory, temperature history and temperature, power; fields go
+/// from the right when narrow.
+pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
+    let cx = g.cx;
+    let w = g.r.w;
+    let (mem, temp, watts, mut lens) = gpu_line_parts(cx, row);
+    let lw = row.lw;
     let mut right = 5 + lens.iter().filter(|&&l| l > 0).map(|l| 1 + l).sum::<usize>();
-    let mut k = lens.len();
-    while k > 0 && lw + 8 + right > w {
-        k -= 1;
+    // a row labelled with its model gives up the histories first
+    let order: [usize; 5] = if row.named() { [0, 2, 4, 3, 1] } else { [4, 3, 2, 1, 0] };
+    for k in order {
+        if lw + 8 + right <= w {
+            break;
+        }
         if lens[k] > 0 {
             right -= 1 + lens[k];
         }
