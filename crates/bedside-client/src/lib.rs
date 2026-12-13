@@ -1450,6 +1450,11 @@ mod tests {
         d.write_all(&out).unwrap();
         assert_eq!(s.info().unwrap().host(), Some("h"));
         assert_eq!(s.events().unwrap().len(), 1);
+        // the info request read: a socket closed with unread input resets
+        // the connection (Linux)
+        let mut req = [0u8; 5];
+        std::io::Read::read_exact(&mut d, &mut req).unwrap();
+        assert_eq!(req[4], req::INFO);
         // the connection ends: the events it sent, then Closed
         let mut out = Vec::new();
         events_frame(&mut out, 105_000, &[job("L6")]);
