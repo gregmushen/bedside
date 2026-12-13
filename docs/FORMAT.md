@@ -320,6 +320,19 @@ phys_footprint, `io.*` its disk bytes, `w` its measured energy
 (`ri_energy_nj`) plus its share of GPU power, `sm` its Apple GPU busy %,
 and the `psi.*` and `vram` series have no data.
 
+On Linux `io.*` (and the summary's `io_r`/`io_w`) come from the cgroup's
+`io.stat`. When the io controller is not enabled for the cgroup (no
+`io.stat`: a systemd user manager is delegated only cpu, memory and pids
+by default, so agent-coord's scopes have none), they are the sum of
+`read_bytes`/`write_bytes` of `/proc/<pid>/io` over the processes in its
+`cgroup.procs`, sampled every 2 s. A process's counters include the
+children it reaped, which are counted once. Missed there: processes that
+lived less than one sample and were reaped outside the cgroup, and the I/O
+of processes that exited before bedside found the job. To get exact
+cgroup figures, delegate the io controller to the user manager (for
+example `Delegate=cpu cpuset io memory pids` in a drop-in for
+`user@.service`).
+
 ### `YYYY-MM.jsonl`: summaries
 
 One JSON object per finished job, appended when its cgroup (macOS: its
