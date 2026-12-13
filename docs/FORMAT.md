@@ -93,6 +93,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
   agents/pre-utc             present while an older store is converted (text)
   agents.pre-utc/            the older version's agents files, kept once
   tz                         the machine's time zone and when it changed (text)
+  changes                    writes into the past, for clients' sync cursors (text)
   alerts                     active and recently cleared alerts (text)
   collector/<host>/          another host's history, pulled by the collector
                              (docs/COLLECTOR.md): 1m/ and 15m/ rollup chunks
@@ -586,6 +587,59 @@ tz database by name, else is its offset. The machine's local days of the
 agents' usage (the `g` answer's `days`, `today`, `periods` and the
 `approx` rows of a conversion) follow it. Broken lines are skipped; at
 most 1000 lines are kept.
+
+## Change journal (`changes`)
+
+What a client's sync cursor needs ([PROTOCOL.md](PROTOCOL.md#changes-y--y),
+src/changes.rs). Each store (history, coding-agent usage, finished jobs)
+writes at a *data time*: a sample's time, a usage event's time, a job's
+end. A cursor carries each store's frontier (the newest data time written
+when it was handed out, never past the clock); what was written at or
+after it is new to that client. Writes *behind* a frontier are the lines of
+this file, in the order they happened:
+
+```
+bedside changes 1          header
+id 1f0c9a3e5d7b2468        the journal's id (16 hex digits, random, not 0)
+base 0                     the number of the first line below
+floor h 1796000000         only after folding: the lowest data time of
+                           the lines folded away, per store
+h 1796724000               a write behind the history frontier at that time
+a 1796717000               ... behind the agents frontier
+j 1796723000               ... behind the jobs frontier
+```
+
+Lines are numbered from `base` on; a cursor holds the id and the number of
+the next line when it was handed out. The daemon writes:
+
+- at start, one line per store at the time it starts (its frontiers start
+  there again: what it writes into the past after a downtime, such as logs
+  read late, gets lines, and a clock set back across the restart lowers
+  every cursor's start to it);
+- a history sample at a time behind the frontier (the clock was set
+  back), and an hour stored late (a full disk kept it in memory, or a
+  `wal.<n>` stored at start): its start;
+- agent usage counted at a time behind the frontier (a log read late, a
+  cost correction, the older rows a conversion adds): the earliest such
+  time of the pass;
+- a job's end behind the frontier (the clock was set back);
+- `bedside agents-backfill --apply` (the daemon stopped): history and
+  agents from `--since`.
+
+Each line is appended and synced before the data it describes is written,
+so a crash leaves an extra line at worst. No line is written when one
+already written since the last cursor was handed out covers the write
+(same store, a data time at or before it). Past 4096 lines the oldest are
+folded into the `floor` lines and the file is rewritten (atomically); a
+cursor from before the fold takes the floors too. A last line without its
+newline (a torn append) is dropped and the file rewritten at the next
+start. A file that does not read (another header, a bad line) or is gone
+starts a journal with a new id: every older cursor gets a full answer. A
+daemon built without storage keeps the journal in memory only (a new id
+at every start). When a line cannot be written, the daemon goes on in
+memory under a new id and removes the file (retrying at later writes
+while that fails), so that no cursor is followed across the gap after a
+restart. The file is never needed to read the data.
 
 ## Alerts history (`alerts`)
 

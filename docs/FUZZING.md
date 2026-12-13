@@ -19,7 +19,7 @@ nothing.
 
 | target | what it reads |
 |---|---|
-| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `C`, `I`, the hello's answer and version errors |
+| `frames` | a daemon's answers, as bedside-client reads them: `D`, `L`, `C`, `I`, `Y`, the hello's answer and version errors |
 | `query` | a history query (`c`): the daemon's check, then its answer encoded and decoded |
 | `daemon_requests` | a client's requests to a running daemon, local or over TCP before authenticating; a process request's payload (its pid list) is decoded but not answered |
 | `tokens` | the daemon's tokens file and a client's key |
@@ -34,6 +34,7 @@ nothing.
 | `config` | `config.toml`, then edited as the TUI's storage page does |
 | `handshake` | the hello and the encrypted handshake: a client's `a` (of any version) and `x` to a daemon with tokens, a daemon's `A`, `X` and version errors to a client with a token, and the Noise messages and their decoders |
 | `records` | encrypted records after a real handshake, as the daemon and bedside-client read them: requests and answers sealed whole or cut, changed, replayed, dropped or in the clear |
+| `changes` | the change journal behind `y` (`<data>/changes`) as a daemon reads it at start, then follows a cursor across a restart; the same bytes as a `y` payload and a `Y` answer |
 | `alerts` | alert rules (`[alerts.rules]`), then the alerts history file and a `W` answer, read by an engine with those rules and written back |
 
 ## Running

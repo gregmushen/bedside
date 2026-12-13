@@ -394,6 +394,9 @@ pub struct Tracker {
     /// called (no `jobs.done` alert rule: nothing is kept)
     ended: Option<Vec<crate::links::JobEnd>>,
     shut: bool,
+    /// the daemon's change journal (`y`): a summary's end is noted before
+    /// it is written
+    changes: Option<crate::changes::Shared>,
     // macOS process trees
     table: ProcTable,
     reader: RusageReader,
@@ -448,6 +451,7 @@ impl Tracker {
             ticked: false,
             ended: None,
             shut: false,
+            changes: None,
             table: ProcTable::default(),
             reader: RusageReader::new(),
         })
@@ -937,6 +941,7 @@ impl Tracker {
         let mut b = String::new();
         summary_json(&mut b, j, now);
         b.push('\n');
+        crate::changes::note(&self.changes, crate::changes::Store::Jobs, now, now);
         let path = self.files.dir.join(format!("{}.jsonl", month_name(now)));
         if let Ok(mut f) = sys::open_append(&path)
             && f.write_all(b.as_bytes()).is_ok()
@@ -956,6 +961,22 @@ impl Tracker {
                 end: now,
                 gpu: j.lease.gpu_lock || j.gpu_active_s > 0.0 || j.vram_peak > 0,
             });
+        }
+    }
+
+    /// Note the summaries written from now on in the daemon's change
+    /// journal.
+    pub fn set_changes(&mut self, j: crate::changes::Shared) {
+        self.changes = Some(j);
+    }
+
+    /// The end of the oldest finished job kept (`y`): in the month files,
+    /// or in memory (`j` answers those too, also when writing them failed).
+    pub fn oldest(&self) -> Option<i64> {
+        let mem = self.recent.lines.iter().map(|(end, _)| *end).min();
+        match (oldest_kept(&self.files.dir), mem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 

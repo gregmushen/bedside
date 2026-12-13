@@ -145,6 +145,8 @@ pub struct Daemon<'a> {
     store_extra: Vec<i64>,
     jobs: Option<JobsTracker>,
     agents: Option<AgentsTracker>,
+    /// what the stores wrote into the past, for `y` (crate::changes)
+    changes: crate::changes::Shared,
     /// alert rules (None: none configured, or not built in)
     alerts: Option<AlertsEngine>,
     plug: Option<Plug>,
@@ -224,8 +226,19 @@ impl<'a> Daemon<'a> {
         let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
         // nothing of a tracker switched off (or not built in) is loaded,
         // allocated or run
-        let jobs = crate::features::jobs_tracker(cfg)?;
-        let agents = crate::features::agents_tracker(cfg);
+        let mut jobs = crate::features::jobs_tracker(cfg)?;
+        let mut agents = crate::features::agents_tracker(cfg);
+        // a daemon without storage keeps nothing on disk: its journal
+        // lives as long as it does
+        let journal = cfg!(feature = "storage").then(|| cfg.data_dir.join(crate::changes::FILE));
+        let changes = crate::changes::Journal::open(journal, sys::now()).shared();
+        db.changes = Some(changes.clone());
+        if let Some(j) = &mut jobs {
+            j.set_changes(changes.clone());
+        }
+        if let Some(a) = &mut agents {
+            a.set_changes(changes.clone());
+        }
         let alerts = crate::features::alerts_engine(cfg);
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         #[cfg_attr(not(feature = "storage"), allow(unused_mut))]
@@ -241,6 +254,7 @@ impl<'a> Daemon<'a> {
             store_extra: Vec::new(),
             jobs,
             agents,
+            changes,
             alerts,
             plug,
             listeners: Vec::new(),
