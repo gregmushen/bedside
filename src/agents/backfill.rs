@@ -258,9 +258,23 @@ fn backup(root: &Path, bdir: &Path, tier: &str, start: i64) -> io::Result<()> {
 pub(super) fn logical_state(cfg: &Config, adir: &std::path::Path, apply: bool) -> io::Result<(std::path::PathBuf, Option<RemoveOnDrop>)> {
     for name in super::STATE_FILES {
         let path = adir.join(name);
-        if let Some(v) = std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of).filter(|&v| v > super::FORMAT) {
-            return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+        match std::fs::read_to_string(&path).ok().as_deref().and_then(super::format_of) {
+            Some(v) if v > super::FORMAT => {
+                return Err(io::Error::other(format!("{} is format {v}, newer than this build's {}", path.display(), super::FORMAT)));
+            }
+            // its per-day rows are converted (and those of days without
+            // logs kept) by the daemon only: nothing here may write them
+            Some(v) if v < super::FORMAT => {
+                return Err(io::Error::other(format!(
+                    "{} is an older version's format {v}: the daemon converts it at its next start; run this after",
+                    path.display()
+                )));
+            }
+            _ => {}
         }
+    }
+    if adir.join(super::MIGRATING_FILE).exists() {
+        return Err(io::Error::other(format!("{} is being converted from an older version's store by the daemon; run this after", adir.display())));
     }
     if !adir.join(super::JOURNAL_FILE).exists() {
         return Ok((adir.to_path_buf(), None));
@@ -438,16 +452,16 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     // per-day rows stored without a cost that the recount can price (a
     // newer parser reads the cost from the log), in the state file (the
     // last days) and the days file (older ones)
-    let mut stored_oldest: Option<String> = None;
+    let mut stored_oldest: Option<i64> = None;
     for name in [super::STATE_FILE, super::DAYS_FILE] {
         let path = sdir.join(name);
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        if let Some(((d, ..), _)) = super::parse_state(&text).days.first_key_value()
-            && stored_oldest.as_ref().is_none_or(|o| d < o)
+        if let Some(((b, ..), _)) = super::parse_state(&text).usage.first_key_value()
+            && stored_oldest.is_none_or(|o| *b < o)
         {
-            stored_oldest = Some(d.clone());
+            stored_oldest = Some(*b);
         }
-        let (fixed, n, usd) = fill_day_costs(&text, &tr.days);
+        let (fixed, n, usd) = fill_day_costs(&text, &tr.usage);
         if n == 0 {
             continue;
         }
@@ -455,21 +469,21 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             sys::mkdirp(&bdir)?;
             std::fs::copy(&path, bdir.join(format!("agents-{name}")))?;
             sys::write_atomic(&adir, name, fixed.as_bytes())?;
-            println!("priced {n} per-day rows that had no cost ({name}): ${usd:.2}");
+            println!("priced {n} usage rows that had no cost ({name}): ${usd:.2}");
         } else {
-            println!("{n} per-day rows without a cost would be priced ({name}): ${usd:.2}");
+            println!("{n} usage rows without a cost would be priced ({name}): ${usd:.2}");
         }
     }
     drop(dry_copy);
-    // days before the oldest one kept (before tracking began, or dropped
-    // by an older default retention): from the logs that are still there
-    let older: Vec<(&super::DayKey, &super::DayRow)> = tr.days.iter().filter(|((d, ..), _)| stored_oldest.as_ref().is_none_or(|o| d < o)).collect();
+    // buckets before the oldest one kept (before tracking began, or
+    // dropped by an older default retention): from the logs still there
+    let older: Vec<(&super::BucketKey, &super::DayRow)> = tr.usage.iter().filter(|((b, ..), _)| stored_oldest.is_none_or(|o| *b < o)).collect();
     if !older.is_empty() {
-        let (first, last) = (&older[0].0.0, &older[older.len() - 1].0.0);
+        let (first, last) = (sys::fmt_local(older[0].0.0), sys::fmt_local(older[older.len() - 1].0.0));
         let usd: f64 = older.iter().filter_map(|(_, r)| r.u.cost).sum();
         if apply {
             let path = adir.join(super::DAYS_FILE);
-            let mut days = std::fs::read_to_string(&path).map(|t| super::parse_state(&t).days).unwrap_or_default();
+            let mut days = std::fs::read_to_string(&path).map(|t| super::parse_state(&t).usage).unwrap_or_default();
             if path.exists() {
                 sys::mkdirp(&bdir)?;
                 std::fs::copy(&path, bdir.join("agents-days-before-older"))?;
@@ -478,12 +492,12 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
                 days.insert((*k).clone(), (*r).clone());
             }
             let mut s = super::header();
-            super::write_day_rows(&mut s, days.iter());
+            super::write_rows(&mut s, days.iter());
             sys::mkdirp(&adir)?;
             sys::write_atomic(&adir, super::DAYS_FILE, s.as_bytes())?;
-            println!("added {} per-day rows from {first} to {last}, before the oldest kept: ${usd:.2}", older.len());
+            println!("added {} usage rows from {first} to {last}, before the oldest kept: ${usd:.2}", older.len());
         } else {
-            println!("{} per-day rows from {first} to {last} (before the oldest kept) would be added: ${usd:.2}", older.len());
+            println!("{} usage rows from {first} to {last} (before the oldest kept) would be added: ${usd:.2}", older.len());
         }
     }
     if days_only {
@@ -496,19 +510,19 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     Ok(())
 }
 
-/// The state file's text with the cost of each `D` row that has none (`-`)
-/// taken from the same row of `days` when that one has a cost. Every other
+/// The state file's text with the cost of each `B` row that has none (`-`)
+/// taken from the same row of `usage` when that one has a cost. Every other
 /// line is kept byte for byte. Returns the text, rows priced, their total.
-fn fill_day_costs(text: &str, days: &BTreeMap<super::DayKey, super::DayRow>) -> (String, usize, f64) {
+fn fill_day_costs(text: &str, usage: &BTreeMap<super::BucketKey, super::DayRow>) -> (String, usize, f64) {
     let unq = |f: &str| crate::json::parse(f).ok().and_then(|v| v.as_str().map(str::to_string));
     let (mut out, mut n, mut usd) = (String::with_capacity(text.len()), 0, 0.0);
     for line in text.split_inclusive('\n') {
         let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
         if f.len() >= 14
-            && f[0] == "D"
+            && f[0] == "B"
             && f[10] == "-"
-            && let (Some(kind), Some(model), Some(repo)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]))
-            && let Some(c) = days.get(&(f[1].to_string(), kind, model, repo)).and_then(|r| r.u.cost)
+            && let (Some(b), Some(kind), Some(model), Some(repo)) = (f[1].parse::<i64>().ok(), Kind::from_name(f[2]), unq(f[3]), unq(f[4]))
+            && let Some(c) = usage.get(&(b, kind, model, repo)).and_then(|r| r.u.cost)
         {
             let mut g = f.clone();
             let cs = c.to_string();
@@ -554,16 +568,16 @@ mod tests {
 
     #[test]
     fn day_rows_without_a_cost_take_the_recounts() {
-        let mut days = BTreeMap::new();
+        let mut usage = BTreeMap::new();
         let row = |c: Option<f64>| super::super::DayRow { u: Usage { inp: 5, cost: c, ..Usage::default() }, ..Default::default() };
-        days.insert(("2026-12-08".to_string(), Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(Some(0.25)));
-        days.insert(("2026-12-09".to_string(), Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(None));
-        let text = "bedside-agents 1\n\
-D\t2026-12-08\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\n\
-D\t2026-12-09\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\n\
-D\t2026-12-08\tclaude\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t1.5\t1\t1\t2\n\
+        usage.insert((900, Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(Some(0.25)));
+        usage.insert((1800, Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(None));
+        let text = "bedside-agents 3\n\
+B\t900\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\t0\n\
+B\t1800\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\t0\n\
+B\t900\tclaude\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t1.5\t1\t1\t2\t0\n\
 F\tweird line kept\n";
-        let (out, n, usd) = fill_day_costs(text, &days);
+        let (out, n, usd) = fill_day_costs(text, &usage);
         assert_eq!((n, usd), (1, 0.25));
         assert_eq!(out, text.replacen("\t-\t1\t1\t2", "\t0.25\t1\t1\t2", 1), "only the priced row changes");
     }

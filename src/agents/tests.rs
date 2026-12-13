@@ -70,6 +70,7 @@ fn opts(s: &Setup) -> Opts {
         scan_secs: 5,
         read_per_pass: 1 << 20,
         watch: false,
+        migrate: false,
     }
 }
 
@@ -123,7 +124,7 @@ fn series_rates_day_table_offsets_and_restart() {
     assert_eq!(value(&reg, &s, "tok.claude.out"), Some(90.0 * 12.0));
 
     let day = local_day(now);
-    let row = tr.days.get(&(day.clone(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).cloned().unwrap();
+    let row = tr.day_table(0).get(&(day.clone(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).cloned().unwrap();
     assert_eq!((row.reqs, row.sessions, row.u.out, row.u.cache_r), (2, 1, 90, 2000));
 
     // appended: only the new response counts, over the 10 s since
@@ -139,16 +140,17 @@ fn series_rates_day_table_offsets_and_restart() {
     assert_eq!(value(&reg, &s, "tok.claude.out"), Some(0.0));
 
     // the stored minutes add up to the tokens: rate x seconds / 60
-    let before = tr.days.clone();
+    let before = tr.day_table(0).clone();
     tr.save(now + 15);
     drop(tr);
     let mut tr = Tracker::new(opts(&st));
-    assert_eq!(tr.days, before, "the day table survives a restart");
+    assert_eq!(tr.day_table(0), before, "the day table survives a restart");
     tr.pass(now + 20);
-    assert_eq!(tr.days, before, "a restart reads nothing twice");
+    assert_eq!(tr.day_table(0), before, "a restart reads nothing twice");
     append(&cl, &claude_line(now + 21, "4", 1));
     tr.pass(now + 25);
-    let row = tr.days.get(&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).unwrap();
+    let table = tr.day_table(0);
+    let row = table.get(&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).unwrap();
     assert_eq!((row.reqs, row.u.out, row.sessions), (4, 98, 1));
 }
 
@@ -164,13 +166,13 @@ fn old_logs_are_not_backfilled() {
     std::fs::File::options().write(true).open(&cl).unwrap().set_modified(old).unwrap();
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
-    assert!(tr.days.is_empty());
+    assert!(tr.day_table(0).is_empty());
     append(&cl, &claude_line(now, "2", 5));
     // a cold log is looked at about once a minute
     tr.pass(now + 5);
-    assert!(tr.days.is_empty());
+    assert!(tr.day_table(0).is_empty());
     tr.pass(now + 61);
-    assert_eq!(tr.days.values().map(|r| r.u.out).sum::<u64>(), 5);
+    assert_eq!(tr.day_table(0).values().map(|r| r.u.out).sum::<u64>(), 5);
 }
 
 /// Responses copied into a fork's or a background session's log count once,
@@ -195,7 +197,7 @@ fn claude_copies_count_once_and_logged_cost_is_preferred() {
         ) + "\n"
     };
     let claude = |tr: &Tracker| {
-        let rows = tr.days.iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r);
+        let rows = tr.day_table(0).into_iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r);
         rows.fold((0, 0, 0.0), |(n, o, c), r| (n + r.reqs, o + r.u.out, c + r.u.cost.unwrap_or(0.0)))
     };
     // haiku 5.5: 100 in at $0.10, 1000 cache reads at $0.01, output at $0.50
@@ -272,9 +274,15 @@ fn live_list_details_and_privacy() {
 fn state_file_lines_that_do_not_parse_are_skipped() {
     let st = parse_state("bedside-agents 1\nF\tclaude\tx\nD\t2026-12-08\tclaude\t\"m\"\t\"r\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\nL\tnope\t\"5h\"\t1\t2\t3\ngarbage\n");
     assert!(st.files.is_empty());
-    assert_eq!(st.days.len(), 1);
+    assert_eq!((st.usage.len(), st.old_days.len()), (0, 1), "a D line is an older version's day row");
     assert!(st.limits.is_empty());
-    assert!(parse_state("something else\n").days.is_empty());
+    assert!(parse_state("something else\n").usage.is_empty());
+    // B lines: a bucket start that is not one is skipped; approx is read
+    let st = parse_state(
+        "bedside-agents 3\nB\t900\tclaude\t\"m\"\t\"r\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\t1\nB\t901\tclaude\t\"m\"\t\"r\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\t0\n",
+    );
+    assert_eq!(st.usage.len(), 1);
+    assert!(st.usage.values().next().unwrap().approx);
 }
 
 #[test]
@@ -357,7 +365,7 @@ fn watched_logs_are_looked_at_on_events_only() {
         append(&st.home.join(format!(".codex/sessions/2026/12/0{}/rollout-q{i}.jsonl", i % 9 + 1)), &codex_lines(t - 3 * 86400, 10, 1));
     }
     let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
-    let out = |tr: &Tracker| tr.days.values().map(|r| r.u.out).sum::<u64>();
+    let out = |tr: &Tracker| tr.day_table(0).values().map(|r| r.u.out).sum::<u64>();
     // settle: the first passes stat everything (and FSEvents' start asks
     // for a full look)
     let mut last = u64::MAX;
@@ -524,7 +532,7 @@ fn old_days_have_their_own_file_and_custom_periods_reach_them() {
     let dir = st.data.join("agents");
     let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
     let days = std::fs::read_to_string(dir.join(DAYS_FILE)).unwrap();
-    assert_eq!((state.matches("\nD\t").count(), days.matches("\nD\t").count()), (1, 2), "{state}\n{days}");
+    assert_eq!((state.matches("\nB\t").count(), days.matches("\nB\t").count()), (1, 2), "{state}\n{days}");
     // unchanged old days: not written again
     let t0 = std::fs::metadata(dir.join(DAYS_FILE)).unwrap().modified().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -534,7 +542,7 @@ fn old_days_have_their_own_file_and_custom_periods_reach_them() {
     let mut tr2 = Tracker::new(opts(&st));
     tr2.o.retention = 365 * 86400;
     tr2.load();
-    assert_eq!(tr2.days.len(), 3);
+    assert_eq!(tr2.day_table(0).len(), 3);
     let mut o = String::new();
     tr2.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 90);
     let v = json::parse(&o).unwrap();
@@ -555,8 +563,8 @@ fn seen_keys_live_in_their_own_appended_file() {
     let now = sys::now();
     let dir = st.data.join("agents");
     sys::mkdirp(&dir).unwrap();
-    // an older version's state file, with its K line
-    std::fs::write(dir.join(STATE_FILE), format!("bedside-agents 1\nK\t{}\tabc\n", now.div_euclid(86400) * 86400)).unwrap();
+    // a state file with a K line (as versions before the seen file wrote)
+    std::fs::write(dir.join(STATE_FILE), format!("{}K\t{}\tabc\n", header(), now.div_euclid(86400) * 86400)).unwrap();
     let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
     append(&cl, &claude_line(now, "1", 30));
     let mut tr = Tracker::new(opts(&st));
@@ -781,7 +789,7 @@ mod oc {
     }
 
     pub fn day_rows(tr: &Tracker) -> Vec<DayRow> {
-        tr.days.iter().filter(|((_, k, _, _), _)| *k == Kind::OpenCode).map(|(_, r)| r.clone()).collect()
+        tr.day_table(0).iter().filter(|((_, k, _, _), _)| *k == Kind::OpenCode).map(|(_, r)| r.clone()).collect()
     }
 
     pub fn total(tr: &Tracker) -> DayRow {
@@ -890,7 +898,7 @@ fn opencode_messages_sessions_and_restart() {
     tr.settle(now + 10);
     assert_eq!(tr.oc[0].queries, q1);
 
-    let before = tr.days.clone();
+    let before = tr.day_table(0).clone();
     tr.save(now + 10);
     drop(tr);
     let mut tr = Tracker::new(opts(&st));
@@ -899,7 +907,7 @@ fn opencode_messages_sessions_and_restart() {
     tr.pass(now + 15);
     tr.settle(now + 15);
     assert!(tr.oc[0].queries > 0);
-    assert_eq!(tr.days, before, "a restart counts nothing twice");
+    assert_eq!(tr.day_table(0), before, "a restart counts nothing twice");
     assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
 }
 
@@ -937,7 +945,7 @@ fn opencode_missing_and_empty_databases() {
     tr.pass(now + 72);
     tr.settle(now + 72);
     assert!(tr.oc.is_empty());
-    assert!(tr.days.is_empty());
+    assert!(tr.day_table(0).is_empty());
 }
 
 /// Schema drift: unknown columns and JSON keys are ignored, optional
@@ -1381,7 +1389,7 @@ fn codex_meta(t: i64) -> String {
 }
 
 fn out_total(tr: &Tracker) -> u64 {
-    tr.days.values().map(|r| r.u.out).sum()
+    tr.day_table(0).values().map(|r| r.u.out).sum()
 }
 
 /// A log quiet for a week moves to the cold file at the first save; the
@@ -1483,10 +1491,15 @@ fn a_cold_log_that_grows_resumes_from_its_offset() {
     assert_eq!(cold.matches("\nC\t").count(), 0, "{cold}");
 }
 
-/// A state file from before the cold file (every log an `F` line) loads
-/// as it is; the first save moves its quiet logs to the cold file.
+/// An older version's store (per local day, format 1 or 2) is converted
+/// by the daemon once: the directory moves to `agents.pre-utc`, the logs
+/// are read again from the start into UTC buckets, and the older day rows
+/// of days the logs no longer cover come back as approximate buckets at
+/// their local day's start (those past the retention do not). A daemon
+/// stopped in the middle goes on at its next start; anything but the
+/// daemon leaves the older store alone.
 #[test]
-fn an_older_state_file_migrates_on_the_first_save() {
+fn an_older_store_converts_once_from_the_logs() {
     let st = setup();
     let now = sys::now();
     let old = st.home.join(".claude/projects/-nonexistent-u-proj/sess-old.jsonl");
@@ -1497,33 +1510,88 @@ fn an_older_state_file_migrates_on_the_first_save() {
     let dir = st.data.join("agents");
     sys::mkdirp(&dir).unwrap();
     let ctx = r#"{"session":"sess-old","cwd":"/nonexistent/u/proj","branch":"main","model":"claude-haiku-5-5","title":"","sub":false,"seq":0,"first":1,"last":1,"ids":[],"tot":[0,0,0,0,0],"sum":[100,30,1000,0,0],"cost":null}"#;
-    let day = local_day(now - 20 * 86400);
-    // the path as a JSON string, as a save writes it (Windows backslashes)
+    let day = |ago: i64| local_day(now - ago * 86400);
     let mut path = String::new();
     json::write_str(&mut path, &old.to_string_lossy());
+    // the day with a log (counted 25 then: the log's 30 wins), a day whose
+    // logs are gone, one past the retention
+    let row = |ago: i64, kind: &str, out: u64| {
+        format!("D\t{}\t{kind}\t\"claude-haiku-5-5\"\t\"/nonexistent/u/proj\"\t100\t{out}\t1000\t0\t0\t0.5\t1\t1\t1\n", day(ago))
+    };
     let state = format!(
-        "bedside-agents 1\nF\tclaude\t{dev}\t{ino}\t{}\t{}\t\"{day}\"\t0\t{path}\t{ctx}\nS\t{path}\tab\t\nD\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"\"\t100\t30\t1000\t0\t0\t-\t1\t1\t1\n",
+        "bedside-agents 2\nG\t3\t{}\nF\tclaude\t{dev}\t{ino}\t{}\t{}\t\"{}\"\t0\t{path}\t{ctx}\n{}",
+        day(0),
         text.len(),
         now - 20 * 86400,
+        day(20),
+        row(20, "claude", 25)
     );
-    std::fs::write(dir.join(STATE_FILE), state).unwrap();
+    // (and a row of the logged day under another repository: the log's
+    // day is the log's alone)
+    let other = row(20, "claude", 4).replace("/nonexistent/u/proj", "/elsewhere");
+    let days = format!("bedside-agents 2\n{}{}{other}", row(10, "pi", 7), row(40, "pi", 9));
+    std::fs::write(dir.join(STATE_FILE), &state).unwrap();
+    std::fs::write(dir.join(DAYS_FILE), &days).unwrap();
+    // not the daemon: left alone
     let mut tr = Tracker::new(opts(&st));
-    assert_eq!(tr.file_count(), 1);
-    assert!(!tr.files[0].cold);
+    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("older version")), "{:?}", tr.unsaved);
     tr.pass(now);
-    tr.pass(now + 70);
-    assert_eq!(out_total(&tr), 30, "the old line's offset holds");
-    tr.dirty = true;
-    tr.save(now + 70);
-    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
-    let cold = std::fs::read_to_string(dir.join(COLD_FILE)).unwrap();
-    assert!(!state.contains("\nF\t") && !state.contains("\nS\t"), "{state}");
-    assert!(cold.contains("sess-old") && cold.contains("\tab\t"), "head kept: {cold}");
+    tr.shutdown();
+    assert_eq!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap(), state);
+    let cfg = crate::config::Config { data_dir: st.data.clone(), ..Default::default() };
+    assert!(backfill::logical_state(&cfg, &dir, true).is_err(), "backfill leaves it to the daemon");
+    // without a daemon its rows are read as they are: approximate days
+    let req = crate::proto::usage::AgentsRequest {
+        since: now - 30 * 86400,
+        flags: crate::proto::usage::RANGES,
+        by: crate::proto::usage::BY_KIND,
+        ranges: vec![(now - 30 * 86400, now)],
+        ..Default::default()
+    };
+    let js = offline_answer(&st.data, now, &req);
+    assert!(js.contains("\"approx\":true") && js.contains("\"kind\":\"pi\"") && js.contains("\"day\""), "{js}");
     drop(tr);
-    let mut tr = Tracker::new(opts(&st));
-    tr.pass(now + 80);
-    tr.pass(now + 150);
-    assert_eq!(out_total(&tr), 30);
+    // the daemon: moved aside, then stopped before it read anything
+    let mo = || Opts { migrate: true, ..opts(&st) };
+    let tr = Tracker::new(mo());
+    let backup = st.data.join("agents.pre-utc");
+    assert_eq!(std::fs::read_to_string(backup.join(STATE_FILE)).unwrap(), state);
+    assert_eq!(std::fs::read_to_string(backup.join(DAYS_FILE)).unwrap(), days);
+    assert!(dir.join(MIGRATING_FILE).exists() && !dir.join(STATE_FILE).exists());
+    drop(tr);
+    // a crash before the new directory had its marker: the backup's own
+    // marker finds the conversion again
+    std::fs::remove_dir_all(&dir).unwrap();
+    let tr = Tracker::new(mo());
+    assert!(tr.migration.is_some() && dir.join(MIGRATING_FILE).exists());
+    drop(tr);
+    // its next start goes on: reads the log from its start
+    let mut tr = Tracker::new(mo());
+    assert!(tr.migration.is_some());
+    tr.pass(now);
+    assert!(tr.migration.is_none(), "the logs are read: done");
+    assert!(!dir.join(MIGRATING_FILE).exists());
+    let table = tr.day_table(0);
+    let got = |ago: i64, k: Kind| table.get(&(day(ago), k, "claude-haiku-5-5".to_string(), "/nonexistent/u/proj".to_string())).map(|r| (r.u.out, r.approx));
+    assert_eq!(got(20, Kind::Claude), Some((30, false)), "from the log");
+    assert_eq!(got(10, Kind::Pi), Some((7, true)), "no log: the older row, approximate");
+    assert_eq!(got(40, Kind::Pi), None, "past the retention");
+    assert_eq!(table.keys().filter(|k| k.0 == day(20)).count(), 1, "nothing added to a day the logs have");
+    let (b, ..) = tr.usage.keys().find(|k| k.1 == Kind::Pi).unwrap().clone();
+    assert_eq!(b, crate::tz::Zone::Local.day_start(now - 10 * 86400), "at the start of its local day");
+    let saved = std::fs::read_to_string(dir.join(DAYS_FILE)).unwrap();
+    assert!(saved.starts_with(&header()) && saved.contains("\tpi\t") && saved.lines().any(|l| l.ends_with("\t1")), "{saved}");
+    assert!(!backup.join(MIGRATING_FILE).exists(), "done: the backup is no longer one to go on with");
+    drop(tr);
+    // a restart: the same, nothing converted again
+    let mut tr = Tracker::new(mo());
+    assert!(tr.migration.is_none() && tr.unsaved.is_none());
+    tr.pass(now + 10);
+    assert_eq!(tr.day_table(0), table);
+    assert_eq!(std::fs::read_to_string(backup.join(STATE_FILE)).unwrap(), state, "the backup is kept");
+    let mut js = String::new();
+    tr.write_json(&mut js, now, now - 30 * 86400, false);
+    assert!(js.contains("\"approx\":true") && !js.contains("rebuilding"), "{js}");
 }
 
 /// The live list leaves out sessions quiet for 15 minutes unless a running
@@ -1721,11 +1789,11 @@ fn day_rows_roll_over_at_local_midnight() {
     append(&other, &claude_line(m + 30, "5", 16).replace("sess-a", "sess-b"));
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
-    let row = |d: &str| tr.days.get(&(d.to_string(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).cloned().unwrap();
+    let row = |d: &str| tr.day_table(0).get(&(d.to_string(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())).cloned().unwrap();
     let (y, t) = (row(&before), row(&after));
     assert_eq!((y.u.out, y.reqs, y.sessions, y.active_min), (3, 2, 1, 2));
     assert_eq!((t.u.out, t.reqs, t.sessions, t.active_min), (28, 3, 2, 2), "sess-a again, and sess-b");
-    assert_eq!(tr.days.len(), 2);
+    assert_eq!(tr.day_table(0).len(), 2);
     // a day row sum saturates
     let mut big = DayRow { reqs: u64::MAX - 1, ..DayRow::default() };
     big.add(&t);
@@ -1744,11 +1812,13 @@ fn period_totals_and_their_edges() {
     let mut o = String::new();
     tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 0);
     assert!(!o.contains("\"oldest\""), "{o}");
-    let row = |out: u64| DayRow { u: Usage { out, ..Usage::default() }, reqs: 1, sessions: 1, active_min: 1, unpriced: 0 };
+    let row = |out: u64| DayRow { u: Usage { out, ..Usage::default() }, reqs: 1, sessions: 1, active_min: 1, ..DayRow::default() };
+    // the first bucket of each local day
+    let start = |ago: i64| crate::tz::Zone::Local.day_start_add(now, -ago);
     for (ago, out) in [(0, 1), (1, 2), (6, 4), (7, 8), (29, 16), (30, 32)] {
-        tr.days.insert((local_day_back(now, ago), Kind::Claude, "m".into(), "/r".into()), row(out));
+        tr.usage.insert((start(ago), Kind::Claude, "m".into(), "/r".into()), row(out));
     }
-    tr.days.insert((local_day(now), Kind::Codex, "m".into(), "/r".into()), row(100));
+    tr.usage.insert((start(0), Kind::Codex, "m".into(), "/r".into()), row(100));
     let periods = |tr: &mut Tracker, days: u16, since: i64| {
         let mut o = String::new();
         tr.write_json_with_jobs(&mut o, now, since, false, &[], crate::proto::AGENTS_PERIODS, days);
@@ -1796,19 +1866,19 @@ fn saved_day_rows_split_between_state_and_days_files() {
     let st = setup();
     let now = sys::now();
     let mut tr = Tracker::new(opts(&st));
+    let b = |ago: i64| bucket_of(now - ago * 86400);
     for ago in [0, 2, 3, 29, 31] {
-        tr.days.insert((local_day_back(now, ago), Kind::Pi, "m".into(), "/r".into()), DayRow { reqs: ago as u64 + 1, ..DayRow::default() });
+        tr.usage.insert((b(ago), Kind::Pi, "m".into(), "/r".into()), DayRow { reqs: ago as u64 + 1, ..DayRow::default() });
     }
     tr.save(now);
     let dir = st.data.join("agents");
-    let lines = |f: &str| -> Vec<String> {
+    let lines = |f: &str| -> Vec<i64> {
         let text = std::fs::read_to_string(dir.join(f)).unwrap();
-        text.lines().filter(|l| l.starts_with("D\t")).map(|l| l.split('\t').nth(1).unwrap().to_string()).collect()
+        text.lines().filter(|l| l.starts_with("B\t")).map(|l| l.split('\t').nth(1).unwrap().parse().unwrap()).collect()
     };
-    let day = |ago: i64| local_day_back(now, ago);
-    assert_eq!(lines(STATE_FILE), [day(2), day(0)]);
-    assert_eq!(lines(DAYS_FILE), [day(29), day(3)]);
-    assert_eq!(tr.days.len(), 4, "the row past the 30 days is gone");
+    assert_eq!(lines(STATE_FILE), [b(2), b(0)]);
+    assert_eq!(lines(DAYS_FILE), [b(29), b(3)]);
+    assert_eq!(tr.usage.len(), 4, "the row past the 30 days is gone");
 }
 
 /// The cold file takes the logs quiet for a week that are read to their
@@ -1897,17 +1967,17 @@ fn reconcile_finds_a_sessions_logs_and_adjusts_its_day() {
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
 
     tr.reconcile(now);
-    assert!(tr.files[a].ctx.pending && tr.days.is_empty(), "a subagent log is not read to its end");
+    assert!(tr.files[a].ctx.pending && tr.day_table(0).is_empty(), "a subagent log is not read to its end");
     tr.files[unread].off = 10;
     tr.reconcile(now);
     let f = &tr.files[a];
     assert!(!f.ctx.pending);
     // logged 0.5 over an estimate of 0.1 + 0.15 + 0.05
-    assert!(near(tr.days[&key].u.cost.unwrap(), 0.2) && near(f.ctx.sum.cost.unwrap(), 0.2) && near(parse::get_of(&f.ctx.adj, "m"), 0.2));
+    assert!(near(tr.day_table(0)[&key].u.cost.unwrap(), 0.2) && near(f.ctx.sum.cost.unwrap(), 0.2) && near(parse::get_of(&f.ctx.adj, "m"), 0.2));
     // a lower figure: back to the estimate, not below
     log(&mut tr.files[a], 0.25);
     tr.reconcile(now);
-    assert!(near(tr.days[&key].u.cost.unwrap(), 0.0) && near(parse::get_of(&tr.files[a].ctx.adj, "m"), 0.0));
+    assert!(near(tr.day_table(0)[&key].u.cost.unwrap(), 0.0) && near(parse::get_of(&tr.files[a].ctx.adj, "m"), 0.0));
 
     // continues another session / a subagent: cleared, nothing added
     let b = add(&mut tr, "/nonexistent/p/sess-b.jsonl", 0.0, &|f| {
@@ -1923,12 +1993,12 @@ fn reconcile_finds_a_sessions_logs_and_adjusts_its_day() {
         log(f, 1.0);
         f.ctx.last_ts = now - 40 * 86400;
     });
-    let rows = tr.days.len();
+    let rows = tr.day_table(0).len();
     tr.reconcile(now);
     assert!(!tr.files[b].ctx.pending && !tr.files[sub].ctx.pending && !tr.files[old].ctx.pending);
     assert_eq!((tr.files[b].ctx.sum.cost, tr.files[sub].ctx.sum.cost), (None, None));
     assert_eq!(tr.files[old].ctx.sum.cost, Some(1.0));
-    assert_eq!(tr.days.len(), rows, "no row for a day past the retention");
+    assert_eq!(tr.day_table(0).len(), rows, "no row for a day past the retention");
 }
 
 /// The live list's claiming: processes in one directory take its sessions
@@ -2128,7 +2198,7 @@ fn read_fixture(now: i64, seed: u64, budget: usize) -> (Counted, u64) {
         })
         .collect();
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    ((tr.days.clone(), files), passes)
+    ((tr.day_table(0).clone(), files), passes)
 }
 
 /// Day totals, per-day rows and costs come out the same whatever order the
@@ -2238,13 +2308,13 @@ fn backlog_logs_wait_for_their_turn_unpolled() {
         tr.pass(t);
         t += 5;
     }
-    let reqs: u64 = tr.days.values().map(|r| r.reqs).sum();
+    let reqs: u64 = tr.day_table(0).values().map(|r| r.reqs).sum();
     assert_eq!(reqs, 45, "the appended lines too");
 }
 
 /// Files of a newer format are neither read nor written: this run counts
 /// from scratch in memory and says so in its answer. Files of this one
-/// (`bedside-agents 1`, before the journal) load as before.
+/// load as before.
 #[test]
 fn a_newer_format_is_left_alone() {
     let st = setup();
@@ -2254,46 +2324,45 @@ fn a_newer_format_is_left_alone() {
     let dir = st.data.join("agents");
     sys::mkdirp(&dir).unwrap();
     let day = local_day(now);
-    let row = format!("D\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"/nonexistent/u/proj\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\n");
+    let row = format!("B\t{}\tclaude\t\"claude-haiku-5-5\"\t\"/nonexistent/u/proj\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\t0\n", bucket_of(now));
     let files = [
-        (STATE_FILE, format!("bedside-agents 3\nF\tclaude\t1\t2\t3\t4\t\"\"\t0\t\"/x\"\t{{}}\n{row}")),
-        (COLD_FILE, "bedside-agents 1\n".to_string()),
-        (DAYS_FILE, format!("bedside-agents 1\n{row}")),
-        (SEEN_FILE, "bedside-agents 1\nK\t0\tabc\n".to_string()),
+        (STATE_FILE, format!("bedside-agents 4\nF\tclaude\t1\t2\t3\t4\t\"\"\t0\t\"/x\"\t{{}}\n{row}")),
+        (COLD_FILE, "bedside-agents 3\n".to_string()),
+        (DAYS_FILE, format!("bedside-agents 3\n{row}")),
+        (SEEN_FILE, "bedside-agents 3\nK\t0\tabc\n".to_string()),
     ];
     for (name, text) in &files {
         std::fs::write(dir.join(name), text).unwrap();
     }
     let mut tr = Tracker::new(opts(&st));
-    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("format 3")), "{:?}", tr.unsaved);
-    assert!(tr.days.is_empty() && tr.seen.keys.is_empty(), "nothing read, the older days file neither");
+    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("format 4")), "{:?}", tr.unsaved);
+    assert!(tr.day_table(0).is_empty() && tr.seen.keys.is_empty(), "nothing read, the older days file neither");
     tr.pass(now);
     tr.save(now + 1);
     tr.shutdown();
-    let row = &tr.days[&(day.clone(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())];
+    let row = &tr.day_table(0)[&(day.clone(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())];
     assert_eq!((row.reqs, row.u.out), (2, 90), "counted in memory");
     let mut js = String::new();
     tr.write_json(&mut js, now, now - 86400, false);
     let v = json::parse(&js).unwrap();
-    assert!(v.str_of("unsaved").contains("newer than this build's 2"), "{js}");
+    assert!(v.str_of("unsaved").contains("newer than this build's 3"), "{js}");
     for (name, text) in &files {
         assert_eq!(&std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name} untouched");
     }
     drop(tr);
 
-    // the same files at format 1 (before the journal): loaded, and saved
-    // at this build's format
-    std::fs::write(dir.join(STATE_FILE), files[0].1.replace("bedside-agents 3", "bedside-agents 1")).unwrap();
+    // the same files at this build's format: loaded, and saved
+    std::fs::write(dir.join(STATE_FILE), files[0].1.replace("bedside-agents 4", "bedside-agents 3")).unwrap();
     let mut tr = Tracker::new(opts(&st));
     assert!(tr.unsaved.is_none());
-    assert_eq!(tr.days[&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())].reqs, 1);
+    assert_eq!(tr.day_table(0)[&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())].reqs, 1);
     assert_eq!(tr.seen.keys.len(), 1);
     let mut js = String::new();
     tr.write_json(&mut js, now, now - 86400, false);
     assert!(!js.contains("unsaved"));
     tr.pass(now);
     tr.save(now + 1);
-    assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().starts_with("bedside-agents 2\n"));
+    assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().starts_with("bedside-agents 3\n"));
     assert_eq!(format_of("bedside-agents 1\n"), Some(1));
     assert_eq!(format_of("bedside-agents 12 more\n"), Some(12));
     assert_eq!(format_of("bedside-agents\n"), None);
@@ -2312,8 +2381,9 @@ fn answer_lists_models_without_a_price() {
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
     // a priced model with tokens, and a row of a known model without cost
-    tr.days.insert((local_day(now), Kind::Codex, "other-unknown".into(), "/r".into()), DayRow { u: Usage { out: 5, ..Usage::default() }, ..DayRow::default() });
-    tr.days.insert((local_day(now), Kind::Codex, "empty-unknown".into(), "/r".into()), DayRow { reqs: 1, ..DayRow::default() });
+    tr.usage
+        .insert((bucket_of(now), Kind::Codex, "other-unknown".into(), "/r".into()), DayRow { u: Usage { out: 5, ..Usage::default() }, ..DayRow::default() });
+    tr.usage.insert((bucket_of(now), Kind::Codex, "empty-unknown".into(), "/r".into()), DayRow { reqs: 1, ..DayRow::default() });
     let mut o = String::new();
     tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 0);
     let v = json::parse(&o).unwrap();
@@ -2346,9 +2416,9 @@ fn answer_lists_models_without_a_price() {
     let today = v.get("today").and_then(json::Value::as_arr).unwrap();
     assert_eq!(names(today[0].get("unpriced")), ["mystery-model-9"]);
     // a priced kind has no field
-    tr.days.clear();
-    tr.days.insert(
-        (local_day(now), Kind::Claude, "claude-haiku-5-5".into(), "/r".into()),
+    tr.usage.clear();
+    tr.usage.insert(
+        (bucket_of(now), Kind::Claude, "claude-haiku-5-5".into(), "/r".into()),
         DayRow { u: Usage { out: 5, cost: Some(0.1), ..Usage::default() }, ..DayRow::default() },
     );
     let mut o = String::new();
@@ -2359,8 +2429,8 @@ fn answer_lists_models_without_a_price() {
 
 /// Regression (#103 review): a row partly priced by logged costs (two Pi
 /// responses of a model without a price, one with a cost) still names its
-/// model, after a save and a restart too; an older state file's `D` line
-/// without a `U` line loads as before.
+/// model, after a save and a restart too; a `B` line without a `U` line
+/// loads as before.
 #[test]
 fn partly_priced_rows_stay_unpriced_across_a_restart() {
     let st = setup();
@@ -2390,7 +2460,7 @@ fn partly_priced_rows_stay_unpriced_across_a_restart() {
     };
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
-    let row = tr.days.values().next().unwrap();
+    let row = tr.day_table(0).into_values().next().unwrap();
     assert_eq!((row.u.cost, row.unpriced), (Some(0.5), 120));
     assert_eq!(unpriced_of(&mut tr), (Some(0.5), vec!["mystery-pi".to_string()]));
     tr.save(now);
@@ -2400,11 +2470,11 @@ fn partly_priced_rows_stay_unpriced_across_a_restart() {
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now + 1);
     assert_eq!(unpriced_of(&mut tr), (Some(0.5), vec!["mystery-pi".to_string()]), "after a restart");
-    // an older build's file: no U line; a U line without its D row is skipped
-    let d = text.lines().find(|l| l.starts_with("D\t")).unwrap();
-    let old = parse_state(&format!("{}{d}\nU\t2026-01-01\tpi\t\"x\"\t\"y\"\t5\n", header()));
-    assert_eq!(old.days.len(), 1);
-    assert_eq!(old.days.values().next().unwrap().unpriced, 0);
+    // no U line; a U line without its B row is skipped
+    let d = text.lines().find(|l| l.starts_with("B\t")).unwrap();
+    let old = parse_state(&format!("{}{d}\nU\t900\tpi\t\"x\"\t\"y\"\t5\n", header()));
+    assert_eq!(old.usage.len(), 1);
+    assert_eq!(old.usage.values().next().unwrap().unpriced, 0);
 }
 
 /// The state as a fresh start reads it: day rows and each log's offset.
@@ -2412,7 +2482,7 @@ fn loaded(st: &Setup) -> (BTreeMap<DayKey, DayRow>, Vec<(PathBuf, u64)>) {
     let tr = Tracker::new(opts(st));
     let mut offs: Vec<(PathBuf, u64)> = tr.files.iter().map(|f| (f.path.clone(), f.off)).collect();
     offs.sort();
-    (tr.days.clone(), offs)
+    (tr.day_table(0).clone(), offs)
 }
 
 /// Saves after the first append what changed to the journal (a few lines,
@@ -2464,7 +2534,7 @@ fn the_journal_replays_and_survives_crashes() {
     assert!(text.contains("\nU\t") && text.contains("\nM\n") && text.matches("\nK\t").count() == 4 && text.matches("\nE\t").count() == 4, "{text}");
     let total = out_total(&tr);
     let last = snaps.last().unwrap().1.clone();
-    assert_eq!(last.0, tr.days, "a start replays the journal");
+    assert_eq!(last.0, tr.day_table(0), "a start replays the journal");
     drop(tr);
 
     // the state as each prefix of the journal leaves it, then reading on
@@ -2529,12 +2599,12 @@ fn the_journal_replays_and_survives_crashes() {
     append(&cl, &claude_line(t + 86410, "late", 2));
     tr.pass(t + 86410);
     tr.save(t + 86410);
-    let js = offline_json(&st.data, t + 86410, t - 86400);
+    let js = offline_answer(&st.data, t + 86410, &crate::proto::usage::AgentsRequest { since: t - 86400, ..Default::default() });
     let days = json::parse(&js).unwrap();
     let out: f64 = days.get("days").and_then(json::Value::as_arr).unwrap().iter().filter_map(|d| d.num_of("out")).sum();
-    // (the state file's days: the last three)
-    let recent = local_day_back(t + 86410, RECENT_DAYS - 1);
-    let want: u64 = tr.days.iter().filter(|((d, ..), _)| *d >= recent).map(|(_, r)| r.u.out).sum();
+    // (the state, journal and days files: from the local day of `since`)
+    let from = local_day(t - 86400);
+    let want: u64 = tr.day_table(0).iter().filter(|((d, ..), _)| *d >= from).map(|(_, r)| r.u.out).sum();
     assert!(want > 0 && out as u64 == want, "{want}: {js}");
 }
 
@@ -2591,25 +2661,25 @@ fn backfill_reads_the_journal_and_refuses_newer_files() {
     append(&cl, &claude_line(now - 30, "1", 7));
     tr.pass(now + 1);
     tr.save(now + 1);
-    let days = tr.days.clone();
+    let days = tr.usage.clone();
     drop(tr);
     let snapshot = || STATE_FILES.map(|n| std::fs::read(dir.join(n)).ok());
     let before = snapshot();
-    assert!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).days != days, "the state file alone is behind");
+    assert!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).usage != days, "the state file alone is behind");
     let cfg = crate::config::Config { data_dir: st.data.clone(), ..Default::default() };
     // a dry run: a compacted copy, nothing written here
     let (sdir, copy) = backfill::logical_state(&cfg, &dir, false).unwrap();
     assert_ne!(sdir, dir);
-    assert_eq!(parse_state(&std::fs::read_to_string(sdir.join(STATE_FILE)).unwrap()).days, days);
+    assert_eq!(parse_state(&std::fs::read_to_string(sdir.join(STATE_FILE)).unwrap()).usage, days);
     drop(copy);
     assert!(!sdir.exists());
     assert_eq!(snapshot(), before);
     // --apply: compacted in place
     let (sdir, copy) = backfill::logical_state(&cfg, &dir, true).unwrap();
     assert!(sdir == dir && copy.is_none());
-    assert_eq!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).days, days);
+    assert_eq!(parse_state(&std::fs::read_to_string(dir.join(STATE_FILE)).unwrap()).usage, days);
     // a newer build's journal: refused, nothing written
-    std::fs::write(dir.join(JOURNAL_FILE), "bedside-agents 3\nG\t9\n").unwrap();
+    std::fs::write(dir.join(JOURNAL_FILE), "bedside-agents 4\nG\t9\n").unwrap();
     let before = snapshot();
     for apply in [false, true] {
         let e = backfill::logical_state(&cfg, &dir, apply).err().expect("refused");
@@ -2646,4 +2716,40 @@ fn saved_context_strings_and_ids_are_capped() {
     assert_eq!(c.title.len(), 1024);
     assert_eq!(c.last_ids.len(), 8);
     assert_eq!(c.last_ids.last().map(String::as_str), Some("msg_19/req_19"));
+}
+
+/// A Claude cost correction smaller than one credited earlier comes off
+/// the rows it went to, latest first, never below zero.
+#[test]
+fn a_smaller_cost_correction_comes_off_earlier_buckets() {
+    let mut usage: BTreeMap<BucketKey, DayRow> = BTreeMap::new();
+    let key = |b: i64, m: &str| (b, Kind::Claude, m.to_string(), "/r".to_string());
+    let cost = |c: f64| DayRow { u: parse::Usage { cost: Some(c), ..Default::default() }, ..Default::default() };
+    usage.insert(key(0, "m"), cost(5.0));
+    usage.insert(key(900, "m"), cost(1.0));
+    usage.insert(key(900, "other"), cost(7.0));
+    usage.insert(key(1800, "m"), cost(0.5));
+    take_back_cost(&mut usage, 1800, "m", "/r", 3.0);
+    let got = |b: i64, m: &str| usage[&key(b, m)].u.cost.unwrap();
+    assert_eq!((got(1800, "m"), got(900, "m"), got(0, "m"), got(900, "other")), (0.0, 0.0, 3.5, 7.0));
+    take_back_cost(&mut usage, 1800, "m", "/r", 10.0);
+    assert!(usage.values().all(|r| r.u.cost.unwrap() >= 0.0));
+}
+
+/// A line longer than a pass's budget (but under MAX_LINE) is read whole
+/// once, not cut at the budget and dropped every pass: the log goes on.
+#[test]
+fn a_line_longer_than_the_budget_does_not_stall_its_log() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    let long = format!("{{\"type\":\"user\",\"pad\":\"{}\"}}\n", "x".repeat(3 << 20));
+    append(&cl, &(claude_line(now - 10, "1", 30) + &long + &claude_line(now, "2", 60)));
+    // the log is a backlog (not written in the last minutes)
+    set_mtime(&cl, now - 3600);
+    let mut tr = Tracker::new(opts(&st));
+    for k in 0..4 {
+        tr.pass(now + 5 * k);
+    }
+    assert_eq!(out_total(&tr), 90);
 }

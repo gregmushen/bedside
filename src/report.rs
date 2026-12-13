@@ -8,6 +8,7 @@ use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
 use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
+use crate::tz::Zone;
 use crate::{elog, json, sys};
 use std::fmt::Write as _;
 use std::io::{self, Write};
@@ -222,9 +223,28 @@ impl<'a> Source<'a> {
         Ok(out)
     }
 
-    /// The `g` answer (JSON); without a daemon, the per-day table from the
-    /// state file.
-    pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
+    /// The zone days and times are shown in (`--tz`): for `host`, the
+    /// host's (its info's `tz`, else its offset; this machine's without a
+    /// daemon or from a daemon that does not say).
+    pub fn zone(&self) -> Zone {
+        match crate::agentzone::view() {
+            crate::agentzone::View::Zone(z) => z,
+            crate::agentzone::View::Host if self.conn.is_some() => {
+                Zone::of_host(self.get("tz"), self.get("tz_offset").and_then(|o| o.trim().parse().ok())).unwrap_or(Zone::Local)
+            }
+            crate::agentzone::View::Host => Zone::Local,
+        }
+    }
+
+    /// The daemon sums agent usage over ranges (`agent_ranges=1`); the
+    /// files without a daemon always can.
+    pub fn serves_agent_ranges(&self) -> bool {
+        self.conn.is_none() || self.get("agent_ranges") == Some("1")
+    }
+
+    /// The `g` answer (JSON) to `req`; without a daemon, from the agents'
+    /// files.
+    pub fn agents_request(&mut self, req: &proto::usage::AgentsRequest) -> io::Result<String> {
         self.not_copy("agents")?;
         let supported = self.get("agents").is_some();
         if let Some(cn) = &mut self.conn {
@@ -233,10 +253,16 @@ impl<'a> Source<'a> {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
             }
             let mut b = Vec::new();
-            proto::encode_agents(&mut b, since, flags);
+            proto::usage::encode(&mut b, req);
             return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, proto::ms(30_000))?).into_owned());
         }
-        Ok(crate::features::agents_offline_json(&self.cfg.data_dir, sys::now(), since))
+        Ok(crate::features::agents_offline_answer(&self.cfg.data_dir, sys::now(), req))
+    }
+
+    /// The `g` answer (JSON); without a daemon, the per-day table from the
+    /// state file.
+    pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
+        self.agents_request(&proto::usage::AgentsRequest { since, flags, ..Default::default() })
     }
 
     /// Without a daemon the history is in the files, which a build without
@@ -310,14 +336,32 @@ pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
 }
 
 pub(crate) fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
-    since_at(arg.unwrap_or(default), sys::now()).map_err(bad_args)
+    since_at(arg.unwrap_or(default), sys::now(), &Zone::Local).map_err(bad_args)
+}
+
+/// `parse_since` with a date or time of day read in `z` (`--tz`).
+pub(crate) fn parse_since_in(arg: Option<&str>, default: &str, z: &Zone) -> io::Result<i64> {
+    since_at(arg.unwrap_or(default), sys::now(), z).map_err(bad_args)
+}
+
+/// `sys::parse_time` with a date or time of day ("2026-12-01 08:00") read
+/// as civil time in `z` (durations and Unix seconds are the same anywhere).
+pub(crate) fn parse_time_in(s: &str, now: i64, z: &Zone) -> Option<i64> {
+    let date = s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-';
+    if date && !matches!(z, Zone::Local) { z.parse_local(s) } else { sys::parse_time(s, now) }
+}
+
+/// "2026-12-06 14:05" in `z`.
+pub(crate) fn fmt_in(z: &Zone, t: i64) -> String {
+    let tm = z.civil(t);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min)
 }
 
 /// The start `--since TXT` names at `now`: a time in the past. A time at or
 /// after `now` leaves nothing to report (and `summary` used to print its
 /// coverage as NaN), so it is refused like a malformed one.
-fn since_at(txt: &str, now: i64) -> Result<i64, String> {
-    match sys::parse_time(txt, now) {
+fn since_at(txt: &str, now: i64, z: &Zone) -> Result<i64, String> {
+    match parse_time_in(txt, now, z) {
         Some(t) if t < now => Ok(t),
         Some(_) => Err(format!("--since '{txt}' is not in the past: nothing to report")),
         None => Err(format!("bad --since '{txt}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")),
@@ -704,14 +748,19 @@ fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> 
     Some(sum.map(|(v, n)| (n > 0.0).then(|| v / n)))
 }
 
-/// Cached local-hour lookup: reuses `localtime_r` across each 15-minute UTC
-/// block whenever the local offset is 15-minute aligned (all modern IANA and
-/// POSIX zones), falling back to a direct call otherwise.
-struct LocalHourCache(std::cell::Cell<(i64, u32, bool)>);
+/// Cached hour-of-day lookup in a zone (`--tz`): reuses one conversion
+/// across each 15-minute UTC block whenever the zone's offset is 15-minute
+/// aligned (all modern IANA and POSIX zones), falling back to a direct
+/// call otherwise.
+struct LocalHourCache(std::cell::Cell<(i64, u32, bool)>, Zone);
 
 impl LocalHourCache {
+    #[cfg(test)]
     fn new() -> Self {
-        Self(std::cell::Cell::new((i64::MIN, 0, false)))
+        Self::new_in(Zone::Local)
+    }
+    fn new_in(z: Zone) -> Self {
+        Self(std::cell::Cell::new((i64::MIN, 0, false)), z)
     }
     fn hour(&self, t: i64) -> u32 {
         let q = t.div_euclid(900);
@@ -719,7 +768,7 @@ impl LocalHourCache {
         if ok && q == prev_q {
             return prev_h;
         }
-        let tm = sys::local_tm(t);
+        let tm = self.1.civil(t);
         let off = (t - q * 900) as u32;
         let aligned = (tm.min % 15) * 60 + tm.sec == off;
         self.0.set((q, tm.hour, aligned));
@@ -861,11 +910,13 @@ struct Summary {
     hours: Vec<(&'static str, [Option<f64>; 24])>,
     price: Option<f64>,
     currency: String,
+    /// the zone its times and hours of day are in (`--tz`)
+    tz: Zone,
 }
 
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
-    let start_raw = parse_since(since, "7d")?;
     let mut src = Source::open(cfg, host)?;
+    let start_raw = parse_since_in(since, "7d", &src.zone())?;
     let now = sys::now();
     let s = compute_summary(&mut src, &cfg.thresholds, start_raw, now)?;
     write_out(&if as_json { summary_json(&s, &cfg.thresholds) } else { summary_text(&s) })
@@ -893,7 +944,7 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
     }
     let interval = src.interval;
     let wanted_count = wanted_names.len();
-    let hour_cache = LocalHourCache::new();
+    let hour_cache = LocalHourCache::new_in(src.zone());
     let hour_of = |t: i64| hour_cache.hour(t);
     let params = src.params();
     let all_names = src.names.clone();
@@ -1011,15 +1062,24 @@ fn compute_summary(src: &mut Source, thresholds: &[Threshold], start_raw: i64, n
         hours,
         price: src.num("price_per_kwh"),
         currency: src.get("currency").unwrap_or("$").to_string(),
+        tz: src.zone(),
     })
 }
 
 /// `summary --json`: `thresholds` are the [thresholds] entries in effect.
 fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur } = s;
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
-    let _ = write!(o, "{{\"host\":{},\"start\":{start},\"end\":{end},\"step\":{step},\"tier\":{},\"coverage_pct\":", json::quote(label), json::quote(tier));
+    let _ = write!(
+        o,
+        "{{\"host\":{},\"start\":{start},\"end\":{end},\"start_iso\":{},\"end_iso\":{},\"tz\":{},\"step\":{step},\"tier\":{},\"coverage_pct\":",
+        json::quote(label),
+        json::quote(&tz.iso(*start)),
+        json::quote(&tz.iso(*end)),
+        json::quote(&tz.label()),
+        json::quote(tier)
+    );
     json_num(&mut o, Some(*coverage));
     o.push_str(",\"series\":[");
     for (i, s) in stats.iter().enumerate() {
@@ -1102,10 +1162,11 @@ fn summary_json(s: &Summary, thresholds: &[Threshold]) -> String {
 
 /// `summary` as text.
 fn summary_text(s: &Summary) -> String {
-    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur } = s;
+    let Summary { label, start, end, step, tier, coverage, stats, energy: es, agents: ag, hours, price, currency: cur, tz } = s;
     let price = *price;
     let mut o = String::new();
-    let _ = writeln!(o, "{}  ·  {} → {}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n", label, sys::fmt_local(*start), sys::fmt_local(*end));
+    let zone = if matches!(tz, Zone::Local) { String::new() } else { format!(" ({})", tz.label()) };
+    let _ = writeln!(o, "{}  ·  {} → {}{zone}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n", label, fmt_in(tz, *start), fmt_in(tz, *end));
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
     for s in stats {
         let above = match (s.above, s.thr) {
@@ -1144,7 +1205,7 @@ fn summary_text(s: &Summary) -> String {
             a[5]
         );
     }
-    hour_table(&mut o, hours);
+    hour_table(&mut o, hours, &if matches!(tz, Zone::Local) { "local".to_string() } else { tz.label() });
     o
 }
 
@@ -1166,12 +1227,13 @@ fn expand_metrics(list: &str, names: &[String]) -> Vec<String> {
     out
 }
 
-/// "by hour of day (local), averages:" and a row per hour with data.
-fn hour_table(o: &mut String, hours: &[(&str, [Option<f64>; 24])]) {
+/// "by hour of day (local), averages:" (or the zone's name, `--tz`) and a
+/// row per hour with data.
+fn hour_table(o: &mut String, hours: &[(&str, [Option<f64>; 24])], zone: &str) {
     if hours.is_empty() {
         return;
     }
-    o.push_str("\nby hour of day (local), averages:\nhour");
+    let _ = write!(o, "\nby hour of day ({zone}), averages:\nhour");
     for (name, _) in hours {
         let label = if *name == "mem.used" { "mem.used G" } else { name };
         let _ = write!(o, " {label:>10}");
@@ -1536,9 +1598,11 @@ pub fn export_csv(
     metrics: Option<&str>,
     with_wall: bool,
 ) -> io::Result<()> {
-    let start_raw = parse_since(since, "1d")?;
+    let mut src = Source::open(cfg, host)?;
+    let zone = src.zone();
+    let start_raw = parse_since_in(since, "1d", &zone)?;
     let end = match until {
-        Some(u) => sys::parse_time(u, sys::now()).ok_or_else(|| bad_args(format!("bad --until '{u}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))?,
+        Some(u) => parse_time_in(u, sys::now(), &zone).ok_or_else(|| bad_args(format!("bad --until '{u}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))?,
         None => sys::now(),
     };
     // the store cannot hold times outside ±2^62 s; refusing them here keeps
@@ -1549,7 +1613,6 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be later than --since".into()));
     }
-    let mut src = Source::open(cfg, host)?;
     let plan = export_plan(&src.names, src.step_floor(start_raw), start_raw, end, step_arg, metrics, with_wall)?;
     let params = src.params();
     let mut so = io::stdout().lock();
@@ -1636,11 +1699,18 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
     let mut min_prefix = Vec::with_capacity(20);
     let mut min_ok = false;
 
+    // ISO 8601 with the offset, in the zone shown (`--tz`)
+    let zone = src.zone();
+    let mut offset = String::new();
     let mut write_ts = |out: &mut Vec<u8>, t: i64| {
         let min_key = t.div_euclid(60);
         let sec = (t - min_key * 60) as u32;
         if min_key != cached_min || !min_ok {
-            let tm = sys::local_tm(t);
+            let tm = zone.civil(t);
+            // "+05:30" ("Z" never: the offset is always written)
+            let iso = zone.iso(t);
+            offset.clear();
+            offset.push_str(&iso[19..]);
             min_prefix.clear();
             push_4d(&mut min_prefix, tm.year);
             min_prefix.push(b'-');
@@ -1660,6 +1730,7 @@ fn export_rows(src: &mut Source, plan: &ExportPlan, params: Params, sink: &mut d
             out.extend_from_slice(&min_prefix);
             push_2d(out, sec);
         }
+        out.extend_from_slice(offset.as_bytes());
         out.push(b',');
         push_i64(out, t);
     };
@@ -2167,7 +2238,7 @@ mod tests {
         mem[3] = Some(2048.0);
         mem[17] = Some(1024.0);
         let mut o = String::new();
-        hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)]);
+        hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)], "local");
         assert_eq!(o, "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.2        2.0\n17            -        1.0\n");
     }
 
@@ -2248,13 +2319,13 @@ mod tests {
     #[test]
     fn since_must_be_in_the_past() {
         let now = 1_800_000_000;
-        assert_eq!(since_at("1h", now), Ok(now - 3600));
-        assert_eq!(since_at("1700000000", now), Ok(1_700_000_000));
+        assert_eq!(since_at("1h", now, &Zone::Local), Ok(now - 3600));
+        assert_eq!(since_at("1700000000", now, &Zone::Local), Ok(1_700_000_000));
         for txt in ["0m", "1900000000", "2099-01-01"] {
-            let e = since_at(txt, now).unwrap_err();
+            let e = since_at(txt, now, &Zone::Local).unwrap_err();
             assert!(e.contains("not in the past"), "{txt}: {e}");
         }
-        assert!(since_at("soon", now).unwrap_err().starts_with("bad --since"));
+        assert!(since_at("soon", now, &Zone::Local).unwrap_err().starts_with("bad --since"));
     }
 
     #[test]
@@ -2414,8 +2485,7 @@ mod tests {
         for (i, l) in lines[1..].iter().enumerate() {
             let t = hour + 3180 + 60 * i as i64;
             let (stamp, rest) = l.split_once(',').unwrap();
-            let tm = sys::local_tm(t);
-            assert_eq!(stamp, format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec));
+            assert_eq!(stamp, Zone::Local.iso(t), "ISO 8601 with the offset");
             let cpu = if i == 0 { "60" } else { "" };
             assert_eq!(rest, format!("{t},{cpu},60,2,,100.0"), "row {i}");
         }

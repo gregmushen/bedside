@@ -24,6 +24,8 @@ pub struct AgentsRequest {
     since: i64,
     flags: u8,
     days: u16,
+    by: u8,
+    ranges: Vec<(i64, i64)>,
 }
 
 impl AgentsRequest {
@@ -57,6 +59,32 @@ impl AgentsRequest {
         self
     }
 
+    /// Add `ranges`: the usage summed over each `[from, to)` span of time
+    /// ([`proto::usage::RANGES`]; docs/PROTOCOL.md, "Usage ranges"), such
+    /// as the days of a time zone the caller computes, per kind or, with
+    /// `by_key`, per kind, model and repository. Daemons whose info has
+    /// `agent_ranges=1` ([`crate::Info::serves_agent_ranges`]) answer them;
+    /// at most [`proto::usage::MAX_RANGES`] are sent.
+    ///
+    /// ```
+    /// use bedside_client::AgentsRequest;
+    /// use std::time::{Duration, UNIX_EPOCH};
+    ///
+    /// let day = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    /// let r = AgentsRequest::new().ranges([day..day + Duration::from_secs(86400)], false);
+    /// assert_eq!(r.flags(), bedside_client::proto::usage::RANGES);
+    /// ```
+    pub fn ranges(mut self, spans: impl IntoIterator<Item = Range<SystemTime>>, by_key: bool) -> AgentsRequest {
+        self.flags |= proto::usage::RANGES;
+        self.by = if by_key { proto::usage::BY_KEY } else { proto::usage::BY_KIND };
+        self.ranges = spans
+            .into_iter()
+            .map(|r| (proto::unix_secs(r.start), proto::unix_secs(r.end).max(proto::unix_secs(r.start))))
+            .take(proto::usage::MAX_RANGES)
+            .collect();
+        self
+    }
+
     /// Leave uncached input tokens out of the rates (tokens per minute and
     /// the graphs; [`proto::AGENTS_SKIP_INPUT`]).
     pub fn skip_input(mut self) -> AgentsRequest {
@@ -84,9 +112,10 @@ impl AgentsRequest {
 
     /// The request frame.
     pub fn frame(&self) -> Vec<u8> {
-        let mut b = Vec::with_capacity(16);
+        let mut b = Vec::with_capacity(16 + 16 * self.ranges.len());
         let days = if self.flags & proto::AGENTS_PERIODS != 0 { self.days } else { 0 };
-        proto::encode_agents_days(&mut b, self.since, self.flags, days);
+        let r = proto::usage::AgentsRequest { since: self.since, flags: self.flags, days, by: self.by, ranges: self.ranges.clone() };
+        proto::usage::encode(&mut b, &r);
         b
     }
 }
@@ -375,6 +404,14 @@ mod tests {
         assert_eq!(r.frame(), b);
         let r = AgentsRequest::new().skip_input().skip_output();
         assert_eq!(r.flags(), proto::AGENTS_SKIP_INPUT | proto::AGENTS_SKIP_OUTPUT);
+        // ranges: the whole request as the daemon decodes it
+        let r = AgentsRequest::new().periods(None).ranges([t..t + Duration::from_secs(900), t..t], true);
+        let f = r.frame();
+        let got = proto::usage::decode(&f[5..]).unwrap();
+        assert_eq!(
+            (got.flags, got.by, got.ranges),
+            (proto::AGENTS_PERIODS | proto::usage::RANGES, proto::usage::BY_KEY, vec![(1_800_000_000, 1_800_000_900), (1_800_000_000, 1_800_000_000)])
+        );
     }
 
     /// The typed process and listening requests: the frames they send and

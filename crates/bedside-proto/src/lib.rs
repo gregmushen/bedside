@@ -53,6 +53,7 @@ pub mod procs;
 pub mod query;
 pub mod series;
 pub mod storage;
+pub mod usage;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

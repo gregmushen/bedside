@@ -89,6 +89,36 @@ impl Info {
         self.get("machine_id").map(str::trim).filter(|v| !v.is_empty())
     }
 
+    /// The machine's time zone, its IANA name (`tz`, bedside after 0.3.0),
+    /// e.g. `America/Los_Angeles`. None from an older daemon or a machine
+    /// whose zone has no IANA name it can tell (Windows); the offset
+    /// ([`Info::tz_offset`]) is sent anyway.
+    ///
+    /// ```
+    /// use bedside_proto::info::Info;
+    ///
+    /// let info = Info::parse(b"tz=Asia/Kolkata\ntz_offset=19800\n");
+    /// assert_eq!((info.tz(), info.tz_offset()), (Some("Asia/Kolkata"), Some(19800)));
+    /// assert_eq!(Info::parse(b"tz_offset=-28800\n").tz(), None);
+    /// ```
+    pub fn tz(&self) -> Option<&str> {
+        self.get("tz").map(str::trim).filter(|v| !v.is_empty())
+    }
+
+    /// The machine's current UTC offset in seconds east (`tz_offset`,
+    /// bedside after 0.3.0): -28800 for Pacific standard time, 19800 for
+    /// India. It changes with daylight saving time; [`Info::tz`] names the
+    /// zone whose rules give it.
+    pub fn tz_offset(&self) -> Option<i32> {
+        self.get("tz_offset")?.trim().parse().ok().filter(|o: &i32| o.unsigned_abs() <= 26 * 3600)
+    }
+
+    /// The daemon sums agent usage over ranges the client gives
+    /// (`agent_ranges=1`, bedside after 0.3.0; [`crate::usage`]).
+    pub fn serves_agent_ranges(&self) -> bool {
+        self.serves_agents() && self.get("agent_ranges") == Some("1")
+    }
+
     /// The daemon's bedside version (`version`), e.g. `0.3.0`; the same
     /// for a development build, whose `build` key says so
     /// ([`Info::dev_build`]).

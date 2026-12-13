@@ -120,7 +120,11 @@ pub fn agents_tracker(cfg: &Config) -> Option<AgentsTracker> {
     #[cfg(feature = "agents")]
     if cfg.agents {
         crate::agents::prices::install(cfg);
-        return Some(AgentsTracker::new(crate::agents::Opts::from_config(cfg)));
+        // the daemon converts an older version's store (agents::FORMAT)
+        let o = crate::agents::Opts { migrate: true, ..crate::agents::Opts::from_config(cfg) };
+        let mut t = AgentsTracker::new(o);
+        t.set_zones(&crate::zonelog::ZoneLog::load(&cfg.data_dir));
+        return Some(t);
     }
     let _ = cfg;
     None
@@ -138,16 +142,16 @@ pub fn agents_off_msg() -> &'static str {
     }
 }
 
-/// The agents answer without a daemon: the per-day table and limits from
-/// the state file under `data_dir`.
-pub fn agents_offline_json(data_dir: &Path, now: i64, since: i64) -> String {
+/// The agents answer to `req` without a daemon: the per-day table, ranges
+/// and limits from the agents' files under `data_dir`.
+pub fn agents_offline_answer(data_dir: &Path, now: i64, req: &crate::proto::usage::AgentsRequest) -> String {
     #[cfg(feature = "agents")]
     {
-        crate::agents::offline_json(data_dir, now, since)
+        crate::agents::offline_answer(data_dir, now, req)
     }
     #[cfg(not(feature = "agents"))]
     {
-        let _ = (data_dir, since);
+        let _ = (data_dir, req);
         format!("{{\"t\":{now},\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"spark\":[],\"days\":[]}}")
     }
 }
@@ -395,17 +399,17 @@ mod off {
         pub fn match_jobs(&mut self, _now: i64, _jobs: &[crate::links::JobLink], _details: bool) -> Vec<crate::links::AgentLink> {
             match *self {}
         }
-        #[allow(clippy::too_many_arguments)]
-        pub fn write_json_with_jobs(
+        pub fn write_answer(
             &mut self,
             _out: &mut String,
             _now: i64,
-            _since: i64,
             _details: bool,
             _jobs: &[crate::links::JobLink],
-            _flags: u8,
-            _days: u16,
+            _req: &crate::proto::usage::AgentsRequest,
         ) {
+            match *self {}
+        }
+        pub fn set_zones(&mut self, _z: &crate::zonelog::ZoneLog) {
             match *self {}
         }
     }

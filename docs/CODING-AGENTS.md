@@ -5,8 +5,9 @@ bedside follows the coding agents on the host: Claude Code, Codex, Pi
 logs each agent already writes (nothing needs a provider login or a web
 request) it records tokens per minute (input, output, cache read and write,
 reasoning) and an estimated cost as series (`tok.*`), active sessions
-(`ses.*`) and Codex's plan-limit use (`lim.*`), and keeps a per-day table by
-agent, model and repository. The `a` view and `bedside agents --live` list the
+(`ses.*`) and Codex's plan-limit use (`lim.*`), and keeps a table of
+15-minute UTC buckets by agent, model and repository, which any time zone
+sums into its own days. The `a` view and `bedside agents --live` list the
 running sessions with their repository, model, state, CPU, memory and tokens.
 Logs are read incrementally (only appended bytes, newest first, at most
 `read_kib` per 5 s pass), and only the logs the system reports as changed
@@ -64,9 +65,37 @@ picks the token kinds tokens/min and the graphs count (all, input+output,
 output, ...; `agent_rate`). In the fleet view, `a` shows every host's
 sessions with a host column and the totals summed.
 
-`bedside agents --since 7d --by kind|repo|model|day` prints the per-day
-table's totals, and `bedside agents --live` the running sessions; both take
-`--json`, `--host` and `--privacy 1`. With privacy on (`p`, `--privacy`),
+`bedside agents --since 7d --by kind|repo|model|day` prints the table's
+totals, and `bedside agents --live` the running sessions; both take
+`--json`, `--host` and `--privacy 1`.
+
+## Days and time zones
+
+Usage is kept in UTC 15-minute buckets, so a day is whatever day you look
+at it in: `--tz` (`bedside agents`, the TUI; the config's `tz`) picks the
+zone, by default the viewer's own (`local`), else `host` (the host's),
+`UTC`, an IANA name or an offset (docs/CLI.md). The client works out each
+day's first and last instant in that zone, DST changes included, and the
+daemon sums the buckets between them (docs/PROTOCOL.md, "Usage ranges"),
+so a fleet in several zones shows one set of days. A session counts once
+per local day of its host (at its first response that day). What stays
+on the host's own wall clock: "today" of the cost alert rules
+(`agents.cost.today`) and quiet hours (docs/ALERTS.md). The daemon notes
+the host's zone and when it changes (`<data>/tz`, FORMAT.md), so a laptop
+that travels keeps each past day where it was spent.
+
+**After upgrading** from a version with per-day totals, the daemon
+converts its store once at its next start: it moves the older files to
+`agents.pre-utc/` in the data directory, reads every agent log again from
+its start (logs back to `[retention] agents`; minutes for gigabytes of
+logs, read a slice at a time while the daemon samples and answers as
+usual; the totals grow meanwhile and `bedside agents` says so), and
+keeps the older per-day totals only of days and agents whose logs are
+gone, as one bucket at the start of that day marked approximate (`≈` in
+`bedside agents`, `"approx": true` in JSON). Days with logs come out the
+same as before in the host's zone, or more where the older version had
+missed logs. Delete `agents.pre-utc/` once you will not go back to the
+older version (going back: stop the daemon, put it back as `agents/`). With privacy on (`p`, `--privacy`),
 repository paths, worktrees, branches and session titles are not sent by
 the daemon at all, and over TCP, by default, only to a client that
 authenticated with a token over an encrypted session (the daemon's
@@ -121,11 +150,11 @@ from the logs still on disk; `--since 400d --days-only` does only that.
 
 ## What it keeps
 
-The tracker keeps where it got to in each log, the recent per-day rows
+The tracker keeps where it got to in each log, the recent 15-minute rows
 and the sessions it has seen under `agents/` in the data directory: a
 `state` file and an append-only `journal` of what changed since, folded
 into the state file daily and when the journal outgrows it, so a save
-every few minutes writes only the changes. Older per-day rows (`days`),
+every few minutes writes only the changes. Older rows (`days`),
 logs not written for a week (`cold`) and counted Claude responses (`seen`)
 have files of their own that are rewritten only when they change.
 [FORMAT.md](FORMAT.md) describes the files.
