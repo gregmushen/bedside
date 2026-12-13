@@ -27,9 +27,10 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("j  a", "jobs · agents view"),
         ]
     } else if st.show_jobs {
+        let detail = if st.show_fleet { st.fleet.as_ref().is_some_and(|f| f.jobs.detail.is_some()) } else { st.jobs.detail.is_some() };
         vec![
-            ("↑↓ PgUp/Dn", if st.show_fleet { "scroll the jobs · Home/End" } else { "select a job · Home/End" }),
-            ("Enter  Esc", "the job's graphs and totals · back to the list"),
+            ("↑↓ PgUp/Dn", if detail { "previous · next job of the list · Home/End" } else { "select a job · Home/End" }),
+            ("Enter  Esc", if st.show_fleet { "the job's graphs and totals (from its host) · back" } else { "the job's graphs and totals · back to the list" }),
             ("j  a", "back · agents view"),
             ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
         ]

@@ -45,7 +45,7 @@ row back to the view.
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
 | `s` | one scale for download and upload (btop view) |
-| `j` | jobs view (in it, `↑` `↓` select a job and `Enter` opens its graphs and totals, `Esc` goes back; `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
+| `j` | jobs view (in it, `↑` `↓` select a job and `Enter` opens its graphs and totals, where `↑` `↓` show the previous and next job, `Esc` goes back; `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host, each opened from its own host) |
 | `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); each totals row ends with its sessions, requests and active hours (`4 sessions  8.2k reqs · 32h active`; the requests and hours go first when narrow); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `b` | ports view: every listening TCP and UDP socket with its pid, program and command line (in it, `o` `n` sort by port or program, the same key again reverses; `/` filters as you type, on what is shown; `Esc` clears the filter, then goes back) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
@@ -63,7 +63,7 @@ row back to the view.
 | `Space` `u` `%` | process box: pause the list / keep the order (lazy sort) / memory as % |
 | `i` / `I` | net box: cycle the interface shown / disk box: mirrored read and write graphs |
 | `!` | the host's alerts, on hosts with alert rules (docs/ALERTS.md) |
-| `↑` `↓` `PgUp` `PgDn` | scroll the jobs or agents list, else the process list while it is on screen, else a page taller than the window |
+| `↑` `↓` `PgUp` `PgDn` | select a job in the jobs list (the previous or next job in a job's graphs), scroll the agents list, else the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
 | `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`); saved as `panels` in `[btop]` |
 
@@ -204,7 +204,15 @@ process listens on, from the same answers.
 ## A job's graphs and totals
 
 In the jobs view `↑` `↓` select a job of the last 24 hours (its name is
-highlighted) and `Enter` opens it; `Esc` goes back to the list. The
+highlighted) and `Enter` opens it; `Esc` goes back to the list, with the
+job shown last selected. In it `↑` `↓` show the previous and next job of
+the list in its place, in the list's order (running jobs, busiest first,
+then those that ended, newest first), `PgUp` `PgDn` a page of the list
+and `Home` `End` the first and last; they stop at either end rather than
+wrap around. The title says where the job is in the list (`3 of 58`); it
+stays on its job when the list re-sorts or the job ends, and an answer
+for a job browsed past is dropped. The mouse wheel does not change the
+job. The
 screen has who and when (lease, unit, agent-coord agent, repository,
 coding-agent session and locks; the agent and repository only where the
 daemon's `[api] agent_details` sends them), graphs of its CPU cores,
@@ -212,7 +220,7 @@ memory, GPU busy (when it used a GPU) and power over its lifetime from
 the daemon's `k` request, and its totals:
 
 ```
-gpu-box · jobs · perf-stalls-13 fixture server                     running 20m31s
+gpu-box · jobs · perf-stalls-13 fixture server            1 of 12 · running 20m31s
 L51560 · agent-coord-L51560-2156697.scope · agent perf-stalls-13 · repo primed
 started 19:10:02 · wall 20m31s · reserved 2.0 cores 3.0G
 ── cpu cores ──────────────────────────────── max 2.31 · reserved 2.0 · top 5 ─
@@ -223,7 +231,7 @@ cores avg 0.62 · p95 1.25 · max 2.31 · cpu user 601.3s · sys 162.0s
 mem avg 1.1G · peak 1.3G · io read 0B · written 0B
 energy cpu 2.41Wh · gpu 0.00Wh · total 2.41Wh · cost $0.0013
 pressure stalls cpu 48.5s · mem 0.2s · io 1.1s · now cpu 5% mem 0% io 5%
-Esc back · q quits · updates live
+Esc back · ↑↓ previous/next job · q quits · updates live
 ```
 
 - The totals: cores used on average, at the 95th percentile and at most;
@@ -237,8 +245,11 @@ Esc back · q quits · updates live
   again every 10 s. When it ends the screen says so and asks for the
   whole series once more.
 - The graphs share the rows the totals leave; a short window drops power,
-  then the GPU graph. The fleet's jobs and the totals by label have no
-  drill-down: open the host (`1`–`9`) for one.
+  then the GPU graph. The totals by label have no drill-down.
+- In the fleet's jobs view (`f`, then `j`) `↑` `↓` select a job and
+  `Enter` opens it the same way: its series comes from the host it ran
+  on, the title names that host (`host 2` at privacy 1) with the job's
+  place in the fleet's list, and `↑` `↓` go on across hosts.
 - At privacy 1 the label, agent, repository and session show as `job 1`,
   `agent 1`, `repo 1`, `session 1`; the unit is left out and locks are
   only counted.

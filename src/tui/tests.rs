@@ -1396,6 +1396,62 @@ fn ports_view_detail_card_ports_and_job_drill_down_keys() {
     assert_eq!(history_tier(b"short"), None);
 }
 
+/// In a job's drill-down the arrows show the previous and next job in its
+/// place (the wheel does not), `?` says so; the fleet's jobs view selects
+/// a job with the arrows and Enter opens it too, Esc and `j` close it.
+#[test]
+fn job_drill_down_keys_browse_jobs_here_and_in_the_fleet() {
+    use super::fixtures::{GPU_JOBS, NOW};
+    let cfg = Config::default();
+    let mut st = fake_state(&cfg, false);
+    let mut s = Screen::default();
+    s.resize(120, 40);
+    st.jobs.on_jobs_at(GPU_JOBS.as_bytes(), NOW);
+    st.on_keys(b"j");
+    st.draw(&mut s);
+    st.on_keys(b"\r");
+    st.on_keys(b"\x1b[B");
+    st.draw(&mut s);
+    let t = frame_text(&s);
+    assert!(t.starts_with("gpu-box · jobs · train-eval moss") && t.lines().next().unwrap().contains(" 2 of 3 · ended "), "{t}");
+    // a wheel step does not move to another job
+    st.on_keys(b"\x1b[<65;10;5M");
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
+    st.on_keys(b"?");
+    st.draw(&mut s);
+    assert!(frame_text(&s).contains("previous · next job of the list"), "{}", frame_text(&s));
+    st.on_keys(b"?");
+    st.on_keys(b"\x1b[A");
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · jobs · gate browser"), "{}", frame_text(&s));
+    st.on_keys(b"\x1b[B\x1b[B");
+    assert!(st.on_esc());
+    assert!(st.jobs.detail.is_none() && st.jobs.sel == 2);
+    // the fleet's jobs: the same, from the job's own host
+    let mut feed = jobsview::Feed::default();
+    feed.merge(GPU_JOBS.as_bytes(), NOW);
+    st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
+    st.show_fleet = true;
+    let ff = jobsview::FleetFeed { idx: 0, label: "gpu-box".into(), feed: &feed, price: None, cur: "$".into(), macos: false };
+    st.fleet.as_mut().unwrap().jobs.set_fleet(&[ff], 0);
+    st.on_keys(b"\x1b[B\r");
+    let f = st.fleet.as_ref().unwrap();
+    assert_eq!((f.jobs.sel, f.jobs.detail_host()), (1, Some(0)));
+    st.draw(&mut s);
+    assert!(frame_text(&s).starts_with("gpu-box · jobs · train-eval moss"), "{}", frame_text(&s));
+    st.on_keys(b"\x1b[B");
+    st.draw(&mut s);
+    assert!(frame_text(&s).lines().next().unwrap().contains(" 3 of 3 · ended "), "{}", frame_text(&s));
+    assert!(st.on_esc());
+    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_none() && st.show_jobs && st.show_fleet);
+    assert_eq!(st.fleet.as_ref().unwrap().jobs.sel, 2);
+    st.on_keys(b"\r");
+    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_some());
+    st.on_keys(b"j");
+    assert!(st.fleet.as_ref().unwrap().jobs.detail.is_none() && !st.show_jobs);
+}
+
 #[test]
 fn zoom_goes_out_to_a_year_and_not_past_the_oldest_data() {
     assert_eq!(Mode::Mo1.step(1), Mode::Mo3);

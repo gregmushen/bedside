@@ -128,6 +128,12 @@ pub struct FHost {
     agents: SubAnswer,
     jobs: SubAnswer,
     jobs_feed: super::jobsview::Feed,
+    /// a job's series (`k` answers; None: `E NoJobs`) for the fleet's job
+    /// drill-down, handed to it after each read
+    job_series: Vec<Option<proto::RFrame>>,
+    /// a connection opened since the drill-down last looked: what it
+    /// asked of this host on the old one never comes
+    fresh_conn: bool,
     /// when the jobs' totals by label were last asked for (a long period)
     groups_req_ns: u64,
     /// the table's running jobs: when last asked (every 15 s)
@@ -197,6 +203,8 @@ impl FHost {
             agents: SubAnswer::default(),
             jobs: SubAnswer::default(),
             jobs_feed: Default::default(),
+            job_series: Vec::new(),
+            fresh_conn: false,
             groups_req_ns: 0,
             live_jobs_req_ns: 0,
             period_req_ns: 0,
@@ -276,6 +284,7 @@ impl FHost {
         self.conn = Some(cn);
         // answers asked for on the last connection never come
         self.pending = 0;
+        self.fresh_conn = true;
         self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
@@ -776,23 +785,35 @@ impl Fleet {
                 h.established(Stream::Tcp(tcp));
                 continue;
             }
-            if let Some(cn) = h.conn.as_mut() {
-                match cn.fill(proto::ms(0)) {
-                    Ok(Fill::Ready) => {
-                        h.last_frame_ns = sys::mono_ns();
-                        let before = (h.agents.at_ns, h.jobs.at_ns);
-                        drain(h);
-                        if before != (h.agents.at_ns, h.jobs.at_ns) {
-                            self.sub_dirty = true;
-                        }
-                        self.mark_dups();
-                    }
-                    Ok(Fill::Eof) | Err(_) => h.lost(),
-                    Ok(Fill::WouldBlock) => {}
-                }
-            }
+            self.read_host(hi, 0);
         }
         changed
+    }
+
+    /// Read what host `hi`'s connection has (waiting at most `ms`): its
+    /// frames, and a job's series to the jobs' drill-down.
+    fn read_host(&mut self, hi: usize, ms: u64) {
+        let h = &mut self.hosts[hi];
+        let Some(cn) = h.conn.as_mut() else { return };
+        match cn.fill(proto::ms(ms)) {
+            Ok(Fill::Ready) => {
+                h.last_frame_ns = sys::mono_ns();
+                let before = (h.agents.at_ns, h.jobs.at_ns);
+                drain(h);
+                if before != (h.agents.at_ns, h.jobs.at_ns) {
+                    self.sub_dirty = true;
+                }
+                for f in std::mem::take(&mut self.hosts[hi].job_series) {
+                    match f {
+                        Some(f) => self.jobs.on_series_from(hi, &f),
+                        None => self.jobs.on_series_error_from(hi),
+                    }
+                }
+                self.mark_dups();
+            }
+            Ok(Fill::Eof) | Err(_) => h.lost(),
+            Ok(Fill::WouldBlock) => {}
+        }
     }
 
     /// Timers: pending connects that took too long, silent connections,
@@ -962,6 +983,21 @@ impl Fleet {
             return;
         }
         let now = sys::mono_ns();
+        // a host connected anew: the drill-down asks it again
+        for (i, h) in self.hosts.iter_mut().enumerate() {
+            if std::mem::take(&mut h.fresh_conn) {
+                self.jobs.host_reconnected(i);
+            }
+        }
+        // the jobs' drill-down: its job's series, from that job's host
+        if sub == Sub::Jobs
+            && let Some(h) = self.jobs.detail_host().and_then(|i| self.hosts.get_mut(i))
+            && h.hs.is_none()
+            && h.state == HostState::Live
+            && let Some(cn) = h.conn.as_mut()
+        {
+            self.jobs.ask_series(cn, now);
+        }
         let days = self.jobs.days(o.job_days);
         let table_on = self.table_on;
         let pdays = self.period_days(o.agent_days);
@@ -1072,11 +1108,22 @@ impl Fleet {
                 self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label(privacy).into_owned(), h.agents.raw.as_slice())).collect();
             self.agents.set_fleet(&answers, o.agent_days);
         } else {
-            let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
-            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label(privacy).into_owned(), &h.jobs_feed)).collect();
-            let prices: Vec<(Option<f64>, String)> =
-                shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
-            self.jobs.set_fleet(&feeds, &prices, o.job_days);
+            let feeds: Vec<super::jobsview::FleetFeed> = self
+                .hosts
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| !h.dup && h.jobs_feed.have())
+                .map(|(idx, h)| super::jobsview::FleetFeed {
+                    idx,
+                    label: h.label(privacy).into_owned(),
+                    feed: &h.jobs_feed,
+                    price: h.info.num("price_per_kwh"),
+                    cur: h.info.get("currency").unwrap_or("$").to_string(),
+                    macos: h.info.get("os") == Some("macos"),
+                })
+                .collect();
+            self.jobs.set_fleet(&feeds, o.job_days);
+            self.jobs.host_labels = self.hosts.iter().map(|h| h.label(privacy).into_owned()).collect();
             self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("jobs") == Some("1"));
         }
     }
@@ -1099,7 +1146,9 @@ impl Fleet {
                     Sub::Cards | Sub::Period => return h.pending != 0,
                 };
                 on && a.at_ns == 0
-            });
+            }) || sub == Sub::Jobs
+                && self.jobs.waiting_series()
+                && self.jobs.detail_host().and_then(|i| self.hosts.get(i)).is_some_and(|h| h.conn.is_some());
             if !waiting {
                 break;
             }
@@ -1207,6 +1256,16 @@ fn drain(h: &mut FHost) {
                         push_hist(h);
                     }
                 }
+            }
+            // one job's series (`k`, the jobs' drill-down): its tier says so
+            resp::COMPACT if super::conn::history_tier(&p) == Some(b"job") => {
+                if let Ok(f) = proto::decode_history(&p) {
+                    h.job_series.push(Some(f));
+                }
+            }
+            resp::ERR if p == b"NoJobs" => {
+                h.pending = 0;
+                h.job_series.push(None);
             }
             resp::COMPACT => {
                 if let Ok(r) = proto::decode_history(&p) {
@@ -2217,6 +2276,120 @@ mod tests {
         f.rebuild_sub(&crate::tui::btheme::Opts::DEFAULT, 0);
         assert!(f.jobs.feed.have());
         assert_eq!(f.jobs.feed.since(now), end - 120);
+    }
+
+    /// The fleet's job drill-down asks the job's own host for its series
+    /// (`k`), browses to a job of another host and asks that one; a late
+    /// answer from the first host is dropped, the second's is shown, and
+    /// a reconnected host is asked again.
+    #[test]
+    fn fleet_job_drill_down_asks_each_jobs_own_host() {
+        use crate::tui::fixtures::{GPU_JOBS, GPU_K_L51544, GPU_K_L51563, MAC_JOBS, MAC_K_L1148, NOW};
+        use std::io::{Read, Write};
+        let o = crate::tui::btheme::Opts::DEFAULT;
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1"), ("mac", "127.0.0.1:2")]));
+        let mut srvs = Vec::new();
+        for (i, (info, jobs)) in [(&b"host=gpu-box\njobs=1\n"[..], GPU_JOBS), (&b"host=mac\nos=macos\njobs=1\n"[..], MAC_JOBS)].into_iter().enumerate() {
+            fake_host(&mut f, i, b'n');
+            let (a, srv) = crate::sys::LocalStream::pair().unwrap();
+            srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+            let h = &mut f.hosts[i];
+            h.info.set(info);
+            h.conn = Some(Conn::new(Stream::Local(a)));
+            h.jobs_feed.merge(jobs.as_bytes(), NOW);
+            h.jobs.at_ns = sys::mono_ns();
+            srvs.push(Some(srv));
+        }
+        f.mark_dups();
+        f.open = true;
+        f.sub_dirty = true;
+        f.rebuild_sub(&o, 0);
+        // gpu-box's running job, then the ended ones newest first: the
+        // Mac's, then gpu-box's two
+        assert_eq!(f.jobs.feed.running(), 1);
+        assert!(f.jobs.open(0));
+        assert_eq!(f.jobs.detail_host(), Some(0));
+        // the `k` asked (the jobs requests besides are skipped)
+        fn asked(srv: &mut crate::sys::LocalStream) -> String {
+            loop {
+                let mut len = [0u8; 4];
+                srv.read_exact(&mut len).unwrap();
+                let mut fr = vec![0u8; u32::from_le_bytes(len) as usize];
+                srv.read_exact(&mut fr).unwrap();
+                if fr[0] == proto::req::JOB_SERIES {
+                    return String::from_utf8(fr[3..].to_vec()).unwrap();
+                }
+            }
+        }
+        // host `hi` answers with these series (written on a thread: they
+        // are larger than a socket pair's buffer), read as they come
+        fn answer(f: &mut Fleet, srvs: &mut [Option<crate::sys::LocalStream>], hi: usize, texts: &[&'static str]) {
+            let mut srv = srvs[hi].take().unwrap();
+            let texts = texts.to_vec();
+            let t = std::thread::spawn(move || {
+                for text in texts {
+                    let p = crate::tui::fixtures::history(text);
+                    let mut fr = ((p.len() + 1) as u32).to_le_bytes().to_vec();
+                    fr.push(resp::COMPACT);
+                    fr.extend_from_slice(&p);
+                    srv.write_all(&fr).unwrap();
+                }
+                srv
+            });
+            while !t.is_finished() {
+                f.read_host(hi, 20);
+            }
+            for _ in 0..5 {
+                f.read_host(hi, 20);
+            }
+            srvs[hi] = Some(t.join().unwrap());
+        }
+        let frame = |f: &Fleet| {
+            let mut s = Screen::default();
+            s.resize(100, 30);
+            f.jobs.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), None, "$", false);
+            (0..s.h).map(|y| screen_line(&s, y) + "\n").collect::<String>()
+        };
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(srvs[0].as_mut().unwrap()), "agent-coord-L51563-2166640.scope");
+        // down to the Mac's job: asked of the Mac; then gpu-box's again
+        assert!(f.jobs.nav(Nav::Down, 0));
+        assert_eq!(f.jobs.detail_host(), Some(1));
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(srvs[1].as_mut().unwrap()), "L1148");
+        assert!(f.jobs.nav(Nav::Down, 0));
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(srvs[0].as_mut().unwrap()), "L51544");
+        // the Mac answers late: not gpu-box's job
+        answer(&mut f, &mut srvs, 1, &[MAC_K_L1148]);
+        assert!(f.jobs.waiting_series());
+        // gpu-box answers in order: its first job's (dropped), then this one's
+        answer(&mut f, &mut srvs, 0, &[GPU_K_L51563, GPU_K_L51544]);
+        assert!(!f.jobs.waiting_series());
+        let all = frame(&f);
+        assert!(all.starts_with("gpu-box · jobs · train-eval moss") && all.contains(" 3 of 4 · ended "), "{all}");
+        assert!(all.contains("── gpu busy % "), "{all}");
+        // back up to the Mac's: asked again, shown as a Mac job
+        assert!(f.jobs.nav(Nav::Up, 0));
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(srvs[1].as_mut().unwrap()), "L1148");
+        answer(&mut f, &mut srvs, 1, &[MAC_K_L1148]);
+        assert!(!f.jobs.waiting_series());
+        let all = frame(&f);
+        assert!(all.starts_with("mac · jobs · agent-coord go test") && all.contains(" 2 of 4 · ended "), "{all}");
+        assert!(all.contains("pressure stalls: not measured on macOS"), "{all}");
+        // to gpu-box's last; its connection drops before the answer: the
+        // new connection is asked again
+        assert!(f.jobs.nav(Nav::End, 0));
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(srvs[0].as_mut().unwrap()), "agent-coord-L51520-1964692.scope");
+        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        f.hosts[0].established(Stream::Local(a));
+        f.hosts[0].hs = None;
+        f.hosts[0].state = HostState::Live;
+        f.set_sub(Sub::Jobs, &o);
+        assert_eq!(asked(&mut srv), "agent-coord-L51520-1964692.scope");
     }
 
     #[test]
