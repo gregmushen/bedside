@@ -63,6 +63,11 @@ fn scratch(tag: &str) -> Scratch {
     Scratch(d)
 }
 
+/// A port that was free a moment ago, for a daemon's `[api] listen`. The
+/// probe's socket can outlive this call: macOS has no SOCK_CLOEXEC, so a
+/// child another test thread spawns between the probe's socket() and its
+/// close-on-exec flag inherits the socket and holds the port while it runs
+/// (#209). A daemon is started on one with [`start_daemon_listening`].
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
@@ -98,6 +103,23 @@ fn start_daemon(dir: &Path, sock: &Path) -> Daemon {
     Daemon(child)
 }
 
+/// A daemon with the config `cfg(port)`, answering on its local socket and
+/// listening on `port`: another free port while the one tried was still
+/// held (see [`free_port`]).
+fn start_daemon_listening(dir: &Path, sock: &Path, port: &mut u16, cfg: impl Fn(u16) -> String) -> Daemon {
+    for _ in 0..10 {
+        std::fs::write(dir.join("config.toml"), cfg(*port)).unwrap();
+        let d = start_daemon(dir, sock);
+        // past its local socket's hello, it has tried its TCP ports
+        wait_for("the daemon's local socket", || bedside_client::Client::open(sock.to_str().unwrap(), None).is_ok(), 20);
+        if !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on") {
+            return d;
+        }
+        *port = free_port();
+    }
+    panic!("no free port in 10 tries: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+}
+
 fn wait_for(what: &str, mut f: impl FnMut() -> bool, secs: u64) {
     let until = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < until {
@@ -130,23 +152,21 @@ fn read_frame(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 fn auth_required_daemon_over_tcp() {
     let s = scratch("auth");
     let dir = &s.0;
-    let port = free_port();
+    let mut port = free_port();
     let sock = dir.join("sock");
     let tokens = dir.join("tokens");
-    let addr = format!("127.0.0.1:{port}");
     // the TUI treats [hosts] entries on 127.x as this machine's local
     // socket, so its checks use the IPv6 loopback
-    let addr6 = format!("[::1]:{port}");
-    std::fs::write(
-        dir.join("config.toml"),
+    let cfg = |port: u16| {
+        let (addr, addr6) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
         format!(
             "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\nbox6 = {{ addr = \"{addr6}\", token = \"file:{}\" }}\nbare6 = \"{addr6}\"\n",
             tokens.display(),
             dir.join("key").display(),
             dir.join("key").display()
-        ),
-    )
-    .unwrap();
+        )
+    };
+    std::fs::write(dir.join("config.toml"), cfg(port)).unwrap();
 
     // token add prints the client's key line once; it goes into a 0600 key file
     let o = bedside(dir, &["token", "add", "laptop"]);
@@ -166,10 +186,8 @@ fn auth_required_daemon_over_tcp() {
     let l = String::from_utf8_lossy(&o.stdout);
     assert!(l.contains("laptop") && l.contains("phone") && !l.contains(key_line.split(' ').nth(1).unwrap().trim()), "list shows no secrets: {l}");
 
-    let _d = start_daemon(dir, &sock);
-    // Windows: the local address is a named pipe, not a file; the daemon
-    // opens it before its TCP ports
-    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && (cfg!(windows) || sock.exists()), 20);
+    let _d = start_daemon_listening(dir, &sock, &mut port, cfg);
+    let (addr, addr6) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
     // export and summary need two samples; the daemon takes one a second, later
     // on a busy machine, so wait until an export shows them rather than sleeping
     let until = Instant::now() + Duration::from_secs(30);
@@ -380,27 +398,25 @@ fn connect_stdio_bridges_to_the_local_daemon() {
 fn encrypted_sessions_over_tcp() {
     let s = scratch("enc");
     let dir = &s.0;
-    let port = free_port();
+    let mut port = free_port();
     let sock = dir.join("sock");
     let tokens = dir.join("tokens");
-    let addr = format!("127.0.0.1:{port}");
-    let addr6 = format!("[::1]:{port}");
     let key = dir.join("key");
-    std::fs::write(
-        dir.join("config.toml"),
+    let cfg = |port: u16| {
+        let (addr, addr6) = (format!("127.0.0.1:{port}"), format!("[::1]:{port}"));
         format!(
             "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\ntokens = \"{}\"\n[hosts]\nenc = {{ addr = \"{addr}\", token = \"file:{k}\" }}\nenc6 = {{ addr = \"{addr6}\", token = \"file:{k}\" }}\n",
             tokens.display(),
             k = key.display()
-        ),
-    )
-    .unwrap();
+        )
+    };
+    std::fs::write(dir.join("config.toml"), cfg(port)).unwrap();
     let o = bedside(dir, &["token", "add", "laptop"]);
     assert!(o.status.success(), "{}", text(&o));
     std::fs::write(&key, &o.stdout).unwrap();
     chmod(&key, 0o600);
-    let _d = start_daemon(dir, &sock);
-    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && (cfg!(windows) || sock.exists()), 20);
+    let _d = start_daemon_listening(dir, &sock, &mut port, cfg);
+    let addr6 = format!("[::1]:{port}");
     let until = Instant::now() + Duration::from_secs(30);
     loop {
         let o = bedside(dir, &["export", "--host", "enc", "--metrics", "cpu,mem.used", "--csv", "--since", "5m"]);
@@ -424,16 +440,11 @@ fn encrypted_sessions_over_tcp() {
     // a daemon with auth off: a host with a token is not served in the clear
     let s2 = scratch("encoff");
     let dir2 = &s2.0;
-    let port2 = free_port();
-    let addr2 = format!("127.0.0.1:{port2}");
-    std::fs::write(
-        dir2.join("config.toml"),
-        format!("[api]\nlisten = [\"{addr2}\"]\nauth = \"off\"\n[hosts]\nbox = {{ addr = \"{addr2}\", token = \"file:{}\" }}\n", key.display()),
-    )
-    .unwrap();
+    let mut port2 = free_port();
     let sock2 = dir2.join("sock");
-    let _d2 = start_daemon(dir2, &sock2);
-    wait_for("the second daemon's TCP port", || TcpStream::connect(&addr2).is_ok(), 20);
+    let _d2 = start_daemon_listening(dir2, &sock2, &mut port2, |p| {
+        format!("[api]\nlisten = [\"127.0.0.1:{p}\"]\nauth = \"off\"\n[hosts]\nbox = {{ addr = \"127.0.0.1:{p}\", token = \"file:{}\" }}\n", key.display())
+    });
     let o = bedside(dir2, &["export", "--host", "box", "--metrics", "cpu", "--csv", "--since", "5m"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("not connecting in the clear"), "{}", text(&o));
 }

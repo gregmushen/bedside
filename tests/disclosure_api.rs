@@ -40,8 +40,19 @@ impl Drop for Daemon {
     }
 }
 
+/// A port that was free a moment ago, for a daemon's `[api] listen`. The
+/// probe's socket can outlive this call: macOS has no SOCK_CLOEXEC, so a
+/// child another test thread spawns between the probe's socket() and its
+/// close-on-exec flag inherits the socket and holds the port while it runs
+/// (#209). [`listening`] says whether the daemon got it.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Whether the daemon in `dir`, already answering on its local socket (so
+/// past binding its TCP ports), took every port it was given.
+fn listening(dir: &Path) -> bool {
+    !std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default().contains("cannot listen on")
 }
 
 /// `bedside ARGS` on the scratch directory `dir`, in its own home.
@@ -77,13 +88,10 @@ fn setup(tag: &str, api: &str) -> Setup {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("home")).unwrap();
     let s = Scratch(dir.clone());
-    let addr = format!("127.0.0.1:{}", free_port());
     let tokens = dir.join("tokens");
-    std::fs::write(
-        dir.join("config.toml"),
-        format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\ntokens = \"{}\"\n{api}\n", tokens.display().to_string().replace('\\', "/")),
-    )
-    .unwrap();
+    let cfg = |addr: &str| format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\ntokens = \"{}\"\n{api}\n", tokens.display().to_string().replace('\\', "/"));
+    let mut addr = format!("127.0.0.1:{}", free_port());
+    std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
     if api.contains("auth = \"required\"") {
         let o = command(&dir, &["token", "add", "laptop"]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -94,18 +102,27 @@ fn setup(tag: &str, api: &str) -> Setup {
             std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
     }
-    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let mut cmd = command(&dir, &["daemon", "--interval", "1"]);
-    cmd.env(VAR, VAL).stdout(log.try_clone().unwrap()).stderr(log);
-    let d = Daemon(cmd.spawn().unwrap());
-    let pid = d.0.id();
     let sock = dir.join("sock").to_str().unwrap().to_string();
-    let until = Instant::now() + Duration::from_secs(20);
-    while Client::open(&sock, None).is_err() || std::net::TcpStream::connect(&addr).is_err() {
-        assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
-        std::thread::sleep(Duration::from_millis(100));
+    // a port the daemon could not take (see free_port): another
+    for _ in 0..10 {
+        let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+        let mut cmd = command(&dir, &["daemon", "--interval", "1"]);
+        cmd.env(VAR, VAL).stdout(log.try_clone().unwrap()).stderr(log);
+        let d = Daemon(cmd.spawn().unwrap());
+        let pid = d.0.id();
+        let until = Instant::now() + Duration::from_secs(20);
+        while Client::open(&sock, None).is_err() {
+            assert!(Instant::now() < until, "no daemon after 20 s: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if listening(&dir) {
+            return Setup { _s: s, dir, addr, pid, _d: d };
+        }
+        drop(d);
+        addr = format!("127.0.0.1:{}", free_port());
+        std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
     }
-    Setup { _s: s, dir, addr, pid, _d: d }
+    panic!("no free port in 10 tries: {}", std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default());
 }
 
 /// How a test client connects.
@@ -292,9 +309,10 @@ fn protocol_3_peers_are_told_to_upgrade() {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let _s = Scratch(dir.clone());
-        let addr = format!("127.0.0.1:{}", free_port());
+        let mut addr = format!("127.0.0.1:{}", free_port());
         let tokens = dir.join("tokens").display().to_string().replace('\\', "/");
-        std::fs::write(dir.join("config.toml"), format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\nauth = \"{auth}\"\ntokens = \"{tokens}\"\n")).unwrap();
+        let cfg = |addr: &str| format!("jobs = false\n[api]\nlisten = [\"{addr}\"]\nauth = \"{auth}\"\ntokens = \"{tokens}\"\n");
+        std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
         let o = command_of(&old, &dir, &["token", "add", "laptop"]).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         std::fs::write(dir.join("key"), &o.stdout).unwrap();
@@ -303,13 +321,26 @@ fn protocol_3_peers_are_told_to_upgrade() {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-        let _d = Daemon(command_of(&old, &dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
-        let until = Instant::now() + Duration::from_secs(20);
-        while std::net::TcpStream::connect(&addr).is_err() {
-            assert!(Instant::now() < until, "no old daemon after 20 s");
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // a port the daemon could not take (see free_port): another
+        let mut tries = 0;
+        let _d = loop {
+            let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+            let d = Daemon(command_of(&old, &dir, &["daemon", "--interval", "1"]).stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
+            // its local socket answers (refusing this client): its TCP ports are tried
+            let until = Instant::now() + Duration::from_secs(20);
+            while matches!(Client::open(dir.join("sock").to_str().unwrap(), None), Err(ConnError::Io(_))) {
+                assert!(Instant::now() < until, "no old daemon after 20 s");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if listening(&dir) {
+                break d;
+            }
+            tries += 1;
+            assert!(tries < 10, "no free port in 10 tries");
+            drop(d);
+            addr = format!("127.0.0.1:{}", free_port());
+            std::fs::write(dir.join("config.toml"), cfg(&addr)).unwrap();
+        };
         let tcp: Addr = addr.parse().unwrap();
         let token = (auth == "required").then(|| TokenSpec::File(dir.join("key")));
         let e = Client::connect_with_token(&tcp, token.as_ref()).err().expect("an old daemon refused");
