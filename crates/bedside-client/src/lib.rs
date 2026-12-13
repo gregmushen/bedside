@@ -191,10 +191,10 @@
 //!
 //! - `remote` (on by default): TCP connections to other hosts
 //!   (`host[:port]`, [`Addr::Tcp`]) and tokens, with the encrypted session
-//!   a token sets up ([`secure`]). Without it the crate reaches the local
+//!   a token sets up (the `secure` module). Without it the crate reaches the local
 //!   daemon and a command such as `ssh HOST bedside connect --stdio`
 //!   only, and depends on `libc` (Unix) and `bedside-proto` alone.
-//! - `testing`: [`testing::FakeDaemon`], a fake daemon on a socket pair
+//! - `testing`: `testing::FakeDaemon`, a fake daemon on a socket pair
 //!   for the tests of programs that use this crate.
 //!
 //! # Compatibility of the types
