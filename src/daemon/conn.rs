@@ -106,6 +106,8 @@ pub(super) struct Client {
     /// bytes of `out` already written to the socket
     pub(super) out_pos: usize,
     pub(super) subscribed: bool,
+    /// it asked for events: those not yet in `out`
+    pub(super) events: Option<Box<super::events::Queue>>,
     pub(super) dir_gen: u32,
     pub(super) tcp: bool,
     pub(super) dead: bool,
@@ -146,6 +148,7 @@ impl Client {
             out: Vec::new(),
             out_pos: 0,
             subscribed: false,
+            events: None,
             dir_gen: u32::MAX,
             tcp,
             dead: false,
