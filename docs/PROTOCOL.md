@@ -316,19 +316,12 @@ request with bytes left over, or too few, is answered `E` `Corrupt`.
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n, u16 count, count × u32 pid (at most 256; 0: every process, see [By pid](#by-pid)) | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), u16 days (with 2 and not 0: a period of the last that many days too, named `<days>d`), u16 count, count × i64 bounds (at most 4096; below) | `G`; with `periods`, `oldest`: the first day kept |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days; 0x10, 0x20, 0x40 = leave input, cached input or output tokens out of the rates: `tok_min`, `spark`), u16 days (with 2 and not 0: a period of the last that many days too, named `<days>d`), u8 by, u16 n, n × (i64 from, i64 to) (at most 4096 ranges; see [Usage ranges](#usage-ranges)) | `G`; with `periods`, `oldest`: the first day kept; with ranges, `ranges` and `oldest_t` |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 | `w`  | alerts      | none | `W`; `E` `NoAlerts` from a daemon without alert rules |
 | `t`  | listening sockets | u16 n, n × str16 environment variable name (at most 32; see "Listening sockets") | `T` |
 | `v`  | storage facts | none | `V` (daemons with `storage_cfg=1`); over TCP always `E` `LocalOnly` |
 | `u`  | set storage | text (see "Storage settings") | `O`; over TCP always `E` `LocalOnly` |
-
-`g`'s bounds are reserved for day buckets in the client's time zone: a
-client may send the Unix times (seconds) where its days start, ascending,
-so per-day rows follow its calendar rather than the daemon's. bedside
-0.4.0 reads and checks the list (a count over 4096, or a payload of
-another length, is `E` `Corrupt`) and otherwise ignores it; clients send
-a count of 0.
 
 The info says which of `j`, `p`, `n`, `g` and `w` a daemon serves
 (`jobs=1`; `procs=…`; `sensors=1`, absent where the platform has no
@@ -419,7 +412,10 @@ A waiting session's message names its place and title ("claude session
 in bedside/wt1 (fix the flaky test) waiting for input for 2m"); to a
 client that `[api] agent_details` keeps the details from (as for `g`,
 below) the subject is `agents.<kind>` and the message "claude session
-waiting for input for 2m".
+waiting for input for 2m". A finished job's message ends with the
+agent-coord agent that held it ("job train finished after 1h (L7); it
+used the GPU; leased by wt-3"); such a client gets the message without
+"; leased by …" (the label stays).
 
 ```
 t=1797069060
@@ -741,7 +737,7 @@ as a generic error:
 | `E` text | when |
 |----------|------|
 | `BadRange` | a history query with `end <= start`, times outside ±2^62 s, or over 200 000 buckets |
-| `TooLarge` | a history answer would exceed 16 MiB |
+| `TooLarge` | a history answer, or an agents answer (`g`), would exceed 16 MiB |
 | `Corrupt` | a request payload that does not decode |
 | `UnknownRequest` | a request type the daemon does not know |
 | `NoJobs` | `k` to a daemon with job tracking off |
@@ -784,6 +780,11 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 A numeric field the host cannot measure is `null` (macOS: the pressure and
 GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
+A job's agent-coord agent (`as`) and repository (`repo`), in `live` and
+`done` alike, are agent details: a client that `[api] agent_details`
+keeps them from (as for `g`, below) gets both empty. The `label` is
+always sent.
+
 ### `G` object (coding agents)
 
 JSON: `t` (the daemon's time), `details` (whether repository paths,
@@ -817,6 +818,14 @@ included), `kinds` (agents with logs on the host), and:
   `kinds` (the fields of `today`); `oldest` is the first day kept.
 - `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
   `model`, `repo` (empty without details) and the fields of `today`.
+- `ranges` and `oldest_t` (only when the request has ranges): see [Usage ranges](#usage-ranges).
+
+`today`, `periods` and `days` are the daemon machine's local days (the
+zone it was in on each day, FORMAT.md "Time zones"), as before; a client
+that shows another zone asks for `ranges`. A row of `days`, `ranges` or
+`today` that includes an older version's per-day total of a day whose
+logs were gone when the daemon converted its store carries `"approx":
+true` (that whole day sits at the start of its local day).
 - `limits`: plan-limit use where the log records it (Codex): `kind`,
   `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
 - `spark`: the host's tokens per minute over the last 60 minutes, oldest
@@ -829,6 +838,9 @@ included), `kinds` (agents with logs on the host), and:
 - `unsaved` (only then): why the daemon saves none of its agent totals
   (its agents files are a newer build's format, FORMAT.md); it counts
   from scratch in memory.
+- `rebuilding` (only then, `true`): the daemon is converting an older
+  version's store and reading every log again from its start
+  (FORMAT.md, "Converting an older store"): totals are still growing.
 
 Details are sent where `[api] agent_details` allows (the values and
 default of `proc_args`, above: local clients, and TCP clients that
@@ -836,6 +848,33 @@ authenticated); `"none"` withholds them from
 every client. The same rule covers the agents `j` links onto jobs.
 Flag 1 withholds them for this request (the TUI's privacy levels).
 A daemon with tracking off answers `E` `NoAgents`.
+
+#### Usage ranges
+
+A daemon keeps agent usage in UTC 15-minute buckets. The ranges of a
+`g` request ask for the sums over spans the client chooses: a client that shows days of another zone than the
+daemon's (`--tz`) computes each local day's first and last instant with
+its own time-zone data, and sends them as UTC instants; the daemon needs
+none. After the flags and `u16 days` come `u8 by` (0: per kind, 1: per
+kind, model and repository), `u16 n` (at most 4096; 0: no `ranges` in
+the answer) and `n` ranges `i64 from`, `i64 to` (Unix seconds,
+`from <= to`); more ranges,
+ranges that cover more than 8192 days together, a range that ends
+before it starts or a payload of another length is `E` `Corrupt`.
+The answer's `ranges` has one object per range, in order: `from`, `to`
+and `rows`, the sums of the buckets that start in `[from, to)`: with by
+0, one row per kind with the fields of `today` (`kind`, `in` … `tok`,
+`cost`, `reqs`, `sessions`, `active_min`, `unpriced`), with by 1, one
+row per kind, model and repository (`repo` only with details) like those
+of `days`. `oldest_t` is the first bucket kept (absent when there is
+none): a range before it has no data. Every UTC offset in use is a whole
+number of quarter hours, so a local day of any zone is whole buckets. A
+session counts once per local day of the daemon's machine (in the
+bucket of its first response that day), so `sessions` summed over another
+zone's day can differ by a session from that zone's own count.
+
+`bedside_proto::usage` (crates/bedside-proto) is the request's encoder
+and decoder.
 
 ## Info keys
 
@@ -875,6 +914,8 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `sensors` | `1` | the daemon answers `n` |
 | `storage_cfg` | `1` | the daemon answers `v` and `u` on its local socket (absent from daemons built without storage) |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
+| `tz` | `Europe/Berlin` | the machine's time zone, its IANA name (absent when the machine names none, as with `TZ` set to a rule) |
+| `tz_offset` | `3600` | the machine's UTC offset now, seconds east |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 | `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
 | `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), the total limit in use, files |

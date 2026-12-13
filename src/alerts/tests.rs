@@ -421,11 +421,18 @@ fn jobs_done_events() {
     assert_eq!(
         got,
         [
-            ("done", "jobs.L2", "job L2 finished after 1h (a1)"),
-            ("gpu", "jobs.L1", "job train finished after 1h (L1, a1); it used the GPU"),
-            ("done", "jobs.L1", "job train finished after 1h (L1, a1); it used the GPU"),
+            ("done", "jobs.L2", "job L2 finished after 1h; leased by a1"),
+            ("gpu", "jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1"),
+            ("done", "jobs.L1", "job train finished after 1h (L1); it used the GPU; leased by a1"),
         ]
     );
+    // the safe view: the label stays, the agent does not
+    let (mut full, mut safe) = (String::new(), String::new());
+    e.write_answer(&mut full, t0, true);
+    e.write_answer(&mut safe, t0, false);
+    assert!(full.contains("leased by a1") && full.contains("job train finished after 1h (L1); it used the GPU"), "{full}");
+    assert!(!safe.contains("a1") && safe.contains("msg=job train finished after 1h (L1); it used the GPU\n"), "{safe}");
+    assert!(safe.contains("msg=job L2 finished after 1h\n"), "{safe}");
     let h = &e.history[0];
     assert_eq!((h.state, h.since, h.until, h.value, h.notified), (State::Cleared, t0, Some(t0 + 3600), Some(3600.0), true));
     assert_eq!(e.sent.len(), 3);

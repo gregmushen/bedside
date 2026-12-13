@@ -1029,7 +1029,7 @@ mod seeds {
                        state=active\trule=r0\tsubject=cpu\tsince=1796724000\tvalue=95\tpeak=99\tlimit=90\top=>\tnotified=1\tmsg=cpu 95 > 90 for 5m\n\
                        state=active\trule=gone\tsubject=load1\tsince=1796724010\tvalue=3\tlimit=1\top=>\tmsg=load1 3 > 1\n\
                        state=cleared\trule=r0\tsubject=cpu\tsince=1796720000\tuntil=1796720900\tvalue=93.5\tpeak=99\tlimit=90\top=>\tmsg=cpu 93.5 > 90; cpu back to 71 after 15m (worst 99)\n\
-                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7, a1)\n";
+                       state=cleared\trule=r12\tsubject=jobs.L7\tsince=1796710000\tuntil=1796713600\tvalue=3600\tnotified=1\tmsg=job train finished after 1h (L7); leased by a1\n";
         vec![format!("{rules}\0{history}").into_bytes(), format!("{rules}\0").into_bytes(), format!("busy = cpu\0{history}").into_bytes(), b"cpu > 90".to_vec()]
     }
 

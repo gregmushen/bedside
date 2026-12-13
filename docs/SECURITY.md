@@ -177,7 +177,9 @@ encrypts the traffic. It ends when the client closes its end.
   refused over TCP. Process command lines (`proc_args`), the
   environment variables a listening-sockets request names (`proc_env`)
   and coding-agent session ids, repositories, paths and titles
-  (`agent_details`, also in waiting-for-input alerts) go by default
+  (`agent_details`, also in waiting-for-input alerts, and the agent-coord
+  agent and repository of a job, in the jobs list and finished-job
+  alerts; its label is always sent) go by default
   (`"auto"`) to local clients and to TCP clients that authenticated with
   a token (so over an [encrypted](#encryption) session), and to no other
   TCP client: those get program names, `env=withheld` and agent totals.

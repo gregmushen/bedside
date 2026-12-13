@@ -598,13 +598,15 @@ impl Engine {
         let ran = (e.end - e.start).max(0);
         let label = if e.label.is_empty() { e.lease.as_str() } else { e.label.as_str() };
         let mut msg = format!("job {label} finished after {}", crate::textfmt::span(ran));
-        let by = [(!e.label.is_empty()).then_some(e.lease.as_str()), (!e.agent.is_empty()).then_some(e.agent.as_str())];
-        let by: Vec<&str> = by.into_iter().flatten().collect();
-        if !by.is_empty() {
-            let _ = write!(msg, " ({})", by.join(", "));
+        if !e.label.is_empty() {
+            let _ = write!(msg, " ({})", e.lease);
         }
         if e.gpu {
             msg.push_str("; it used the GPU");
+        }
+        // last, so that the safe view can cut it off (`without_details`)
+        if !e.agent.is_empty() {
+            let _ = write!(msg, "{JOB_AGENT}{}", e.agent);
         }
         elog!("alert {name}: {msg}");
         let subject = format!("jobs.{}", e.lease);
@@ -807,7 +809,8 @@ impl Engine {
 
     /// The `W` answer: the time, the active alerts, the cleared ones.
     /// Without `details` (`[api] agent_details` keeps them from this
-    /// client) a waiting session's id, place and title are left out.
+    /// client) a waiting session's id, place and title, and the agent that
+    /// held a finished job, are left out.
     pub fn write_answer(&self, out: &mut String, now: i64, details: bool) {
         let _ = writeln!(out, "t={now}");
         self.write_list(out, details);
@@ -919,11 +922,21 @@ fn waiting_subject(w: &AgentWaiting) -> String {
 /// What follows a waiting session's description in its messages.
 const WAITING_FOR: &str = " waiting for input for ";
 
-/// An `agents.waiting` alert without the session's details: subject
-/// `agents.KIND`, and "KIND session waiting for input for 5m" in place of
-/// the place and title (cleared: and of the subject). None: not such an
-/// alert (one of a rule since removed is told by its subject and message).
+/// What comes before the agent-coord agent that held a job, at the end of
+/// a `jobs.done` message.
+const JOB_AGENT: &str = "; leased by ";
+
+/// An alert without agent details (`[api] agent_details`): a `jobs.done`
+/// alert without the agent-coord agent that held the job (its label
+/// stays); an `agents.waiting` alert with subject `agents.KIND`, and "KIND
+/// session waiting for input for 5m" in place of the place and title
+/// (cleared: and of the subject). None: not such an alert (one of a rule
+/// since removed is told by its subject and message).
 fn without_details(a: &Alert) -> Option<Alert> {
+    if a.subject.starts_with("jobs.") && a.msg.starts_with("job ") {
+        let at = a.msg.rfind(JOB_AGENT)?;
+        return Some(Alert { msg: a.msg[..at].to_string(), ..a.clone() });
+    }
     let mut parts = a.subject.split('.');
     let (Some("agents"), Some(kind), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return None };
     // the last one: a title may hold the words too, and only the

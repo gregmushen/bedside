@@ -272,7 +272,7 @@ mod tests {
         d.history(&r).unwrap();
         assert_eq!(c.agents(&AgentsRequest::new().without_details()).unwrap(), "{\"live\":[]}");
         let (ty, p) = d.request().unwrap();
-        assert_eq!((ty, p.as_slice()), (proto::req::AGENTS, &[0, 0, 0, 0, 0, 0, 0, 0, proto::AGENTS_NO_DETAILS, 0, 0, 0, 0][..]));
+        assert_eq!((ty, p.as_slice()), (proto::req::AGENTS, &[0, 0, 0, 0, 0, 0, 0, 0, proto::AGENTS_NO_DETAILS, 0, 0, 0, 0, 0][..]));
         let h =
             c.history_range(UNIX_EPOCH + Duration::from_millis(1_000_200)..UNIX_EPOCH + Duration::from_secs(1060), Duration::from_secs(30), &["cpu"]).unwrap();
         let (_, p) = d.request().unwrap();

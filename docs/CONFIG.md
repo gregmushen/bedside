@@ -42,6 +42,7 @@ agent_coord_dir = "~/.local/state/agent-coord"
 cgroup_root = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service"
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph per kind)
+tz = "local"                  # the zone days and times are shown in: local, host, UTC, an IANA name, +05:30
 ```
 
 | Key | Default | Meaning |
@@ -59,6 +60,7 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split" (one graph 
 | `cgroup_root` | `/sys/fs/cgroup/user.slice/user-UID.slice/user@UID.service` | Linux: the cgroup tree jobs' scopes are looked for in |
 | `mouse` | `true` | Mouse and touch reporting in the TUI; `--no-mouse` turns it off |
 | `mem_graphs` | `"merged"` | The memory box: one stacked graph, or `"split"` for one graph per kind |
+| `tz` | `"local"` | The zone the TUI, `summary`, `agents` and `export` show days and times in: `"local"` (this machine's), `"host"` (the host's), `"UTC"`, an IANA name (`"Asia/Kolkata"`) or an offset (`"+05:30"`); `--tz` overrides it (docs/CLI.md) |
 
 ## `[retention]`
 
@@ -141,7 +143,7 @@ agent_details = "auto"        # agent session ids, repos, paths and titles: the 
 | `tokens` | `~/.config/bedside/tokens` | The daemon's tokens file (`bedside token`) |
 | `proc_args` | `"auto"` | Who gets process command lines (in the process list and the listening sockets); the others get program names. See the table below |
 | `proc_env` | `"auto"` | Who gets the environment variables a listening-sockets request names (only those it names); the others get `env=withheld`. See the table below |
-| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert); the others get kinds, models and totals. See the table below |
+| `agent_details` | `"auto"` | Who gets coding-agent session ids, repositories, paths, branches and titles (the agents view, the agents linked to jobs, and the session in a waiting-for-input alert), and the agent-coord agent and repository of each job (the jobs view and finished-job alerts; the job's label is always sent); the others get kinds, models and totals. See the table below |
 
 Who gets the details under each value of `proc_args`, `proc_env` and
 `agent_details` (each is set on its own). A local client is one of the

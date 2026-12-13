@@ -52,6 +52,7 @@ pub mod procs;
 pub mod query;
 pub mod series;
 pub mod storage;
+pub mod usage;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -109,8 +110,8 @@ pub mod req {
     pub const PROCS: u8 = b'p';
     /// no payload: sensor list (answer `N`, text)
     pub const SENSORS: u8 = b'n';
-    /// i64 since, u8 flags, u16 days, u16 count, count × i64 bound: coding
-    /// agents (answer `G`, JSON; see [`crate::AgentsQuery`])
+    /// i64 since, u8 flags, u16 days, u8 by, u16 n, n × (i64 from, i64 to): coding
+    /// agents (answer `G`, JSON; see [`crate::usage`])
     pub const AGENTS: u8 = b'g';
     /// no payload: re-read `[retention]` and `[budget]` from the daemon's
     /// config file (answer `O`, text). Local socket or pipe only: a TCP
@@ -576,70 +577,6 @@ pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[
     end(b, at);
 }
 
-/// Most bounds in a `g` request ([`AgentsQuery::bounds`]).
-pub const MAX_AGENT_BOUNDS: usize = 4096;
-
-/// A coding-agents request (`g`) as the frame carries it: i64 since, u8
-/// flags, u16 days, u16 count, count × i64 bound. Every field is always
-/// there; a payload of another length is `E` `Corrupt`.
-///
-/// ```
-/// use bedside_proto::{AGENTS_PERIODS, AgentsQuery};
-///
-/// let q = AgentsQuery { flags: AGENTS_PERIODS, days: 90, ..AgentsQuery::default() };
-/// let mut b = Vec::new();
-/// q.encode(&mut b);
-/// assert_eq!(AgentsQuery::decode(&b[5..]).unwrap(), q);
-/// ```
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AgentsQuery {
-    /// per-day rows (`days` in the answer) from the local day of this time
-    /// on, Unix seconds; 0: none
-    pub since: i64,
-    /// `AGENTS_*` flags
-    pub flags: u8,
-    /// with [`AGENTS_PERIODS`]: a period of the last `days` days too
-    /// (named `<days>d`); 0: none
-    pub days: u16,
-    /// UTC instants (Unix seconds), ascending, at most
-    /// [`MAX_AGENT_BOUNDS`]: the edges of ranges to total the usage over
-    /// (the starts of the client's local days, say). Reserved for usage
-    /// kept in UTC buckets: a daemon of bedside 0.4.0 takes them and
-    /// answers nothing more for them.
-    pub bounds: Vec<i64>,
-}
-
-impl AgentsQuery {
-    /// The `g` frame.
-    pub fn encode(&self, b: &mut Vec<u8>) {
-        let at = begin(b, req::AGENTS);
-        b.i64le(self.since);
-        b.push(self.flags);
-        b.u16le(self.days);
-        let n = self.bounds.len().min(MAX_AGENT_BOUNDS);
-        b.u16le(n as u16);
-        for &t in &self.bounds[..n] {
-            b.i64le(t);
-        }
-        end(b, at);
-    }
-
-    /// Read a `g` payload (after the type byte): Corrupt when it is not
-    /// exactly the fields above, with at most [`MAX_AGENT_BOUNDS`] bounds.
-    pub fn decode(payload: &[u8]) -> Result<AgentsQuery, Corrupt> {
-        let mut r = Reader::new(payload);
-        let since = r.i64le()?;
-        let flags = r.byte()?;
-        let days = r.u16le()?;
-        let n = r.u16le()? as usize;
-        if n > MAX_AGENT_BOUNDS || r.rest() != n * 8 {
-            return Err(Corrupt);
-        }
-        let bounds = (0..n).map(|_| r.i64le()).collect::<Result<_, _>>()?;
-        Ok(AgentsQuery { since, flags, days, bounds })
-    }
-}
-
 /// `j` flag: the finished jobs since `since` come summed by label
 /// (`groups`) instead of one by one.
 pub const JOBS_GROUPS: u8 = 1;
@@ -888,31 +825,12 @@ mod tests {
     }
 
     #[test]
-    fn jobs_and_agents_requests_are_fixed() {
+    fn jobs_requests_are_fixed() {
         let mut b = Vec::new();
         encode_jobs(&mut b, 1_800_000_000, JOBS_GROUPS);
         assert_eq!((b[4], b.len()), (req::JOBS, 5 + 9));
         assert_eq!(decode_jobs(&b[5..]), Ok((1_800_000_000, JOBS_GROUPS)));
         assert!(decode_jobs(&b[5..b.len() - 1]).is_err() && decode_jobs(&[&b[5..], &[0]].concat()).is_err());
-        let q = AgentsQuery { since: 5, flags: AGENTS_NO_DETAILS | AGENTS_PERIODS, days: 90, bounds: vec![1_800_000_000, 1_800_086_400] };
-        b.clear();
-        q.encode(&mut b);
-        assert_eq!((b[4], b.len()), (req::AGENTS, 5 + 13 + 16));
-        assert_eq!(AgentsQuery::decode(&b[5..]).unwrap(), q);
-        for cut in 0..b.len() - 5 {
-            assert!(AgentsQuery::decode(&b[5..5 + cut]).is_err(), "cut at {cut}");
-        }
-        assert!(AgentsQuery::decode(&[&b[5..], &[0]].concat()).is_err());
-        let mut many = Vec::new();
-        many.i64le(0);
-        many.push(0);
-        many.u16le(0);
-        many.u16le(MAX_AGENT_BOUNDS as u16 + 1);
-        many.extend(std::iter::repeat_n(0, (MAX_AGENT_BOUNDS + 1) * 8));
-        assert!(AgentsQuery::decode(&many).is_err());
-        b.clear();
-        AgentsQuery::default().encode(&mut b);
-        assert_eq!(&b[5..], [0u8; 13]);
     }
 
     type Plain = Vec<(String, u32, Vec<(i32, i32, i32, i32)>)>;

@@ -177,6 +177,8 @@ pub struct Daemon<'a> {
     /// `machine_id=` (src/machineid.rs), read once at start; added to
     /// the info per client (`api::info_machine_id`)
     machine_id: Option<String>,
+    /// the machine's zones over time (`<data>/tz`), noted at each info
+    zones: crate::zonelog::ZoneLog,
     pub ticks: u64,
     pub sample_ns_total: u64,
     /// TCP listen addresses that failed to bind (e.g. at boot before the
@@ -272,6 +274,7 @@ impl<'a> Daemon<'a> {
             last_info_ns: 0,
             info_gen: 0,
             machine_id: crate::machineid::machine_id(),
+            zones: crate::zonelog::ZoneLog::load(&cfg.data_dir),
             ticks: 0,
             sample_ns_total: 0,
             pending_listen: Vec::new(),
@@ -360,8 +363,24 @@ impl<'a> Daemon<'a> {
         {
             s += "storage_cfg=1\n";
         }
-        if let Some(a) = &self.agents {
-            // the daemon answers `g`; the kinds whose logs exist here
+        // the machine's zone: noted in the zone log when it changed (a
+        // laptop that travels), so its local days stay right for the past
+        let now = sys::now();
+        let (name, mut offset) = crate::zonelog::machine_zone(now);
+        if self.zones.note(Some(&c.data_dir), now, name.as_deref(), offset) {
+            // libc reads the zone once: read it again
+            crate::tz::reload_local();
+            offset = crate::tz::Zone::Local.offset_at(now);
+            elog!("the machine's time zone is now {}", name.as_deref().unwrap_or("?"));
+        }
+        if let Some(n) = &name {
+            s += &format!("tz={n}\n");
+        }
+        s += &format!("tz_offset={offset}\n");
+        if let Some(a) = &mut self.agents {
+            a.set_zones(&self.zones);
+            // the daemon answers `g` (and its ranges); the kinds whose logs
+            // exist here
             s += &format!("agents={}\n", a.info_value());
         }
         s += &format!("auth={}\n", self.mode.name());

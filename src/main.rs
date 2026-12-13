@@ -13,6 +13,7 @@
 #![cfg_attr(fuzzing, allow(dead_code, unused_imports))]
 #[cfg(feature = "agents")]
 mod agents;
+mod agentzone;
 #[cfg(feature = "alerts")]
 mod alerts;
 mod appenergy;
@@ -67,8 +68,10 @@ mod timeutil;
 mod toml;
 #[cfg(feature = "tui")]
 mod tui;
+mod tz;
 #[cfg(windows)]
 mod win;
+mod zonelog;
 
 use std::process::exit;
 
@@ -87,6 +90,7 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
               [--zoom N] [--jobs | --agents]           with the zoom level (0 live .. 4 1mo), the
               [--keys STR] [--scroll ROWS]             jobs or agents view, keys pressed first and
                                                        the page scrolled
+              [--tz local|host|UTC|ZONE]               the zone of days and times (config: tz)
        bedside --version | --help
        bedside daemon [--interval SECONDS]                collector + read-only API
               [--log FILE]                             messages to FILE, not stderr (the service's)
@@ -99,10 +103,10 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
                                                        total; --target sets it ([budget])
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
-       bedside summary --since 7d [--json]                metric statistics, power and cost
+       bedside summary --since 7d [--json] [--tz ZONE]    metric statistics, power and cost
        bedside jobs [--since 7d] [--by label|as|repo] [--json]
                                                        agent-coord job efficiency
-       bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
+       bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1] [--tz ZONE]
                                                        coding-agent tokens, cost and sessions
        bedside agents --live [--json] [--privacy 1]       running agent sessions
        bedside agents-backfill [--since 30d] [--apply] [--days-only]
@@ -113,7 +117,7 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
        bedside ports [--json] [--env A,B]                 listening TCP and UDP sockets and their
                                                        processes (no daemon: read here); --env:
                                                        those environment variables (local only)
-       bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+       bedside export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] [--tz ZONE] --csv
        bedside fsck                                       verify stored chunks
        bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
                                                        for clients over SSH (ssh HOST bedside connect --stdio)
@@ -130,7 +134,9 @@ usage: bedside [--host NAME|ADDR] [--token file:PATH|env:VAR]   TUI (default); -
 Every command but import-btop and macos-helper takes --config PATH, --data DIR
 and --socket PATH; the TUI, show, tail, summary, jobs, agents, alerts, ports and
 export also take --host NAME|ADDR and --token. --since and --until take 30m,
-12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\").
+12h, 7d, 2w, 3mo, 1y or a local time (2026-12-01, \"2026-12-01 08:00\"). --tz
+takes local (this machine's zone, the default), host (the host's), UTC, an IANA
+name (Asia/Kolkata) or an offset (+05:30).
 ";
 
 /// The parsed command line: the options (`--name value`, `--name=value` or
@@ -228,6 +234,7 @@ const OPTIONS: &[(&str, Val)] = &[
     ("--agents", Val::Flag),
     ("--keys", Val::Text("STR")),
     ("--scroll", Val::Num("ROWS", 0, U32)),
+    ("--tz", Val::Text("ZONE")),
     ("--log", Val::Text("FILE")),
     ("-n", Val::Num("N", 1, U32)),
     ("--since", Val::Text("T")),
@@ -276,7 +283,10 @@ const COMMANDS: &[Cmd] = &[
     cmd(
         "tui",
         true,
-        &["--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll"],
+        &[
+            "--interval", "--privacy", "--fleet", "--discover", "--no-mouse", "--dump", "--dump-ansi", "--zoom", "--jobs", "--agents", "--keys", "--scroll",
+            "--tz",
+        ],
         0,
     ),
     cmd("daemon", false, &["--interval", "--log"], 0),
@@ -285,12 +295,12 @@ const COMMANDS: &[Cmd] = &[
     cmd("storage", false, &["--target", "--dry-run"], 0),
     cmd("show", true, &["--interval", "-n"], 0),
     cmd("tail", true, &["--interval", "-n"], 0),
-    cmd("summary", true, &["--interval", "--since", "--json"], 0),
+    cmd("summary", true, &["--interval", "--since", "--json", "--tz"], 0),
     cmd("jobs", true, &["--since", "--by", "--json"], 0),
-    cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy"], 0),
+    cmd("agents", true, &["--since", "--by", "--json", "--live", "--privacy", "--tz"], 0),
     cmd("alerts", true, &["--json"], 0),
     cmd("ports", true, &["--json", "--env"], 0),
-    cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv"], 0),
+    cmd("export", true, &["--interval", "--since", "--until", "--step", "--metrics", "--wall", "--csv", "--tz"], 0),
     cmd("agents-backfill", false, &["--since", "--apply", "--days-only"], 0),
     cmd("prices", false, &["--defaults"], 0),
     cmd("fsck", false, &[], 0),
@@ -504,6 +514,17 @@ fn main() {
         match cfg.hosts.iter_mut().find(|x| x.name == h) {
             Some(x) => x.token = t.to_string(),
             None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into() }),
+        }
+    }
+    // the zone days and times are shown in (`--tz`, else the config's `tz`)
+    if matches!(cmd, "tui" | "summary" | "agents" | "export") {
+        let spec = args.opt("--tz").unwrap_or(&cfg.tz);
+        match agentzone::View::parse(spec) {
+            Ok(v) => agentzone::set_view(v),
+            Err(e) => {
+                elog!("--tz {spec}: {e}");
+                exit(2);
+            }
         }
     }
     let res = match cmd {
