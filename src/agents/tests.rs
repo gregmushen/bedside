@@ -1564,9 +1564,11 @@ fn an_older_store_converts_once_from_the_logs() {
     let tr = Tracker::new(mo());
     assert!(tr.migration.is_some() && dir.join(MIGRATING_FILE).exists());
     drop(tr);
-    // its next start goes on: reads the log from its start
+    // its next start goes on: reads the log from its start; until it has
+    // looked through the logs, the info names the kinds whose logs exist
     let mut tr = Tracker::new(mo());
-    assert!(tr.migration.is_some());
+    assert!(tr.migration.is_some() && tr.files.is_empty());
+    assert_eq!(tr.info_value(), "claude");
     tr.pass(now);
     assert!(tr.migration.is_none(), "the logs are read: done");
     assert!(!dir.join(MIGRATING_FILE).exists());
@@ -1591,6 +1593,36 @@ fn an_older_store_converts_once_from_the_logs() {
     let mut js = String::new();
     tr.write_json(&mut js, now, now - 30 * 86400, false);
     assert!(js.contains("\"approx\":true") && !js.contains("rebuilding"), "{js}");
+}
+
+/// The kinds present are right before the first pass (the daemon's first
+/// info goes out before it): those whose log roots exist, until the logs
+/// were looked through; then those of the logs found.
+#[test]
+fn kinds_present_before_the_first_pass() {
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    assert_eq!(tr.info_value(), "none", "no logs, no roots");
+    tr.pass(now);
+    assert_eq!(tr.info_value(), "none");
+    append(&st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl"), &claude_line(now - 60, "1", 30));
+    append(&st.home.join(".codex/sessions/2026/12/01/rollout-x.jsonl"), &codex_lines(now - 60, 100, 10));
+    // a root without logs: present until the logs were looked through
+    sys::mkdirp(st.home.join(".pi/agent/sessions")).unwrap();
+    // a fresh data directory, nothing read yet
+    let tr2 = Tracker::new(opts(&st));
+    assert!(tr2.files.is_empty());
+    assert_eq!(tr2.kinds_present(), [Kind::Claude, Kind::Codex, Kind::Pi]);
+    let mut tr = tr2;
+    tr.pass(now);
+    assert_eq!(tr.kinds_present(), [Kind::Claude, Kind::Codex]);
+    // a restart: the logs from the state file
+    tr.shutdown();
+    drop(tr);
+    std::fs::remove_dir(st.home.join(".pi/agent/sessions")).unwrap();
+    let tr = Tracker::new(opts(&st));
+    assert_eq!(tr.info_value(), "claude,codex");
 }
 
 /// The live list leaves out sessions quiet for 15 minutes unless a running
