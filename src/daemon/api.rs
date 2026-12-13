@@ -781,6 +781,9 @@ mod tests {
         cfg.cgroup_root = root.0.join("cg");
         let now = sys::now();
         let mut d = test_daemon(&cfg);
+        // the journal as started at `now`: the daemon's own start may come
+        // a second later, and its start lines would be the frontiers then
+        *d.changes.borrow_mut() = crate::changes::Journal::open(None, now);
         d.agents = Some(scratch_agents(&root.0, &d));
         let mut c = attach(&mut d);
         let ask = |d: &mut Daemon, c: &mut LocalStream, cur: &Cursor| {
