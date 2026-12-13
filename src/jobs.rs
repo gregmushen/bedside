@@ -1625,8 +1625,12 @@ impl Tree {
             let outside = |pid, start| live.binary_search(&(pid, start)).is_ok();
             if let Some((p, direct)) = heir(&self.members, &next, o, outside) {
                 let p = &mut next[p];
-                let (u, s) = (o.usage.u.saturating_add(o.usage.cu), o.usage.s.saturating_add(o.usage.cs));
-                let (u, s) = (u.saturating_add(o.cred_u).saturating_add(o.pass_u), s.saturating_add(o.cred_s).saturating_add(o.pass_s));
+                // its own time and its children's credit are in its
+                // parent's child time; what it held from further down
+                // (unreadable, so not used up) stays credit from further down
+                let (u, s) = (o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u), o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
+                p.pass_u = p.pass_u.saturating_add(o.pass_u);
+                p.pass_s = p.pass_s.saturating_add(o.pass_s);
                 if direct {
                     p.cred_u = p.cred_u.saturating_add(u);
                     p.cred_s = p.cred_s.saturating_add(s);
@@ -3258,6 +3262,37 @@ mod tests {
         assert_eq!(tr.u, 103_000);
     }
 
+    /// In 10 -> 11 -> 12 -> 13, unreadable 11 reaps 12 while launchd reaps
+    /// the orphaned 13; then 10 reaps 11 before 11 is read again. 13's
+    /// credit, held by 11, stays credit from past a vanished parent: it is
+    /// not kept to hide a later child of 10.
+    #[test]
+    fn tree_held_credit_of_an_unreadable_member_that_exits_is_not_kept() {
+        use std::collections::HashMap;
+        let mut tr = Tree::default();
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        u.insert(10, cpu(1_000, 0));
+        u.insert(11, cpu(2_000, 0));
+        u.insert(12, cpu(3_000, 0));
+        u.insert(13, cpu(100_000, 0));
+        let p1 = tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6), pe(12, 11, 7), pe(13, 12, 8)]);
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        u.remove(&11);
+        u.remove(&12);
+        u.remove(&13);
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5), pe(11, 10, 6)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // 10 reaps 11 (its 2000 and the 3000 of 12 it reaped)
+        u.insert(10, cpu(1_000, 5_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 106_000);
+        // then an unrelated child that ran 3000: all of it counts
+        u.insert(10, cpu(1_000, 8_000));
+        assert!(tr.sample(&tree_procs(vec![pe(10, 1, 5)]), 10, 5, |p| u.get(&p).copied()));
+        assert_eq!(tr.u, 109_000);
+    }
+
     /// The cost of one sample in which a 256-deep chain under the root
     /// vanishes, with 1000 other processes in the table. Run with
     /// `cargo test --release tree_sample_cost -- --ignored --nocapture`.
@@ -3301,14 +3336,18 @@ mod tests {
     /// Random process trees under a root (pid 10) on a host of `NCORES`
     /// cores: forks, children that live less than a tick, subtrees that
     /// exit bottom up within one tick (each parent reaping its children),
-    /// orphans (some reaped by launchd before the next snapshot), and pids
-    /// reused from a small pool. `real` is the CPU every
-    /// process of the tree really used while in it.
+    /// orphans (some reaped by launchd before the next snapshot), processes
+    /// that cannot be read at some samples, and pids reused from a small
+    /// pool. `real` is the CPU every process of the tree really used while
+    /// in it.
     struct TreeSim {
         rng: u64,
         procs: Vec<SimProc>,
         next_start: u64,
         orphans: bool,
+        /// some processes cannot be read at a sample (`hidden`)
+        unreadable: bool,
+        hidden: Vec<i32>,
         budget: u64,
         real: u64,
     }
@@ -3423,12 +3462,26 @@ mod tests {
                 }
             }
         }
+        /// Which processes (not the root) cannot be read at the next sample.
+        fn hide(&mut self) {
+            self.hidden.clear();
+            if self.unreadable {
+                for i in 0..self.procs.len() {
+                    if self.procs[i].pid != 10 && self.rand(4) == 0 {
+                        self.hidden.push(self.procs[i].pid);
+                    }
+                }
+            }
+        }
         fn table(&self) -> Vec<ProcEntry> {
             let mut v: Vec<ProcEntry> = self.procs.iter().map(|p| pe(p.pid, p.ppid, p.start)).collect();
             v.push(pe(99, 1, 0));
             tree_procs(v)
         }
         fn usage(&self, pid: i32) -> Option<Usage> {
+            if self.hidden.contains(&pid) {
+                return None;
+            }
             let p = self.procs.iter().find(|p| p.pid == pid)?;
             Some(Usage { u: p.u, s: p.s, cu: p.cu, cs: p.cs, ..Default::default() })
         }
@@ -3441,19 +3494,25 @@ mod tests {
     /// credit is left over afterwards to hide a later child's CPU.
     #[test]
     fn tree_cpu_never_exceeds_what_the_processes_used() {
-        for seed in 0..300u64 {
-            for orphans in [false, true] {
-                let mut sim = TreeSim { rng: seed * 2 + orphans as u64, procs: Vec::new(), next_start: 100, orphans, budget: 0, real: 0 };
+        for seed in 0..1000u64 {
+            for (orphans, unreadable) in [(false, false), (true, false), (false, true), (true, true)] {
+                let rng = seed * 4 + orphans as u64 * 2 + unreadable as u64;
+                let mut sim = TreeSim { rng, procs: Vec::new(), next_start: 100, orphans, unreadable, hidden: Vec::new(), budget: 0, real: 0 };
                 sim.procs.push(SimProc { pid: 10, ppid: 1, start: 5, u: 0, s: 0, cu: 0, cs: 0 });
                 let mut tr = Tree::default();
                 assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
                 for t in 0..40 {
                     let (before, real0) = (tr.u + tr.s, sim.real);
                     sim.tick();
+                    sim.hide();
                     assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
-                    let (counted, used) = (tr.u + tr.s - before, sim.real - real0);
-                    assert!(counted <= used, "seed {seed} orphans {orphans} tick {t}: counted {counted} > used {used}");
-                    assert!(counted <= NCORES * TICK_NS, "seed {seed} tick {t}: {} cores", counted as f64 / TICK_NS as f64);
+                    // (a process read again after being unreadable adds the
+                    // ticks it missed at once)
+                    if !unreadable {
+                        let (counted, used) = (tr.u + tr.s - before, sim.real - real0);
+                        assert!(counted <= used, "seed {seed} orphans {orphans} tick {t}: counted {counted} > used {used}");
+                        assert!(counted <= NCORES * TICK_NS, "seed {seed} tick {t}: {} cores", counted as f64 / TICK_NS as f64);
+                    }
                     assert!(tr.u + tr.s <= sim.real, "seed {seed} tick {t}: total {} > real {}", tr.u + tr.s, sim.real);
                 }
                 // the root reaps all that is left of its tree
@@ -3461,15 +3520,16 @@ mod tests {
                 for k in kids {
                     sim.exit(k);
                 }
+                sim.hidden.clear();
                 assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
                 if !orphans {
-                    assert_eq!(tr.u + tr.s, sim.real, "seed {seed}");
+                    assert_eq!(tr.u + tr.s, sim.real, "seed {seed} unreadable {unreadable}");
                 }
                 // no credit is left over to hide a later child's CPU
                 let before = tr.u + tr.s;
                 sim.procs.iter_mut().find(|p| p.pid == 10).unwrap().cu += 3_000;
                 assert!(tr.sample(&sim.table(), 10, 5, |p| sim.usage(p)));
-                assert_eq!(tr.u + tr.s - before, 3_000, "seed {seed} orphans {orphans}");
+                assert_eq!(tr.u + tr.s - before, 3_000, "seed {seed} orphans {orphans} unreadable {unreadable}");
             }
         }
     }
