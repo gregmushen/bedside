@@ -1,13 +1,13 @@
 //! bedside-rapl: the only bedside binary that needs a capability.
 //!
 //! Install with `sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl`.
-//! It opens the RAPL package and core `energy_uj` counters (root-only since the
+//! It opens the RAPL package and first child `energy_uj` counters (root-only since the
 //! 2020 PLATYPUS fix) plus their `max_energy_range_uj`, then drops every
 //! capability and sets no_new_privs before reading any input. It never opens
 //! another file.
 //!
 //! Protocol (stdin/stdout, one line each way; see docs/PROTOCOL.md): each
-//! request line is answered with "<pkg_uj> <core_uj> <pkg_max> <core_max>\n"
+//! request line is answered with "<pkg_uj> <child_uj> <pkg_max> <child_max>\n"
 //! ("-" for an absent field). It exits on EOF.
 
 #[cfg(target_os = "linux")]
