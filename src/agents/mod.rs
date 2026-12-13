@@ -77,7 +77,7 @@ const RECENT_DAYS: i64 = 3;
 
 /// While converting an older store: how long each tick's pass reads logs
 /// (the daemon answers nothing meanwhile), in `read_per_pass` steps.
-const MIGRATE_SLICE_NS: u64 = 150_000_000;
+const MIGRATE_SLICE_NS: u64 = 250_000_000;
 
 /// The first bucket the state file and journal hold (older ones are in
 /// the days file): the start of the UTC day RECENT_DAYS - 1 days back.
@@ -1015,28 +1015,37 @@ impl Tracker {
         let mut budget = self.o.read_per_pass;
         let slice_end = self.migration.as_ref().map(|_| sys::mono_ns() + MIGRATE_SLICE_NS);
         let mut buf = std::mem::take(&mut self.buf);
-        for i in todo {
-            if budget == 0 {
-                match slice_end {
-                    Some(end) if sys::mono_ns() < end => budget = self.o.read_per_pass,
-                    _ => break,
-                }
-            }
-            let kind = self.files[i].kind.unwrap_or(Kind::Claude);
-            let mut found = Found::default();
-            self.fs_ops += 1;
-            let seen = &mut self.seen;
-            let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
-            if let Ok(nb) = res {
-                self.bytes_read += nb;
-                if nb > 0 {
-                    self.dirty = true;
-                    if kind == Kind::Grok {
-                        grok_side_files(&mut self.files[i], &mut found);
+        'logs: for i in todo {
+            // a log in steps of the budget (one step but while converting)
+            loop {
+                if budget == 0 {
+                    match slice_end {
+                        Some(end) if sys::mono_ns() < end => budget = self.o.read_per_pass,
+                        _ => break 'logs,
                     }
                 }
+                let kind = self.files[i].kind.unwrap_or(Kind::Claude);
+                let mut found = Found::default();
+                self.fs_ops += 1;
+                let seen = &mut self.seen;
+                let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
+                let mut more = false;
+                if let Ok(nb) = res {
+                    self.bytes_read += nb;
+                    if nb > 0 {
+                        self.dirty = true;
+                        if kind == Kind::Grok {
+                            grok_side_files(&mut self.files[i], &mut found);
+                        }
+                    }
+                    let f = &self.files[i];
+                    more = nb > 0 && budget == 0 && (f.off < f.size || f.skipping);
+                }
+                self.account(i, kind, found, t);
+                if !(more && slice_end.is_some()) {
+                    break;
+                }
             }
-            self.account(i, kind, found, t);
         }
         buf.clear();
         if buf.capacity() > 4 * tail::CHUNK {
