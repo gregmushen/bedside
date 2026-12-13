@@ -108,6 +108,10 @@ struct Job {
     start: i64,
     seen_start: i64,
     last_seen: i64,
+    /// the tick it was first seen gone (not alive) since it last ran: its
+    /// end, which `job.ended` reports too (it is kept a while longer in
+    /// case it comes back: `end_tick`)
+    gone_at: Option<i64>,
     // previous counters
     prev_cpu: Option<CpuStat>,
     prev_io: Option<[u64; 2]>,
@@ -180,6 +184,7 @@ impl Job {
             start,
             seen_start: now,
             last_seen: now,
+            gone_at: None,
             prev_cpu: None,
             prev_io: None,
             prev_psi: [None; 3],
@@ -696,12 +701,22 @@ impl Tracker {
     /// Drop finished jobs (summary line), persist and apply retention.
     fn end_tick(&mut self, now: i64, pt: &mut u64) {
         self.ticked = true;
-        // finished jobs: cgroup (or process tree) gone
+        // finished jobs: cgroup (or process tree) gone. A gone job is kept
+        // 10 s more, so that one that comes back stays the same job (a
+        // restarted managed unit keeps its lease, `add_job`; a lease's pid
+        // changes, `restart_tree`); it ended when it was first seen gone.
         let mut i = 0;
         while i < self.jobs.len() {
-            if !self.jobs[i].alive && now - self.jobs[i].last_seen > 10 {
+            let j = &mut self.jobs[i];
+            if j.alive {
+                j.gone_at = None;
+                i += 1;
+                continue;
+            }
+            let end = *j.gone_at.get_or_insert(now);
+            if now - j.last_seen > 10 {
                 let mut j = self.jobs.swap_remove(i);
-                self.finish(&mut j, now);
+                self.finish(&mut j, end);
             } else {
                 i += 1;
             }
@@ -946,21 +961,23 @@ impl Tracker {
 
     // ------------------------------------------------------------ files
 
-    fn finish(&mut self, j: &mut Job, now: i64) {
+    /// Write the summary of a job that ended at `end` (when it was first
+    /// seen gone) and keep it for `j` and the `jobs.done` rules.
+    fn finish(&mut self, j: &mut Job, end: i64) {
         self.files.flush_block(j);
         j.close();
         let mut b = String::new();
-        summary_json(&mut b, j, now);
+        summary_json(&mut b, j, end);
         b.push('\n');
-        crate::changes::note(&self.changes, crate::changes::Store::Jobs, now, now);
-        let path = self.files.dir.join(format!("{}.jsonl", month_name(now)));
+        crate::changes::note(&self.changes, crate::changes::Store::Jobs, end, end);
+        let path = self.files.dir.join(format!("{}.jsonl", month_name(end)));
         if let Ok(mut f) = sys::open_append(&path)
             && f.write_all(b.as_bytes()).is_ok()
         {
             let _ = sys::fsync(&f);
         }
         b.pop();
-        self.recent.push(now, b);
+        self.recent.push(end, b);
         if let Some(e) = &mut self.ended
             && e.len() < MAX_ENDED
         {
@@ -969,7 +986,7 @@ impl Tracker {
                 label: j.lease.label.clone(),
                 agent: j.lease.agent.clone(),
                 start: j.start,
-                end: now,
+                end,
                 gpu: j.lease.gpu_lock || j.gpu_active_s > 0.0 || j.vram_peak > 0,
             });
         }
@@ -1937,9 +1954,9 @@ fn common_json(b: &mut String, j: &Job, now: i64, details: bool) {
     kv(b, "e_wh", format_args!("{:.3}", (j.e_cpu_j + j.e_gpu_j) / 3600.0));
 }
 
-fn summary_json(b: &mut String, j: &Job, now: i64) {
-    common_json(b, j, now, true);
-    kv(b, "end", format_args!("{now}"));
+fn summary_json(b: &mut String, j: &Job, end: i64) {
+    common_json(b, j, end, true);
+    kv(b, "end", format_args!("{end}"));
     b.push('}');
 }
 
@@ -2761,6 +2778,61 @@ mod tests {
         let mut e = job("L5", false);
         t.finish(&mut e, now);
         assert!(t.take_ended().is_empty(), "not kept while no rule asks");
+    }
+
+    /// A job ends when it is first seen gone, as `job.ended` says: the
+    /// summary (`j`) and the `jobs.done` rules get that time, not the
+    /// tick 10 s later that lets it go; one that comes back in between
+    /// is still running.
+    #[test]
+    fn a_gone_job_ends_when_first_seen_gone() {
+        let tmp = TmpDir::new("jobgone");
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        t.take_ended();
+        let t0 = sys::now() - 100;
+        let t0 = t0 - t0.rem_euclid(IV);
+        let lease = |id: &str| Lease { id: id.into(), label: "demo-build".into(), granted: t0 as f64, ..Default::default() };
+        t.jobs.push(Job::new(lease("L1"), "pid-1", t0));
+        t.jobs.push(Job::new(lease("L2"), "pid-2", t0));
+        let mut pt = 0;
+        // both run 6 s; then L1 is gone for good, L2 gone for one tick
+        let mut now = t0;
+        while now <= t0 + 6 {
+            for j in &mut t.jobs {
+                j.alive = true;
+                j.last_seen = now;
+            }
+            t.end_tick(now, &mut pt);
+            now += IV;
+        }
+        let gone = now;
+        while t.jobs.iter().any(|j| j.lease.id == "L1") {
+            for j in &mut t.jobs {
+                j.alive = j.lease.id == "L2" && now != gone;
+                if j.alive {
+                    j.last_seen = now;
+                }
+            }
+            t.end_tick(now, &mut pt);
+            assert!(now - gone <= 12, "let go after the grace");
+            now += IV;
+        }
+        assert!(now - IV >= gone + 10, "kept through the grace");
+        let ended = t.take_ended();
+        assert_eq!(ended.iter().map(|e| (e.lease.as_str(), e.start, e.end)).collect::<Vec<_>>(), [("L1", t0, gone)]);
+        let mut out = String::new();
+        t.write_json(&mut out, t0);
+        assert!(out.contains(&format!(r#""wall":{},"#, gone - t0)) && out.contains(&format!(r#""end":{gone}}}"#)), "{out}");
+        // L2 came back: still running, and its later end is its own
+        assert_eq!(t.jobs[0].gone_at, None);
+        let back = now;
+        t.jobs[0].alive = false;
+        while !t.jobs.is_empty() {
+            t.end_tick(now, &mut pt);
+            now += IV;
+        }
+        assert_eq!(t.take_ended().iter().map(|e| (e.lease.as_str(), e.end)).collect::<Vec<_>>(), [("L2", back)]);
     }
 
     /// Answer bytes per 'j' request with a synthetic busy day of 200 finished

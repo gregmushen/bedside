@@ -571,29 +571,32 @@ impl Engine {
     }
 
     /// `jobs.done` rules: an alert for each job that ended, notified and
-    /// put straight into the history.
-    fn job_events(&mut self, jobs: Option<&mut crate::features::JobsTracker>) {
+    /// put straight into the history (at `t`, the tick: a job's end is
+    /// when it was first seen gone, about 10 s before).
+    fn job_events(&mut self, t: i64, jobs: Option<&mut crate::features::JobsTracker>) {
         let Some(j) = jobs else { return };
         if !self.rules.iter().any(|r| r.rule.uses_jobs()) {
             j.stop_ended();
             return;
         }
-        self.jobs_ended(&j.take_ended());
+        self.jobs_ended(t, &j.take_ended());
     }
 
-    fn jobs_ended(&mut self, ended: &[JobEnd]) {
+    fn jobs_ended(&mut self, t: i64, ended: &[JobEnd]) {
         for e in ended {
             for ri in 0..self.rules.len() {
                 if let Source::JobDone { gpu } = self.rules[ri].rule.source
                     && (!gpu || e.gpu)
                 {
-                    self.job_done(ri, e);
+                    self.job_done(ri, e, t);
                 }
             }
         }
     }
 
-    fn job_done(&mut self, ri: usize, e: &JobEnd) {
+    /// The alert of rule `ri` for job `e`, notified at `t` (quiet hours and
+    /// the hourly cap go by `t`; the alert's times are the job's).
+    fn job_done(&mut self, ri: usize, e: &JobEnd, t: i64) {
         let name = self.rules[ri].rule.name.clone();
         let ran = (e.end - e.start).max(0);
         let label = if e.label.is_empty() { e.lease.as_str() } else { e.label.as_str() };
@@ -610,7 +613,7 @@ impl Engine {
         }
         elog!("alert {name}: {msg}");
         let subject = format!("jobs.{}", e.lease);
-        let notify = self.may_notify(e.end);
+        let notify = self.may_notify(t);
         let a = Alert {
             state: State::Cleared,
             rule: name,
@@ -625,7 +628,7 @@ impl Engine {
             notified: notify,
         };
         if notify {
-            self.sent.push_back(e.end);
+            self.sent.push_back(t);
             let ev = Event {
                 state: "fired",
                 host: self.host.clone(),
@@ -653,7 +656,7 @@ impl Engine {
         let AlertFeeds { agents, jobs } = feeds;
         self.refresh_agents(t, agents.as_deref());
         self.refresh_waiting(t, agents);
-        self.job_events(jobs);
+        self.job_events(t, jobs);
         if let Some(h) = &self.hosts
             && let Ok(v) = h.up.lock()
         {

@@ -415,7 +415,7 @@ fn jobs_done_events() {
     let mut e = Engine::new(&cfg_with(&dir.0, &[("done", "jobs.done"), ("gpu", "jobs.gpu.done")], &extra)).unwrap();
     let t0 = 1_800_000_000;
     let job = |lease: &str, label: &str, gpu: bool| JobEnd { lease: lease.into(), label: label.into(), agent: "a1".into(), start: t0, end: t0 + 3600, gpu };
-    e.jobs_ended(&[job("L1", "train", true), job("L2", "", false)]);
+    e.jobs_ended(t0 + 3610, &[job("L1", "train", true), job("L2", "", false)]);
     assert!(active(&e).is_empty());
     let got: Vec<(&str, &str, &str)> = e.history.iter().map(|a| (a.rule.as_str(), a.subject.as_str(), a.msg.as_str())).collect();
     assert_eq!(
@@ -447,6 +447,26 @@ fn jobs_done_events() {
     let mut f = Feed::new(&[("cpu", 10)]);
     run(&mut e, &mut f, t0 + 4000, &[]);
     assert_eq!(e.history.len(), 3);
+}
+
+/// A job's alert is notified by when it is sent, not by the job's end
+/// (seen about 10 s before): quiet hours that began in between hold it back.
+#[test]
+fn jobs_done_quiet_hours_go_by_the_sending() {
+    let dir = crate::store::TmpDir::new("alerts-jobs-quiet");
+    let t = 1_800_000_000;
+    let tm = sys::local_tm(t);
+    let m = tm.hour * 60 + tm.min;
+    let n = (m + 1) % 1440;
+    let quiet = format!("command = \"true\"\nquiet = \"{:02}:{:02}-{:02}:{:02}\"", m / 60, m % 60, n / 60, n % 60);
+    let mut e = Engine::new(&cfg_with(&dir.0, &[("done", "jobs.done")], &quiet)).unwrap();
+    let end = t - t.rem_euclid(60) - 5;
+    assert!(!in_quiet(e.opts.quiet, end) && in_quiet(e.opts.quiet, t));
+    e.jobs_ended(t, &[JobEnd { lease: "L3".into(), label: "demo-build".into(), agent: String::new(), start: end - 60, end, gpu: false }]);
+    let h = &e.history[0];
+    assert_eq!((h.until, h.value, h.notified), (Some(end), Some(60.0), false));
+    assert!(e.sent.is_empty());
+    e.notifier.shutdown();
 }
 
 /// A reload clears a removed rule's alert into the history under the new
