@@ -62,7 +62,11 @@ parsed (`proto::alerts::Alerts`), from daemons whose info has `alerts=1`
 read what a planner of `[retention]` and `[budget]` needs and set them
 (the daemon writes its own config file and reloads), on the local socket
 only, from daemons whose info has `storage_cfg=1`
-(`Info::serves_storage_cfg()`). Jobs have no method: build
+(`Info::serves_storage_cfg()`). `Client::sensors()` returns the host's
+sensor readings typed (`proto::sensors::Sensors`: group, name, unit,
+value and upper bound), from daemons whose info has `sensors=1`
+(`Info::serves_sensors()`; the info names no sensors, the answer does).
+Jobs have no method: build
 the frame with `proto` and send it with `request(frame, want)`. Every
 `proto` function named `*_frame` writes that whole frame (length, type,
 payload): pass its output to `request` as it is, never wrapped again;

@@ -157,7 +157,9 @@ impl Info {
         self.get("procs").is_some_and(|v| !v.is_empty())
     }
 
-    /// The daemon answers `n` (sensors).
+    /// The daemon answers `n` (sensors): `sensors=1`. The info names no
+    /// sensors: their groups, names, units and limits come in the answer
+    /// ([`crate::sensors`]).
     pub fn serves_sensors(&self) -> bool {
         self.get("sensors") == Some("1")
     }

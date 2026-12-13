@@ -190,6 +190,14 @@ impl FakeDaemon {
         self.frame(resp::CHANGES, text.as_bytes())
     }
 
+    /// Send a sensors answer (`N`) of `s`, as for an `n` request
+    /// ([`Client::sensors`]).
+    pub fn sensors(&mut self, s: &proto::sensors::Sensors) -> io::Result<()> {
+        let mut text = String::new();
+        proto::sensors::write(&mut text, s);
+        self.frame(resp::SENSORS, text.as_bytes())
+    }
+
     /// Send an error answer (`E`): one of [`proto::err`], or any name.
     pub fn error(&mut self, name: &str) -> io::Result<()> {
         self.frame(resp::ERR, name.as_bytes())

@@ -637,7 +637,7 @@ mod tests {
         let (ty, body) = read_answer(&mut d, &mut c);
         assert_eq!(ty, resp::SENSORS);
         assert!(body.starts_with(b"t=0\n\n"), "{:?}", String::from_utf8_lossy(&body));
-        crate::sensors::parse(&body, 1000); // well-formed or empty
+        crate::proto::sensors::parse(&body).unwrap(); // well-formed or empty
     }
 
     /// `t` lists a socket this process listens on, with this process; the

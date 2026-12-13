@@ -197,6 +197,17 @@ fn changes_frame(cursor: &proto::changes::Cursor) -> Vec<u8> {
     b
 }
 
+/// A `N` payload, or Corrupt.
+fn decode_sensors(p: &[u8]) -> Result<proto::sensors::Sensors, ConnError> {
+    proto::sensors::parse(p).map_err(|_| ConnError::corrupt("sensors answer"))
+}
+
+fn sensors_frame() -> Vec<u8> {
+    let mut b = Vec::with_capacity(5);
+    proto::empty_frame(&mut b, proto::req::SENSORS);
+    b
+}
+
 /// The JSON text of a `G` answer.
 fn agents_text(p: Vec<u8>) -> Result<String, ConnError> {
     String::from_utf8(p).map_err(|_| ConnError::corrupt("agents answer"))
@@ -317,6 +328,28 @@ impl Client {
         crate::decode_listening(&self.request_with_timeout(&req.frame()?, resp::LISTENING, timeout)?)
     }
 
+    /// The host's sensor readings (`n` → `N`; docs/PROTOCOL.md,
+    /// "Sensors"): every temperature, fan, voltage, current and power
+    /// reading it exposes, with its group, name, unit and, where the host
+    /// gives one, its upper bound ([`proto::sensors::Reading::max`]).
+    /// [`proto::sensors::Sensors::sort_by_group`] orders them for display.
+    /// Daemons whose info has `sensors=1` ([`crate::Info::serves_sensors`])
+    /// answer it; the info names no sensors, as they are read when asked.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), bedside_client::ConnError> {
+    /// use bedside_client::proto::sensors::Unit;
+    /// let mut c = bedside_client::Client::open("/run/user/1000/bedside.sock", None)?;
+    /// for r in c.sensors()?.readings.iter().filter(|r| r.unit == Unit::Celsius) {
+    ///     println!("{} {}: {:?} °C (max {:?})", r.group.name(), r.label, r.number(), r.max);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
+        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
+    }
+
     /// The host's coding agents (`g`): the `G` answer's JSON text
     /// (docs/PROTOCOL.md, "`G` object"). A daemon with agent tracking off
     /// answers [`ServerError::NoAgents`]; [`crate::Info::serves_agents`]
@@ -411,6 +444,12 @@ impl Client {
 }
 
 impl Subscription {
+    /// The host's sensor readings, as [`Client::sensors`], on the
+    /// subscribed connection.
+    pub fn sensors(&mut self) -> Result<proto::sensors::Sensors, ConnError> {
+        decode_sensors(&self.request(&sensors_frame(), resp::SENSORS)?)
+    }
+
     /// The processes of `pids`, as [`Client::processes_by_pid`], on the
     /// subscribed connection.
     pub fn processes_by_pid(&mut self, pids: &[u32]) -> Result<Vec<Process>, ConnError> {
@@ -585,6 +624,29 @@ mod tests {
         d.frame(resp::CHANGES, text.as_bytes()).unwrap();
         assert_eq!(s.changes(&ans.cursor).unwrap().cursor, ans.cursor);
         assert_eq!(d.request().unwrap(), (proto::req::CHANGES, ans.cursor.as_bytes().to_vec()));
+    }
+
+    /// sensors asks `n` and reads the typed answer, on a client and a
+    /// subscription; an answer that is not text is Corrupt.
+    #[test]
+    fn sensors_requests() {
+        use crate::testing::FakeDaemon;
+        use proto::sensors::{Group, Reading, Sensors, Unit, Value};
+        let (mut c, mut d) = FakeDaemon::pair().unwrap();
+        let mut s = Sensors::default();
+        s.t = Some(1_800_000_000);
+        let mut fan = Reading::new(Group::Fans, "F0Ac", Unit::Rpm, Value::Number(1200.0));
+        fan.max = Some(5000.0);
+        s.readings = vec![fan, Reading::new(Group::Battery, "State", Unit::None, Value::Text("charging".into()))];
+        d.sensors(&s).unwrap();
+        assert_eq!(c.sensors().unwrap(), s);
+        assert_eq!(d.request().unwrap(), (proto::req::SENSORS, vec![]));
+        d.frame(resp::SENSORS, b"\xff").unwrap();
+        assert!(matches!(c.sensors(), Err(ConnError::Corrupt { what: "sensors answer" })));
+        d.directory(&[("cpu", 10)]).unwrap();
+        let Ok(mut sub) = c.subscribe() else { panic!("subscribed") };
+        d.sensors(&s).unwrap();
+        assert_eq!(sub.sensors().unwrap().readings[0].fraction(), Some(0.24));
     }
 
     #[test]

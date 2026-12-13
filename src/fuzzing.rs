@@ -105,6 +105,18 @@ pub fn frames(data: &[u8]) {
                     }
                 }
             }
+            resp::SENSORS => {
+                if let Ok(got) = proto::sensors::parse(p) {
+                    // written back, the same readings (values are rounded
+                    // on the first write only)
+                    let mut text = String::new();
+                    proto::sensors::write(&mut text, &got);
+                    let again = proto::sensors::parse(text.as_bytes()).expect("sensors written read");
+                    let mut text2 = String::new();
+                    proto::sensors::write(&mut text2, &again);
+                    assert_eq!(text, text2, "sensors written twice");
+                }
+            }
             resp::EVENTS => {
                 let Ok(got) = proto::events::parse(p) else { return };
                 let mut text = String::new();

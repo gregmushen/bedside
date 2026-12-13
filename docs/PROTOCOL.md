@@ -861,6 +861,11 @@ Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, `ago`
 text value. `max` is a meter's upper bound when known (critical
 temperature, fan maximum, design capacity, 100 for percentages).
 
+The info has no sensor names, units or limits (only `sensors=1`): they
+come in the `N` answer, read when asked. `bedside_proto::sensors` parses
+and writes it, with typed groups and units; bedside-client's
+`Client::sensors` asks for it.
+
 Sources:
 
 - **Linux**: every hwmon `temp*/fan*/in*/curr*/power*_input` (power
@@ -883,8 +888,13 @@ Sources:
   the meaning of most keys is undocumented. Fans (`F<n>Ac`, max `F<n>Mx`) and
   the battery (AppleSmartBattery: charge, state, health from
   `AppleRawMaxCapacity`/`DesignCapacity`, cycles, power, voltage, current,
-  temperature, time remaining, adapter watts). Temperatures re-read at most
-  every 10 s, rails every 30 s (each SMC read costs ~90 µs).
+  temperature, time remaining, adapter watts). At most every 4 s the
+  daemon re-reads the next 40 temperatures and 8 rails in turn (each SMC
+  read costs ~90 µs), so on a Mac with many keys a reading may be some
+  tens of seconds old. Temperatures come without `max`: the SMC publishes
+  no limit for them (Apple Silicon has no Tjmax key; an Intel Mac's
+  Tjmax is in a CPU register that needs root), and macOS manages the
+  limits itself (the `thermal` series is its pressure level).
 
 ### Query semantics
 
@@ -1223,13 +1233,13 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
 | `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
-| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; every 5 s) |
-| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux) |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; Windows `CallNtPowerInformation`; every 5 s) |
+| `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux; `procs.run` on Windows too) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed |
-| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux: `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux and Windows; on Linux `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
@@ -1238,7 +1248,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
-| `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
+| `arc.size` | MiB | 1 | ZFS ARC |
+| `arc.hit` | % | 1 | ZFS ARC hit rate |
 | `fs.<label>.size` | MiB | 1 | filesystem size (labels and mount points in the info, `fs.<label>`) |
 | `fs.<label>.avail` | MiB | 1 | space available to unprivileged users (`statfs` `f_bavail`, Windows `GetDiskFreeSpaceEx`) |
 | `fs.<label>.used` | MiB | 1 | size − avail: what users cannot write any more, so used + avail = size as `df` shows it. It counts blocks reserved for root, and space shared by other datasets or volumes of a ZFS pool or APFS container (a pool's size is its datasets' used plus its free space) |
@@ -1246,7 +1257,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `d.<d>.u` | % | 1 | busy time |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
-| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
+| `t.cpu`, `t.nvmeN`, `t.<d>`, `t.ssd`, `t.batt` | °C | 1 | |
 | `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
@@ -1270,10 +1281,12 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages) |
 | `p.sys` | W | 10 | whole Mac, battery controller |
+| `p.display` | W | 10 | Mac built-in display backlight (SMC `PDBR`, or `PBwo` on M5; every sample, instantaneous); absent without such a key |
 | `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `p.wall` | W | 10 | smart plug |
-| `batt` | % | 1 | battery charge; `ac` 1 on external power (macOS, and Linux `power_supply` batteries) |
-| `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power) |
+| `batt` | % | 1 | battery charge (macOS, Linux `power_supply` batteries, Windows) |
+| `ac` | 0/1 | 1 | 1 on external power (where `batt` is) |
+| `batt.min` | min | 1 | battery time left, or time to full while on AC (macOS `AvgTimeToEmpty`/`AvgTimeToFull`, every 10 s; Linux from energy and power; Windows `BatteryLifeTime`, on battery only) |
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage; every 10 s on macOS) |
 | `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |

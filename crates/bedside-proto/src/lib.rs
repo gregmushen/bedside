@@ -81,6 +81,7 @@ pub mod info;
 pub mod listening;
 pub mod procs;
 pub mod query;
+pub mod sensors;
 pub mod series;
 pub mod storage;
 pub mod usage;

@@ -47,7 +47,9 @@ The text answers have parsers and writers too: `alerts` (`w` → `W`:
 listening sockets: `listening::parse`, `listening::write`) and `storage`
 (`v` → `V`, the storage facts: `storage::parse`, `storage::write`; the
 `u` request that sets `[retention]` and `[budget]`: `storage::set_frame`,
-`storage::decode_set`).
+`storage::decode_set`) and `sensors` (`n` → `N`: `sensors::parse` gives
+readings with a typed `Group` and `Unit`, a value and the upper bound
+when the host gives one; `sensors::write_row`, `sensors::write`).
 
 The protocol is described in
 [docs/PROTOCOL.md](https://github.com/theontho/bedside/blob/main/docs/PROTOCOL.md):

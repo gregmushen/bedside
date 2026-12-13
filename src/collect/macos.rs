@@ -1363,6 +1363,8 @@ impl Mac {
                 reread_smc(sm, &mut self.smc_list, &mut self.smc_rcur, true, 8);
             }
         }
+        // no max: the SMC publishes no temperature limit (no Tjmax key on
+        // Apple Silicon; an Intel Mac's is in an MSR that needs root)
         for k in &self.smc_list {
             let v = k.value.filter(|x| smc_plausible(k.kind, *x));
             write_row(out, k.group, &k.label, k.unit, v, None);

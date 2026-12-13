@@ -869,7 +869,7 @@ impl Client {
         let mut b = Vec::with_capacity(6);
         sub.frame(&mut b);
         if let Err(e) = self.conn.send_req(&b) {
-            return Err(SubscribeError::lost(e.into()));
+            return Err(SubscribeError::lost(e));
         }
         // late answers of requests that timed out are skipped on the way
         let p = match self.pend.await_answer(&mut self.conn, &[], self.timeout, true) {

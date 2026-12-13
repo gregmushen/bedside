@@ -616,7 +616,9 @@ mod tests {
 
     #[test]
     fn unknown_names_and_malformed_lines_are_told_apart() {
-        let got = parse(b"t=5\nev=disk.full\tx=1\nnoise\nev=job.started\tlease=L2\tlabel=b\tnew=1\nev=listener.opened\tproto=sctp\taddr=::\tport=1\nev=resync\n\n").unwrap();
+        let got =
+            parse(b"t=5\nev=disk.full\tx=1\nnoise\nev=job.started\tlease=L2\tlabel=b\tnew=1\nev=listener.opened\tproto=sctp\taddr=::\tport=1\nev=resync\n\n")
+                .unwrap();
         assert_eq!(got.events.len(), 2, "{got:?}");
         assert_eq!(got.events[0].kind, EventKind::Unknown("disk.full".into()));
         assert!(matches!(&got.events[1].kind, EventKind::JobStarted(j) if j.lease.as_deref() == Some("L2") && j.end.is_none() && j.start.is_none()));
