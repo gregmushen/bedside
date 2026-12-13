@@ -101,7 +101,8 @@ impl Journal {
     /// begun with a new id when missing or unreadable; one line per store
     /// at `now`.
     pub fn open(path: Option<PathBuf>, now: i64) -> Journal {
-        let mut j = Journal { path, id: 0, base: 0, floor: [None; 3], lines: Vec::new(), frontier: [now; 3], cover: [None; 3], failed: false, max_lines: MAX_LINES };
+        let mut j =
+            Journal { path, id: 0, base: 0, floor: [None; 3], lines: Vec::new(), frontier: [now; 3], cover: [None; 3], failed: false, max_lines: MAX_LINES };
         let text = j.path.as_ref().map(|p| sys::read_file(p, 1 << 20));
         let mut torn = false;
         match text {

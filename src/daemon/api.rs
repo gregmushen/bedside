@@ -811,7 +811,7 @@ mod tests {
 
     /// An agents tracker on a scratch home (none of this user's logs),
     /// noting into `d`'s change journal.
-    #[cfg(feature = "agents")]
+    #[cfg(all(feature = "agents", feature = "jobs", feature = "storage"))]
     fn scratch_agents(root: &std::path::Path, d: &Daemon) -> crate::features::AgentsTracker {
         let o = crate::agents::Opts {
             home: root.join("home"),
@@ -849,7 +849,7 @@ mod tests {
         cfg.agent_coord_dir = root.0.join("ac");
         cfg.cgroup_root = root.0.join("cg");
         let now = sys::now();
-        let days = 30i64;
+        let days: i64 = std::env::var("BEDSIDE_MEASURE_DAYS").ok().and_then(|v| v.parse().ok()).unwrap_or(30);
         let away = 8 * 3600;
         let t0 = now - away;
         // jobs: 40 a day, summaries as the tracker writes them
@@ -953,13 +953,24 @@ mod tests {
             down: usize,
         }
         let ask = |d: &mut Daemon, c: &mut LocalStream, t: &mut Tally, b: &[u8]| -> (u8, Vec<u8>) {
-            c.write_all(b).unwrap();
-            d.read_client(0);
-            c.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+            // a request larger than the socket's buffer goes in parts, the
+            // daemon reading between them
+            c.set_nonblocking(true).unwrap();
+            let mut sent = 0;
+            while sent < b.len() {
+                if let Ok(n) = c.write(&b[sent..]) {
+                    sent += n;
+                }
+                d.read_client(0);
+            }
+            c.set_nonblocking(false).unwrap();
+            c.set_read_timeout(Some(std::time::Duration::from_millis(1))).unwrap();
             let mut got = Vec::new();
             let mut buf = vec![0u8; 1 << 20];
-            loop {
+            for spin in 0.. {
+                assert!(spin < 100_000, "no answer to {:?}", b.get(4).map(|&x| x as char));
                 d.clients[0].flush();
+                d.answer(0);
                 if let Ok(n) = c.read(&mut buf) {
                     got.extend_from_slice(&buf[..n]);
                 }
@@ -1003,6 +1014,7 @@ mod tests {
             proto::encode_jobs(&mut f, since, 0);
             assert_eq!(ask(d, c, t, &f).0, resp::JOBS);
         };
+        eprintln!("stores written");
         let kept = d.db.oldest_held();
         let a_old = d.agents.as_ref().unwrap().oldest(now).unwrap();
         let j_old = d.jobs.as_ref().unwrap().oldest().unwrap();
@@ -1049,7 +1061,13 @@ mod tests {
         history(&mut d, &mut c, &mut r, &names, t0, now + 1, 1);
         let mut r30 = Tally::default();
         history(&mut d, &mut c, &mut r30, &names, kept[0].unwrap(), now + 1, 1);
-        eprintln!("{} series, {days} days kept, away {} h; agents rows {}, jobs {}", names.len(), away / 3600, d.agents.as_ref().unwrap().usage.len(), days * 40);
+        eprintln!(
+            "{} series, {days} days kept, away {} h; agents rows {}, jobs {}",
+            names.len(),
+            away / 3600,
+            d.agents.as_ref().unwrap().usage.len(),
+            days * 40
+        );
         eprintln!("| sync | requests | sent | received | of which history (1m + 15m): requests, received |");
         eprintln!("|---|---:|---:|---:|---:|");
         for (name, h, all) in rows {
