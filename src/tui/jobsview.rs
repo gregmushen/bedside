@@ -931,14 +931,7 @@ impl View {
             }
             x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", cx.work(Kind::Agent, &r.who), r.lease)), Style::DIM, w.saturating_sub(x));
             if !r.agent_kind.is_empty() && x + 4 < w {
-                let tag = if r.agent_session.is_empty() {
-                    sf!(48, " · {}", r.agent_kind)
-                } else if cx.privacy == 0 {
-                    sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
-                } else {
-                    sf!(48, " · {} {}", r.agent_kind, cx.work(Kind::Session, &r.agent_session))
-                };
-                s.text(x, y, &tag, Style::fg(Color::Cyan), w.saturating_sub(x));
+                s.text(x, y, &agent_tag(cx, r), Style::fg(Color::Cyan), w.saturating_sub(x));
             }
             let wall = dur(r.wall);
             if w > wall.len() {
@@ -1042,7 +1035,7 @@ impl View {
         for r in self.feed.live.iter().skip(skip_live).take(n_live) {
             name = name.max(ulen(&r.name(cx)));
             let host = if r.host.is_empty() { 0 } else { ulen(&r.host) + 1 };
-            let tag = if r.agent_kind.is_empty() { 0 } else { 4 + r.agent_kind.len() + 8 };
+            let tag = ulen(&agent_tag(cx, r));
             rest = rest.max(host + ulen(&cx.work(Kind::Agent, &r.who)) + 1 + r.lease.len() + tag + 2 + dur(r.wall).len());
         }
         if groups {
@@ -1101,6 +1094,21 @@ impl View {
             s.text(0, *y, &sf!(64, "and {:.0} more labels", self.feed.groups_more), Style::DIM, w);
             *y += 1;
         }
+    }
+}
+
+/// A running job's coding-agent tag after its lease: " · claude 1a2b3c4d"
+/// (the session's first 8 characters, or "session N" at privacy 1 and
+/// above); the kind alone without a session, nothing without a kind.
+fn agent_tag(cx: &Ctx, r: &Row) -> SBuf<48> {
+    if r.agent_kind.is_empty() {
+        SBuf::new()
+    } else if r.agent_session.is_empty() {
+        sf!(48, " · {}", r.agent_kind)
+    } else if cx.privacy == 0 {
+        sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
+    } else {
+        sf!(48, " · {} {}", r.agent_kind, cx.work(Kind::Session, &r.agent_session))
     }
 }
 
@@ -1297,13 +1305,16 @@ fn draw_detail(d: &Detail, cx: &Ctx, s: &mut Screen, host: &str, pos: Option<(us
         who.push_str(" · ");
         who.push_str(&r.unit);
     }
-    if !r.who.is_empty() {
-        who.push_str(" · agent ");
-        who.push_str(&cx.work(Kind::Agent, &r.who));
-    }
-    if !r.repo.is_empty() {
-        who.push_str(" · repo ");
-        who.push_str(&cx.work(Kind::Repo, &r.repo));
+    // "agent NAME" and "repo NAME"; at privacy 1 and above the label
+    // names its kind already ("agent 2", not "agent agent 2")
+    for (k, field, v) in [(Kind::Agent, "agent ", &r.who), (Kind::Repo, "repo ", &r.repo)] {
+        if !v.is_empty() {
+            who.push_str(" · ");
+            if cx.privacy == 0 {
+                who.push_str(field);
+            }
+            who.push_str(&cx.work(k, v));
+        }
     }
     if !r.agent_kind.is_empty() {
         who.push_str(" · ");
@@ -1881,6 +1892,13 @@ mod tests {
         v.draw(&cx, &mut s, "host 1", true, Some(true), None, "$", false);
         let all: String = (0..s.h).map(|y| s.back[y * 200..(y + 1) * 200].iter().map(|c| c.ch).collect::<String>() + "\n").collect();
         assert!(!all.contains("train-eval") && !all.contains("lab") && all.contains("job 1") && all.contains("agent 1") && all.contains("repo 1"), "{all}");
+        // the fields read naturally: the labels name their kind already
+        assert_eq!(all.lines().nth(1).unwrap().trim_end(), "L51544 · agent 1 · repo 1", "{all}");
+        let cx2 = Ctx { privacy: 2, anon: &anon, ..Ctx::DEFAULT };
+        s.clear();
+        v.draw(&cx2, &mut s, "host 1", true, Some(true), None, "$", false);
+        let line: String = s.back[200..400].iter().map(|c| c.ch).collect();
+        assert_eq!(line.trim_end(), "L51544 · agent 1 · repo 1");
     }
 
     /// A summary line as the daemon writes it (the fields the list uses).
@@ -2327,5 +2345,31 @@ mod tests {
         let all = frame(&g, 120, 24, false);
         let row = all.lines().find(|l| l.starts_with("d28 ")).unwrap_or_else(|| panic!("{all}"));
         assert!(row.contains("GPU 1m00s"), "{all}");
+    }
+
+    /// A running job's row makes room for its coding-agent tag as it is
+    /// drawn: the kind alone takes no session's width, so the label gets it.
+    #[test]
+    fn running_label_gets_the_room_an_absent_session_leaves() {
+        let label = "a forty column label for a running job!!";
+        assert_eq!(label.len(), 40);
+        let ans = |session: &str| {
+            format!(
+                r#"{{"live":[{{"lease":"L1","label":"{label}","as":"agent-a","agent_kind":"claude","agent_session":"{session}","wall":75,"now":{{"w":1}}}}],"done":[]}}"#
+            )
+        };
+        // name 40 + gap + "agent-a L1 · claude" (19) + 2 + "1m15s"
+        let w = 40 + 1 + 19 + 2 + 5;
+        let mut v = View::default();
+        v.on_jobs(ans("").as_bytes());
+        let all = frame(&v, w, 12, false);
+        let row = all.lines().find(|l| l.contains(" L1")).unwrap();
+        assert!(row.starts_with(label) && row.contains("agent-a L1 · claude") && row.ends_with("1m15s"), "{all}");
+        // with a session ("claude 1a2b3c4d") the label gives way to it
+        let mut v = View::default();
+        v.on_jobs(ans("1a2b3c4d-0000").as_bytes());
+        let all = frame(&v, w, 12, false);
+        let row = all.lines().find(|l| l.contains(" L1")).unwrap();
+        assert!(!row.contains(label) && row.contains("claude 1a2b3c4d") && row.ends_with("1m15s"), "{all}");
     }
 }
